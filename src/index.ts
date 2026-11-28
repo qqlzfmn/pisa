@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { BOT_COMMANDS, DEFAULT_WEB, githubRepos, loadConfig, resolveConfigPath, type WebConfig } from "./config";
+import { BOT_COMMANDS, DEFAULT_WEB, activeRepos, githubRepos, loadConfig, resolveConfigPath, type WebConfig } from "./config";
 import { describeCapabilities } from "./capabilities";
 import { Store } from "./store";
 import { BUILTIN_PROMPTS, promptsLabel } from "./prompts";
@@ -81,7 +81,19 @@ async function main(): Promise<void> {
     if (!cfg.whitelist.users.includes(web.userId)) {
       console.warn(`[pisa] web.userId=${web.userId} 不在 whitelist.users，页面派活会被拒绝`);
     }
-    webServer = startWebServer({ cfg, store, router, bus, configPath, audit: new AuditLog(cfg.stateDir) }, web);
+    webServer = startWebServer(
+      {
+        cfg,
+        store,
+        router,
+        bus,
+        configPath,
+        audit: new AuditLog(cfg.stateDir),
+        // 只有看护部署才开放重启按钮：其它启动方式下退出就是停服，页面只显示手动命令
+        restart: process.env.PISA_SUPERVISED === "1" ? () => process.kill(process.pid, "SIGTERM") : undefined,
+      },
+      web,
+    );
   } else {
     router = new Router({
       cfg,
@@ -155,7 +167,7 @@ async function main(): Promise<void> {
   } catch (err) {
     console.error(`[pisa] 触发适配层启动失败：${(err as Error).message}`);
   }
-  console.log(`[pisa] ready · channel=${activeChannel.name} · repos=${cfg.repos.map((r) => r.alias).join(",")} · concurrency=${cfg.worker.concurrency}`);
+  console.log(`[pisa] ready · channel=${activeChannel.name} · repos=${activeRepos(cfg).map((r) => r.alias).join(",")} · concurrency=${cfg.worker.concurrency}`);
 
   // 通道放在最后启动：CLI 通道会一直等 stdin 结束，放前面会堵住调度、HTTP 入口与 ready 日志
   await channel.start((m) => {

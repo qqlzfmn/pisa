@@ -72,6 +72,7 @@ export const WEB_UI = `<!doctype html>
   <span id="daemon" class="muted">连接中…</span>
   <div class="spacer"></div>
   <label class="muted">仓库 <select id="repo"><option value="">全部</option></select></label>
+  <a href="/ui/config"><button>配置中心</button></a>
   <button id="refresh">刷新</button>
 </header>
 <main>
@@ -108,31 +109,6 @@ export const WEB_UI = `<!doctype html>
   <section id="detail" hidden></section>
 
   <section>
-    <h2>配置 <span id="config-path" class="muted"></span></h2>
-    <div class="muted" id="config-note"></div>
-    <h3>仓库</h3>
-    <table><thead><tr><th>别名</th><th>路径</th><th>主干</th><th>remote</th><th></th></tr></thead><tbody id="config-repos"></tbody></table>
-    <h3>Worker</h3>
-    <div class="form-grid">
-      <label>adapter<input id="worker-adapter"></label>
-      <label>command<input id="worker-command"></label>
-      <label>并发<input id="worker-concurrency" type="number" min="1" max="64"></label>
-      <label>超时（秒）<input id="worker-timeout" type="number" min="1"></label>
-    </div>
-    <div class="muted" id="worker-extra"></div>
-    <h3>定时任务</h3>
-    <table><thead><tr><th>id</th><th>cron</th><th>仓库</th><th>内容</th><th>启用</th><th></th></tr></thead><tbody id="config-schedules"></tbody></table>
-    <div class="row">
-      <button id="add-repo">添加仓库</button>
-      <button id="add-schedule">添加定时任务</button>
-      <div class="spacer"></div>
-      <button id="load-config">重新读取</button>
-      <button id="save-config" class="primary">保存配置</button>
-    </div>
-    <div id="config-errors" class="bad"></div>
-  </section>
-
-  <section>
     <h2>审计 <span id="audit-path" class="muted"></span></h2>
     <table><thead><tr><th>时间</th><th>动作</th><th>对象</th><th>结果</th><th>详情</th></tr></thead><tbody id="rows-audit"></tbody></table>
   </section>
@@ -143,7 +119,6 @@ export const WEB_UI = `<!doctype html>
 (function () {
   'use strict';
   var state = { repo: '', busy: false, detail: null };
-  var config = { repos: [], schedules: [] };
   var token = new URLSearchParams(location.search).get('token');
   if (token) history.replaceState(null, '', location.pathname);
 
@@ -336,165 +311,6 @@ export const WEB_UI = `<!doctype html>
       renderMetrics(await api('/api/metrics?hours=24'));
     } catch (err) {
       toast('指标加载失败：' + err.message, true);
-    }
-  }
-  function renderRepoRows() {
-    var body = document.getElementById('config-repos');
-    body.textContent = '';
-    if (!config.repos.length) {
-      var empty = el('tr');
-      var td = el('td', 'muted', '（未配置仓库）');
-      td.colSpan = 5;
-      empty.appendChild(td);
-      body.appendChild(empty);
-      return;
-    }
-    config.repos.forEach(function (repo, index) {
-      var row = el('tr');
-      var alias = inputEl(repo.alias, '别名');
-      alias.addEventListener('input', function () { repo.alias = alias.value; });
-      var path = inputEl(repo.path, '/abs/path');
-      path.addEventListener('input', function () { repo.path = path.value; });
-      var branch = inputEl(repo.baseBranch, 'main');
-      branch.addEventListener('input', function () { repo.baseBranch = branch.value; });
-      var remote = inputEl(repo.remote, 'origin');
-      remote.addEventListener('input', function () { repo.remote = remote.value; });
-      cell(row, alias); cell(row, path); cell(row, branch); cell(row, remote);
-      var del = el('button', 'danger', '删除');
-      del.addEventListener('click', function () {
-        config.repos.splice(index, 1);
-        renderRepoRows();
-        renderScheduleRows();
-      });
-      cell(row, del);
-      body.appendChild(row);
-    });
-  }
-  function renderScheduleRows() {
-    var body = document.getElementById('config-schedules');
-    body.textContent = '';
-    if (!config.schedules.length) {
-      var empty = el('tr');
-      var td = el('td', 'muted', '（未配置定时任务）');
-      td.colSpan = 6;
-      empty.appendChild(td);
-      body.appendChild(empty);
-      return;
-    }
-    config.schedules.forEach(function (job, index) {
-      var row = el('tr');
-      var id = inputEl(job.id, 'id');
-      id.addEventListener('input', function () { job.id = id.value; });
-      var cron = inputEl(job.cron, '*/30 * * * *');
-      cron.addEventListener('input', function () { job.cron = cron.value; });
-      var repoSelect = el('select');
-      var none = el('option', null, '（默认）');
-      none.value = '';
-      repoSelect.appendChild(none);
-      config.repos.forEach(function (repo) {
-        var option = el('option', null, repo.alias);
-        option.value = repo.alias;
-        repoSelect.appendChild(option);
-      });
-      repoSelect.value = job.repo || '';
-      repoSelect.addEventListener('change', function () { job.repo = repoSelect.value; });
-      var prompt = el('textarea');
-      prompt.value = job.prompt;
-      prompt.addEventListener('input', function () { job.prompt = prompt.value; });
-      var enabled = el('input');
-      enabled.type = 'checkbox';
-      enabled.checked = job.enabled !== false;
-      enabled.addEventListener('change', function () { job.enabled = enabled.checked; });
-      cell(row, id); cell(row, cron); cell(row, repoSelect); cell(row, prompt, 'prompt'); cell(row, enabled);
-      var del = el('button', 'danger', '删除');
-      del.addEventListener('click', function () {
-        config.schedules.splice(index, 1);
-        renderScheduleRows();
-      });
-      cell(row, del);
-      body.appendChild(row);
-    });
-  }
-  function renderConfig(data) {
-    document.getElementById('config-path').textContent = data.path;
-    document.getElementById('config-note').textContent = data.schedulerConfigured
-      ? '保存后需要重启 pisa 才生效。extraArgs 与 envAllow 请直接改文件。'
-      : '保存后需要重启 pisa 才生效。当前文件没有 scheduler 身份（chatId/userId），定时任务不会运行。';
-    config.repos = data.repos.map(function (repo) {
-      return { alias: repo.alias, path: repo.path, remote: repo.remote || '', baseBranch: repo.baseBranch || '' };
-    });
-    config.schedules = data.schedules.map(function (job) {
-      return { id: job.id, cron: job.cron, prompt: job.prompt, repo: job.repo || '', enabled: job.enabled !== false };
-    });
-    renderRepoRows();
-    renderScheduleRows();
-    document.getElementById('worker-adapter').value = data.worker.adapter;
-    document.getElementById('worker-command').value = data.worker.command;
-    document.getElementById('worker-concurrency').value = data.worker.concurrency;
-    document.getElementById('worker-timeout').value = data.worker.timeoutSec;
-    document.getElementById('worker-extra').textContent = 'extraArgs ' +
-      (data.worker.extraArgs.length ? data.worker.extraArgs.join(' ') : '（空）') +
-      ' · envAllow ' + data.worker.envAllow.join(',');
-  }
-  function showConfigErrors(message) {
-    var box = document.getElementById('config-errors');
-    box.textContent = '';
-    var list = Array.isArray(message) ? message : message ? [message] : [];
-    list.forEach(function (line) { box.appendChild(el('div', null, '· ' + line)); });
-  }
-  async function loadConfigForm() {
-    try {
-      renderConfig(await api('/api/config'));
-      showConfigErrors([]);
-    } catch (err) {
-      showConfigErrors(['读取配置失败：' + err.message]);
-    }
-  }
-  function collectPatch() {
-    function intValue(id, label) {
-      var raw = document.getElementById(id).value.trim();
-      var n = Number(raw);
-      if (!raw || !Number.isFinite(n) || Math.floor(n) !== n) throw new Error(label + ' 需要整数，当前：' + raw);
-      return n;
-    }
-    return {
-      repos: config.repos.map(function (repo) {
-        return { alias: repo.alias.trim(), path: repo.path.trim(), remote: repo.remote.trim(), baseBranch: repo.baseBranch.trim() };
-      }),
-      worker: {
-        adapter: document.getElementById('worker-adapter').value.trim(),
-        command: document.getElementById('worker-command').value.trim(),
-        concurrency: intValue('worker-concurrency', '并发'),
-        timeoutSec: intValue('worker-timeout', '超时')
-      },
-      schedules: config.schedules.map(function (job) {
-        return { id: job.id.trim(), cron: job.cron.trim(), prompt: job.prompt.trim(), repo: job.repo, enabled: job.enabled !== false };
-      })
-    };
-  }
-  async function saveConfig() {
-    var patch;
-    try {
-      patch = collectPatch();
-    } catch (err) {
-      showConfigErrors([err.message]);
-      return;
-    }
-    var path = document.getElementById('config-path').textContent;
-    if (!confirm('保存配置到 ' + path + '？\\n\\n保存只改文件，重启 pisa 后才生效。')) return;
-    state.busy = true;
-    toast('保存中…');
-    try {
-      var res = await api('/api/config', { method: 'POST', body: JSON.stringify({ confirm: true, patch: patch }) });
-      showConfigErrors([]);
-      toast(res.message || '已保存，重启后生效');
-      await loadConfigForm();
-      await loadAudit();
-    } catch (err) {
-      showConfigErrors((err.data && err.data.errors) || [err.message]);
-      toast(err.message, true);
-    } finally {
-      state.busy = false;
     }
   }
   function renderAudit(data) {
@@ -702,21 +518,9 @@ export const WEB_UI = `<!doctype html>
       dispatch();
     }
   });
-  document.getElementById('add-repo').addEventListener('click', function () {
-    config.repos.push({ alias: '', path: '', remote: '', baseBranch: '' });
-    renderRepoRows();
-    renderScheduleRows();
-  });
-  document.getElementById('add-schedule').addEventListener('click', function () {
-    config.schedules.push({ id: '', cron: '', prompt: '', repo: '', enabled: true });
-    renderScheduleRows();
-  });
-  document.getElementById('load-config').addEventListener('click', loadConfigForm);
-  document.getElementById('save-config').addEventListener('click', saveConfig);
   loadBoard();
   loadMetrics();
   loadAudit();
-  loadConfigForm();
   setInterval(function () {
     if (!state.busy && !document.hidden) refreshAll();
   }, 5000);

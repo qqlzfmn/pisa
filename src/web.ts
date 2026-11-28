@@ -1,8 +1,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Server } from "bun";
-import { DEFAULT_WEB, resolveConfigPath, type Config, type WebConfig } from "./config";
+import { DEFAULT_WEB, activeRepos, repoByAlias, resolveConfigPath, type Config, type WebConfig } from "./config";
 import type { Store } from "./store";
 import type { ChannelAdapter, DeliveryReceipt, IncomingMessage, Task } from "./types";
 import { daemonState, taskJson, type TaskJson } from "./status";
@@ -10,9 +10,12 @@ import { queueReason, slotState } from "./slots";
 import { computeWindowMetrics, metricHistory, METRICS_WINDOW_MS } from "./metrics";
 import { readTail, redact, tailLines } from "./log";
 import { AuditLog, type AuditEntry } from "./audit";
-import { editableConfig, saveConfigPatch, validateConfigPatch } from "./config-edit";
+import { editableConfig, saveConfigPatch } from "./config-edit";
+import { validateConfigPatch } from "./config-validation";
 import { formatRewindPlan, formatRewindResult, type RewindExecution, type RewindPlan, type RewindPreviewResult } from "./rewind";
 import { WEB_UI } from "./web-ui";
+import { WEB_CONFIG_UI } from "./web-config-ui";
+import { currentBranch, isGitRepo } from "./git";
 import { HttpError, readJson, safeEqual } from "./http";
 
 /** cookie 名；页面用 `?token=` 打开后由服务端下发，之后每次请求自动带上 */
@@ -71,6 +74,21 @@ export interface WebDeps {
   configPath?: string;
   /** 审计日志；缺省写到 cfg.stateDir/audit.log */
   audit?: AuditLog;
+  /** 受看护部署下的重启入口：进程退出后由 supervisor 拉起；缺省不提供按钮，只显示命令 */
+  restart?: () => void;
+  /** 页面展示的重启命令；缺省按平台给出，可用 PISA_RESTART_COMMAND 覆盖 */
+  restartCommand?: string;
+  /** 仓库路径探测；测试可注入，默认执行 git rev-parse */
+  repoProbe?: (path: string) => boolean;
+}
+
+/** 重启命令：受看护部署里复制执行，或由页面按钮触发同一路径 */
+function restartHint(): string {
+  const custom = process.env.PISA_RESTART_COMMAND?.trim();
+  if (custom) return custom;
+  return process.platform === "darwin"
+    ? "launchctl kickstart -k gui/$(id -u)/ai.pisa.supervisor"
+    : "systemctl --user restart pisa";
 }
 
 /** Web 依赖 Router 的三个能力；Router 结构化满足它 */
@@ -228,7 +246,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       return cur;
     };
     // 配置里的仓库先占位，任务数全为 0 也要出现在健康视图里
-    for (const r of cfg.repos) ensure(r.alias);
+    for (const r of activeRepos(cfg)) ensure(r.alias);
     for (const { repo, counts: c } of store.countByRepo()) {
       const cur = ensure(repo);
       cur.running = c.running;
@@ -268,6 +286,11 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...setCookie },
       });
     }
+    if (req.method === "GET" && url.pathname === "/ui/config") {
+      return new Response(WEB_CONFIG_UI, {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...setCookie },
+      });
+    }
     if (req.method === "GET" && url.pathname === "/") {
       return new Response(null, { status: 302, headers: { location: `/ui${credential.fromQuery ? `?token=${encodeURIComponent(credential.token)}` : ""}` } });
     }
@@ -282,18 +305,66 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       return json({ ok: true, hours, ...metricHistory(tasks, at, hours) }, 200, setCookie);
     }
 
+    if (url.pathname === "/api/config/check-repo") {
+      if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
+      const requested = url.searchParams.get("path")?.trim();
+      if (!requested) throw new HttpError(400, "path 不能为空");
+      const path = isAbsolute(requested) ? requested : resolve(dirname(configFile), requested);
+      const git = (deps.repoProbe ?? isGitRepo)(path);
+      return json({ ok: true, path, git, branch: git ? currentBranch(path) : null }, 200, setCookie);
+    }
+
+    if (url.pathname === "/api/config/restart") {
+      if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
+      const body = await readJson(req);
+      if (body.confirm !== true) throw new HttpError(400, "重启需要二次确认（confirm: true）");
+      const command = deps.restartCommand ?? restartHint();
+      if (!deps.restart) {
+        record("restart", "pisa", false, "未在看护模式下运行");
+        return json(
+          { ok: false, error: `当前进程未在看护模式下运行，请手动重启：${command}`, command },
+          409,
+          setCookie,
+        );
+      }
+      record("restart", "pisa", true, "用户从 Web 控制台请求重启");
+      setTimeout(() => deps.restart?.(), 100);
+      return json({ ok: true, message: "已请求重启，进程退出后由看护程序拉起" }, 200, setCookie);
+    }
+
     if (url.pathname === "/api/config") {
-      if (req.method === "GET") return json({ ok: true, ...editableConfig(configFile) }, 200, setCookie);
+      const command = deps.restartCommand ?? restartHint();
+      if (req.method === "GET") {
+        const active = repoByAlias(cfg);
+        return json(
+          {
+            ok: true,
+            ...editableConfig(configFile),
+            activeRepo: active
+              ? { alias: active.alias, path: active.path, baseBranch: active.baseBranch ?? "main", remote: active.remote ?? null }
+              : null,
+            restart: { available: Boolean(deps.restart), command },
+            runningTasks: store.countByStatus().running,
+          },
+          200,
+          setCookie,
+        );
+      }
       if (req.method === "POST") {
         const body = await readJson(req);
         if (body.confirm !== true) throw new HttpError(400, "保存配置需要二次确认（confirm: true）");
-        const checked = validateConfigPatch(body.patch);
+        const checked = validateConfigPatch(body.patch, {
+          baseDir: dirname(configFile),
+          repoProbe: deps.repoProbe,
+        });
         if (!checked.ok) {
           record("config.save", configFile, false, checked.errors.join("；").slice(0, 400));
           return json({ ok: false, error: checked.errors[0], errors: checked.errors }, 400, setCookie);
         }
+        const hadConfig = existsSync(configFile);
         try {
-          saveConfigPatch(configFile, checked.patch);
+          // 与派活/合并共用一把锁：并发保存会争用同一个 .tmp，后写覆盖先写
+          await serialize(async () => saveConfigPatch(configFile, checked.patch));
         } catch (err) {
           const reason = err instanceof Error ? err.message : String(err);
           record("config.save", configFile, false, reason);
@@ -304,14 +375,16 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
           "config.save",
           configFile,
           true,
-          `repos=${patch.repos.length} concurrency=${patch.worker.concurrency} timeoutSec=${patch.worker.timeoutSec} schedules=${patch.schedules.length}`,
+          `repos=${patch.repos.length} enabled=${patch.repos.filter((r) => r.enabled).length} concurrency=${patch.worker.concurrency} timeoutSec=${patch.worker.timeoutSec} schedules=${patch.schedules.length}`,
         );
         return json(
           {
             ok: true,
             saved: true,
             path: configFile,
+            backup: hadConfig ? `${configFile}.bak` : null,
             restartRequired: true,
+            restart: { available: Boolean(deps.restart), command },
             message: `已保存 ${configFile}，重启 pisa 后生效`,
           },
           200,
@@ -340,7 +413,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
             daemon,
             slots,
             counts: store.countByStatus(),
-            repos: cfg.repos.map((r) => r.alias),
+            repos: activeRepos(cfg).map((r) => r.alias),
             repo: repo ?? null,
             running: store.listTasks({ repo, status: "running", limit: 50 }).map((t) => boardTask(t, at)),
             queued: store.listTasks({ repo, status: "queued", limit: 50 }).map((t) => ({

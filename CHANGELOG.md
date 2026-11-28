@@ -6,6 +6,8 @@
 
 ### 新增
 
+- Web 配置中心：`/ui/config` 独立页面把 `pisa.config.json` 的核心非敏感配置搬到 Web —— `trigger`、白名单、仓库（新增/删除/启停/路径校验）、Worker（含 `envAllow`/`verifyTimeoutSec`）、交付、通道、Web 控制台、Webhook、GitHub 评论、定时任务、主动发现与 `retentionDays`；保存前逐段校验类型/范围/引用，启用仓库必须是 git 仓库，原子写入并把上一版留为 `.bak`，失败不覆盖原文件；受看护部署可一键重启，否则显示 `PISA_RESTART_COMMAND`/平台默认命令；token 只显示环境变量名（`src/config-validation.ts`、`src/config-edit.ts`、`src/web-config-ui.ts`、`tests/config-edit.test.ts`、`tests/web.test.ts`、`docs/specs/026-web-config-center/`）
+- 仓库可停用：`repos[].enabled: false` 保留配置，默认仓库、别名派活、看板与健康视图跳过它；显式别名派活回复「仓库已停用」，已有任务仍可按别名合并/撤销（`src/config.ts`、`src/router.ts`）
 - Runtime 能力清单：`worker.capabilities.default` 与 `worker.capabilities.repos.<别名>` 按仓库声明可读/可写目录、可用环境变量（密钥）、可访问域名、GUI 开关与额外禁止命令，缺省一律拒绝；任务开工前解析成一份清单，落到任务记录 `tasks.capabilities`，通过 `PISA_CAPABILITIES` 交给 guard 并写进提示词；越界调用被拒绝且逐条写入 `task_violations`，回执提示次数；启动日志逐个仓库打印生效清单（`src/capabilities.ts`、`extensions/guard.ts`、`src/store.ts`、`tests/capabilities.test.ts`、`docs/specs/025-runtime-capabilities/`）
 - 提示词分层与版本：Worker 与评审的八段提示词可被配置文件同级的 `prompts/prompts.json` 按键覆盖，未覆盖段落回退内置正文；未知键、空正文、缺版本号、坏 JSON 在启动时报错；生效版本为「声明版本@8 位内容摘要」，`/pisa prompts` 查看版本与每段来源，`/pisa prompts diff [键]` 看行级差异；评审标准可覆盖，diff 围栏与截断仍由代码组合（`src/prompts.ts`、`src/adapters/omp.ts`、`src/pr-review.ts`、`tests/prompts.test.ts`、`docs/specs/024-prompt-layers/`）
 - Worker 槽位与人类优先通道：槽位按普通/人类两档显式计数，普通任务仍受 `worker.concurrency` 限制；人类追问（`continue`、回复任务消息、PR 评论续跑、`resume`）可额外占用 1 个保留槽位，普通槽位满时立即穿插，新派活不能占用保留槽位、也不会插队；`/pisa status` 首行显示槽位占用，排队行显示等待原因，CLI JSON 与 Web `/api/tasks` 同步给出 `slots` 与 `queueReason`（`src/slots.ts`、`src/router.ts`、`src/status.ts`、`tests/slots.test.ts`、`docs/specs/023-slot-priority/`）

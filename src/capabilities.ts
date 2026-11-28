@@ -132,7 +132,7 @@ function describeProfile(worker: WorkerCapabilityConfig, profile: CapabilityProf
 /** 启动日志：默认清单给一行，每个配置过的仓库再给一行（继承默认的标明） */
 export function describeCapabilities(cfg: Pick<Config, "worker" | "repos">): string[] {
   const lines = [describeProfile(cfg.worker, profileOf(cfg.worker), "默认")];
-  const aliases = cfg.repos.map((repo) => repo.alias);
+  const aliases = cfg.repos.filter((repo) => repo.enabled !== false).map((repo) => repo.alias);
   for (const alias of aliases) {
     const own = cfg.worker.capabilities?.repos?.[alias];
     lines.push(describeProfile(cfg.worker, profileOf(cfg.worker, alias), `仓库 ${alias}${own ? "" : "（继承默认）"}`));

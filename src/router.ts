@@ -5,6 +5,7 @@ import type { CommandKind, Config, RepoConfig } from "./config";
 import {
   DEFAULT_ENV_ALLOW,
   DEFAULT_VERIFY_TIMEOUT_SEC,
+  activeRepos,
   githubRepos,
   parseCommand,
   repoByAlias,
@@ -531,7 +532,7 @@ export class Router {
       }
     }
 
-    const repo = repoByAlias(cfg, msg.repo ?? cfg.repos[0]?.alias);
+    const repo = repoByAlias(cfg, msg.repo);
 
     const denied = this.checkAccess(msg, repo);
     if (denied) {
@@ -544,6 +545,10 @@ export class Router {
     }
     if (!repo) {
       await this.reply(msg.chatId, `仓库未配置：${msg.repo ?? "(默认)"}`);
+      return;
+    }
+    if (repo.enabled === false) {
+      await this.reply(msg.chatId, `仓库已停用：${repo.alias}。在配置中心启用后再派活。`);
       return;
     }
 
@@ -702,7 +707,7 @@ export class Router {
       // can still handle it later.  This also keeps startup GC from blocking
       // the event loop on hundreds of dead remote-branch deletes.
       if (t.status === "succeeded" && t.prUrl) continue;
-      const repo = repoByAlias(cfg, t.repo) ?? cfg.repos[0];
+      const repo = repoByAlias(cfg, t.repo) ?? activeRepos(cfg)[0];
       if (!repo) continue;
       const dir = resolve(cfg.stateDir, "worktrees", t.id);
       if (existsSync(dir)) {
@@ -730,7 +735,8 @@ export class Router {
         }
       }
     }
-    if (!dry && cfg.repos[0]) sh(["git", "-C", cfg.repos[0].path, "worktree", "prune"]);
+    const defaultRepo = activeRepos(cfg)[0];
+    if (!dry && defaultRepo) sh(["git", "-C", defaultRepo.path, "worktree", "prune"]);
     return out;
   }
 
@@ -1122,7 +1128,12 @@ export class Router {
       );
       return;
     }
-    const denied = this.checkAccess({ ...msg, userId: task.requester, repo: task.repo }, repoByAlias(cfg, task.repo));
+    const repo = repoByAlias(cfg, task.repo);
+    if (repo?.enabled === false) {
+      await this.reply(msg.chatId, `拒绝恢复 · ${id}\n原因：仓库已停用：${task.repo}`);
+      return;
+    }
+    const denied = this.checkAccess({ ...msg, userId: task.requester, repo: task.repo }, repo);
     if (denied) {
       await this.reply(msg.chatId, `拒绝恢复 · ${id}\n原因：${denied}`);
       return;
@@ -1339,6 +1350,11 @@ export class Router {
     if (!repo) {
       store.transition(task.id, "failed", { error: `仓库未配置：${task.repo}`, endedAt: this.now() });
       await this.reply(task.chatId, `失败 · ${task.id}：仓库未配置`);
+      return;
+    }
+    if (repo.enabled === false) {
+      store.transition(task.id, "failed", { error: `仓库已停用：${task.repo}`, endedAt: this.now() });
+      await this.reply(task.chatId, `失败 · ${task.id}：仓库已停用`);
       return;
     }
 

@@ -283,6 +283,29 @@ describe("Router", () => {
       expect(task.prompt).toBe("@nope 做X");
     });
 
+    test("停用仓库不派活，也不静默落到默认仓库", async () => {
+      cfg = {
+        ...cfg,
+        repos: cfg.repos.map((repo) => (repo.alias === "family" ? { ...repo, enabled: false } : repo)),
+      };
+      const router = build(okWorker);
+      await router.handle(msg("/pisa @family 做X"));
+
+      expect(store.recentTasks()).toEqual([]);
+      expect(channel.sent.at(-1)?.text).toContain("仓库已停用：family");
+    });
+
+    test("默认仓库跳过停用条目", async () => {
+      cfg = {
+        ...cfg,
+        repos: cfg.repos.map((repo) => (repo.alias === "demo" ? { ...repo, enabled: false } : repo)),
+      };
+      const router = build(okWorker);
+      await router.handle(msg("/pisa 做X"));
+
+      expect(store.recentTasks()[0]?.repo).toBe("family");
+    });
+
     test("帮助文本包含别名语法", async () => {
       const router = build(okWorker);
       await router.handle(msg("/pisa help"));

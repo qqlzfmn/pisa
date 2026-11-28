@@ -7,6 +7,8 @@ export interface RepoConfig {
   path: string;
   remote?: string;
   baseBranch?: string;
+  /** false 时保留配置但不参与默认选择与新任务派活；已有任务仍可按别名找到仓库 */
+  enabled?: boolean;
 }
 
 /** 一条定时任务：cron 到点后用 prompt 开单 */
@@ -302,9 +304,9 @@ export function loadConfig(path = process.env.PISA_CONFIG ?? "pisa.config.json")
   cfg = {
     ...cfg,
     repos: cfg.repos.map((r) => ({
-      ...r,
-      path: typeof r.path === "string" && !isAbsolute(r.path) ? resolve(baseDir, r.path) : r.path,
-    })),
+        ...r,
+        path: typeof r.path === "string" && !isAbsolute(r.path) ? resolve(baseDir, r.path) : r.path,
+      })),
     triggers: cfg.triggers
       ? {
           ...cfg.triggers,
@@ -345,8 +347,17 @@ export function resolveConfigPath(explicit?: string, start = process.cwd()): str
   return explicit ?? process.env.PISA_CONFIG ?? findConfig(start);
 }
 
+/** 参与运行的仓库：`enabled: false` 的条目保留配置，但不作为默认仓库、不派新活 */
+export function activeRepos(cfg: Config): RepoConfig[] {
+  return cfg.repos.filter((repo) => repo.enabled !== false);
+}
+
+/**
+ * 按别名解析仓库。不带别名只从启用的仓库里取默认；
+ * 带别名时精确返回（含停用），让已有任务的合并/撤销/清理仍能找到原仓库。
+ */
 export function repoByAlias(cfg: Config, alias?: string): RepoConfig | undefined {
-  if (!alias) return cfg.repos[0];
+  if (!alias) return activeRepos(cfg)[0];
   return cfg.repos.find((r) => r.alias === alias);
 }
 

@@ -113,6 +113,7 @@ function openState(configPath: string): { cfg: Config; store: Store } {
 function repoForTask(cfg: Config, alias: string | undefined) {
   const repo = repoByAlias(cfg, alias);
   if (!repo) throw new UsageError(alias ? `未知仓库别名：${alias}` : "配置里没有仓库，请先设置 repos");
+  if (repo.enabled === false) throw new UsageError(`仓库已停用：${repo.alias}`);
   if (cfg.whitelist.repos.length > 0 && !cfg.whitelist.repos.includes(repo.alias)) {
     throw new UsageError(`无权限：仓库 ${repo.alias} 不在 whitelist.repos`);
   }
