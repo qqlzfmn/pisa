@@ -38,9 +38,9 @@ web 由 token 直接认证操作者，IM 的「请求者」概念不适用。新
 
 ## D6 鉴权
 
-四种凭证：`?token=`、`Authorization: Bearer`、`x-pisa-token`、`pisa_web` cookie。比较用 `crypto.timingSafeEqual`（先比长度）。未授权一律 401，`/ui` 与 `/api/*` 同等对待，没有登录页。
+三种凭证：`Authorization: Bearer`、`x-pisa-token`、`pisa_web` cookie。比较用 `crypto.timingSafeEqual`（先比长度）。未授权一律 401，`/ui` 与 `/api/*` 同等对待，没有登录页。
 
-`/ui?token=` 成功时用 `Set-Cookie: HttpOnly; SameSite=Strict; Path=/` 记住，页面 `history.replaceState` 去掉地址栏里的 token。
+`?token=` 只做一次交换：`GET /ui?token=`（以及 `GET /?token=`）校验通过后 `302` 到无参数的 `/ui`，同时用 `Set-Cookie: HttpOnly; SameSite=Strict; Path=/` 记住 token。token 只出现在这一次请求里，地址栏、浏览历史、书签与记录 URL 的本地代理都看不到它；`/api/*` 不再接受 `?token=`，页面脚本也不再往 fetch 上拼 token。
 
 ## D7 页面
 
@@ -50,7 +50,7 @@ web 由 token 直接认证操作者，IM 的「请求者」概念不适用。新
 
 `tests/web.test.ts`（内存库 + 临时 git 仓库 + 假下游通道）：
 
-- 鉴权：无凭证 401；header / query / cookie 三种放行；`/ui?token=` 下发 cookie
+- 鉴权：无凭证 401；header / cookie 两种放行；`?token=` 只换 cookie（302 到 `/ui`、不下发时 401），不能调 API；`/` 重定向不带 token
 - 列表：三组数据、计数、repo 过滤
 - 详情：prompt/分支/PR/耗时 + 日志尾部格式化；未知任务 404
 - 派活：落库 queued + 返回 taskId；空 prompt 400；单英文词不被拦

@@ -291,18 +291,12 @@ ${CONFIG_HTML}
     repo: '', busy: false, detail: null, drag: null, taskLogFocus: false,
     history: { status: '', repo: '', range: '7', q: '', page: 1, pageSize: 20, total: 0 }
   };
-  var token = new URLSearchParams(location.search).get('token');
-  if (token) history.replaceState(null, '', location.pathname);
 
   function el(tag, cls, text) {
     var node = document.createElement(tag);
     if (cls) node.className = cls;
     if (text !== undefined && text !== null) node.textContent = String(text);
     return node;
-  }
-  function withToken(path) {
-    if (!token) return path;
-    return path + (path.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(token);
   }
   function toast(text, bad) {
     var box = document.getElementById('toast');
@@ -318,7 +312,7 @@ ${CONFIG_HTML}
   async function api(path, init) {
     var opts = Object.assign({ credentials: 'same-origin', headers: {} }, init || {});
     if (opts.body) opts.headers['content-type'] = 'application/json';
-    var res = await fetch(withToken(path), opts);
+    var res = await fetch(path, opts);
     if (res.status === 401) { showAuth(); throw new Error('未授权'); }
     var data = await res.json().catch(function () { return {}; });
     if (!res.ok || data.ok === false) {

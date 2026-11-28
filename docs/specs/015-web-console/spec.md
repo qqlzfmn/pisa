@@ -47,8 +47,8 @@ pisa core 的全部能力目前只能经聊天通道使用：定位任务、看�
 | --- | --- |
 | FR-001 | 守护进程启动时，若 `web.enabled` 为真，在 `127.0.0.1:<web.port>` 提供 HTTP 服务；`bun run web` 以同样的默认值直接启动带 Web 控制台的守护进程 |
 | FR-002 | `GET /ui` 返回单页控制台 HTML；`GET /` 重定向到 `/ui` |
-| FR-003 | 除 `/health` 外的路由要求 token：请求携带 `?token=`、`Authorization: Bearer`、`x-pisa-token` 头或 `pisa_web` cookie 之一；缺失或不匹配返回 401。`/health` 是监控采集入口，不鉴权，见 018-health-metrics |
-| FR-004 | `GET /ui?token=<token>` 用 `Set-Cookie` 记住 token，之后的同源请求不再需要 URL 参数 |
+| FR-003 | 除 `/health` 外的路由要求 token：请求携带 `Authorization: Bearer`、`x-pisa-token` 头或 `pisa_web` cookie 之一；缺失或不匹配返回 401。`/health` 是监控采集入口，不鉴权，见 018-health-metrics |
+| FR-004 | `?token=` 只做一次交换：`GET /ui?token=<token>` 与 `GET /?token=<token>` 校验通过后 302 到 `/ui`（`location` 不带参数）并下发 `pisa_web` cookie（`HttpOnly; SameSite=Strict; Path=/`）；错误 token 返回 401 且不下发 cookie。`?token=` 不进地址栏、历史与书签，也不能作为 `/api/*` 的凭证 |
 | FR-005 | `GET /api/tasks?repo=<别名>` 返回 `{ daemon, counts, total, repos, running, queued, finished }`；`repo` 只过滤三个列表，不过滤汇总计数 |
 | FR-006 | 任务 JSON 字段：`id`、`status`、`repo`、`prompt`、`branch`、`prUrl`、`createdAt`、`startedAt`、`endedAt`、`duration`（人类可读，运行中按当前时间算）、`summary`、`error` |
 | FR-007 | `GET /api/tasks/<id>` 返回 `{ task, logTail }`；日志尾部取 `.pisa/logs/<id>.log` 的最后 200 行，`{ts,stage,msg}` 行格式化为 `HH:MM:SS stage msg`，解析失败原样保留；任务不存在返回 404 |
@@ -64,7 +64,7 @@ pisa core 的全部能力目前只能经聊天通道使用：定位任务、看�
 ## 5. 验收
 
 1. `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:<port>/ui`（无 token）→ `401`
-2. 带正确 token 打开 `/ui` → 200，返回 HTML，并下发 `pisa_web` cookie
+2. `curl -s -D- 'http://…/ui?token=<token>'` → `302`、`location: /ui` 并下发 `pisa_web` cookie；带上该 cookie `GET /ui` → 200 HTML；`GET /api/tasks?token=<token>` → 401，`x-pisa-token` 头 → 200
 3. `GET /api/tasks` 返回三组列表与计数；带 `repo=<别名>` 时列表只剩该仓库
 4. 对一个有日志的任务 `GET /api/tasks/<id>` → 返回 prompt、分支、PR、耗时与日志尾部
 5. `POST /api/tasks {prompt:"修一下登录"}` → 任务落库为 `queued`，响应带 `taskId`

@@ -273,19 +273,40 @@ describe("web 控制台", () => {
       }
     });
 
-    test("/ui?token= 下发 cookie 并返回页面", async () => {
+    test("/ui?token= 换 cookie 后 302 到无参数地址，页面用 cookie 打开", async () => {
       const res = await call(`/ui?token=${TOKEN}`);
-      expect(res.status).toBe(200);
-      expect(res.headers.get("content-type")).toContain("text/html");
+      expect(res.status).toBe(302);
+      expect(res.headers.get("location")).toBe("/ui");
       expect(res.headers.get("set-cookie")).toContain(`pisa_web=${TOKEN}`);
       expect(res.headers.get("set-cookie")).toContain("HttpOnly");
-      expect(await res.text()).toContain("pisa 控制台");
+      const page = await call("/ui", { headers: { cookie: `pisa_web=${TOKEN}` } });
+      expect(page.status).toBe(200);
+      expect(page.headers.get("content-type")).toContain("text/html");
+      expect(await page.text()).toContain("pisa 控制台");
     });
 
-    test("/ 跳转到 /ui 并保留 token", async () => {
-      const res = await call(`/?token=${TOKEN}`, { redirect: "manual" });
-      expect(res.status).toBe(302);
-      expect(res.headers.get("location")).toBe(`/ui?token=${TOKEN}`);
+    test("?token= 不是 API 凭证，x-pisa-token 头照常放行", async () => {
+      const viaQuery = await call(`/api/tasks?token=${TOKEN}`);
+      expect(viaQuery.status).toBe(401);
+      const viaHeader = await call("/api/tasks", { headers: { "x-pisa-token": TOKEN } });
+      expect(viaHeader.status).toBe(200);
+    });
+
+    test("/ 跳转到 /ui，带 token 时顺手换 cookie 且地址栏不带 token", async () => {
+      const withToken = await call(`/?token=${TOKEN}`, { redirect: "manual" });
+      expect(withToken.status).toBe(302);
+      expect(withToken.headers.get("location")).toBe("/ui");
+      expect(withToken.headers.get("set-cookie")).toContain(`pisa_web=${TOKEN}`);
+      const plain = await call("/", { redirect: "manual" });
+      expect(plain.status).toBe(302);
+      expect(plain.headers.get("location")).toBe("/ui");
+      expect(plain.headers.get("set-cookie")).toBeNull();
+    });
+
+    test("入口页 token 错误 401，不下发 cookie", async () => {
+      const res = await call("/ui?token=wrong");
+      expect(res.status).toBe(401);
+      expect(res.headers.get("set-cookie")).toBeNull();
     });
 
     test("不支持的方法 405", async () => {

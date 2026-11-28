@@ -90,7 +90,7 @@ Worker 在独立 git worktree 里跑 agent。扩展按任务的运行能力清�
 
 - **IM**：`whitelist.users` 与 `whitelist.repos` 双重白名单，未授权用户不建任务（24 小时内只提示一次）。群里仍需要触发词；私聊可直接说需求。
 - **webhook**：只监听 `127.0.0.1`，请求头 `x-pisa-token` 必须等于环境变量里的 token；任务身份固定为配置的 `chatId` / `userId`，所以它也必须进白名单。要从外网调用，自己加反向代理与 TLS。
-- **Web 控制台**：只监听 `127.0.0.1`，`/ui` 与 `/api/*` 全部要 token（查询参数、`Authorization: Bearer`、`x-pisa-token`、`HttpOnly` cookie 任一），否则 401。页面派出的任务归 `web.userId`，同样要进白名单；取消与合并不再校验原请求者，因为浏览器里的操作由 token 直接认证。
+- **Web 控制台**：只监听 `127.0.0.1`，`/ui` 与 `/api/*` 全部要 token（`Authorization: Bearer`、`x-pisa-token`、`HttpOnly` cookie 任一），否则 401。启动日志里的 `?token=` 地址只用于换 cookie：交换后 302 到 `/ui`，token 不进地址栏、历史与书签，也不能当 API 凭证。页面派出的任务归 `web.userId`，同样要进白名单；取消与合并不再校验原请求者，因为浏览器里的操作由 token 直接认证。
 - **GitHub**：只处理正文以 `/pisa ` 开头的评论；评论作者默认不鉴权，任务归属由各仓库条目配置的 `chatId` / `userId` 决定；把 login 写进 `policy.sources.github.allowed` 后名单外评论被拒。`gh` token 从 `tokenEnv` 指定的环境变量读取。
 - **策略**：`policy.sources.<来源>` 声明名单、名单内外 × 是否 @ 的判定与接单方式（`auto`/`observe`/`off`），版本在任务上留痕；`/pisa resume` 前按当前策略重校验，降权后旧任务拉不起来。
 - **定时、探针、关键词**：都用配置里的身份开单，同样走白名单；触发不了的根因通常是身份不在白名单或缺少 `scheduler` 配置。
