@@ -1,9 +1,11 @@
 /**
  * 控制台单页：内联样式与原生脚本，不打包、不引框架。
  * 所有数据渲染都走 createElement + textContent，prompt 与日志不经过 innerHTML。
+ * 主视图只放概览统计与任务列表；设置、配置、趋势、历史、审计、任务详情都开页内弹框（web-ui-dialog.ts）。
  * 配置中心体积较大，HTML 与脚本片段拆在 web-ui-config.ts。
  */
 import { CONFIG_HTML, CONFIG_SCRIPT } from "./web-ui-config";
+import { DIALOG_CSS, DIALOG_SCRIPT } from "./web-ui-dialog";
 
 export const WEB_UI = `<!doctype html>
 <html lang="zh-CN">
@@ -50,7 +52,9 @@ export const WEB_UI = `<!doctype html>
   dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 12px; font-size: 13px; }
   dt { color: var(--muted); }
   dd { margin: 0; word-break: break-all; }
-  #detail { border-color: var(--accent); }
+  .stats { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+  .stat { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; display: grid; gap: 2px; }
+  .stat .num { font-size: 20px; font-weight: 600; line-height: 1.2; }
   .charts { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
   .chart { border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
   .chart h3 { margin: 0 0 4px; }
@@ -68,7 +72,8 @@ export const WEB_UI = `<!doctype html>
   .chip.queue::before { background: #bf8700; }
   .chip.running::before, .chip.rate::before { background: var(--ok); }
   .axis { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 2px; }
-  #toast { position: fixed; right: 16px; bottom: 16px; max-width: 420px; padding: 8px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); box-shadow: 0 4px 16px rgba(0,0,0,.15); font-size: 13px; white-space: pre-wrap; }
+  #toast { position: fixed; right: 16px; bottom: 16px; max-width: 420px; padding: 8px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); box-shadow: 0 4px 16px rgba(0,0,0,.15); font-size: 13px; white-space: pre-wrap; z-index: 20; }
+${DIALOG_CSS}
 </style>
 </head>
 <body>
@@ -77,131 +82,213 @@ export const WEB_UI = `<!doctype html>
   <span id="daemon" class="muted">连接中…</span>
   <div class="spacer"></div>
   <label class="muted">仓库 <select id="repo"><option value="">全部</option></select></label>
+  <button id="open-trend">趋势</button>
+  <button id="open-settings">设置</button>
+  <button id="open-config">配置</button>
+  <button id="open-history">历史</button>
+  <button id="open-audit">审计</button>
   <button id="refresh">刷新</button>
 </header>
 <main>
-  <section>
-    <h2>服务 <span id="service-note" class="badge"></span></h2>
+  <section id="overview">
+    <h2>概览 <span id="overview-note" class="badge"></span></h2>
+    <div class="stats">
+      <div class="stat"><span class="num" id="stat-running">-</span><span class="muted">运行中</span></div>
+      <div class="stat"><span class="num" id="stat-queued">-</span><span class="muted">排队</span></div>
+      <div class="stat"><span class="num" id="stat-paused">-</span><span class="muted">中断</span></div>
+      <div class="stat"><span class="num" id="stat-finished">-</span><span class="muted">最近完成</span></div>
+      <div class="stat"><span class="num" id="stat-success">-</span><span class="muted">24h 成功率</span></div>
+      <div class="stat"><span class="num" id="stat-p50">-</span><span class="muted">24h P50</span></div>
+      <div class="stat"><span class="num" id="stat-p95">-</span><span class="muted">24h P95</span></div>
+    </div>
     <div class="row">
       <span id="service-status" class="muted">读取中…</span>
-      <div class="spacer"></div>
-      <button id="service-start">启动</button>
-      <button id="service-stop" class="danger">停止</button>
-      <button id="service-restart">重启</button>
+      <span id="service-note" class="badge"></span>
     </div>
-    <pre id="service-commands" class="muted" hidden></pre>
-  </section>
-
-  <section>
-    <h2>派活</h2>
-    <textarea id="prompt" placeholder="描述要做的事；Enter 提交，Shift+Enter 换行"></textarea>
-    <div class="row">
-      <span id="dispatch-msg" class="muted"></span>
-      <div class="spacer"></div>
-      <button id="send" class="primary">派活</button>
-    </div>
-  </section>
-
-  <section>
-    <h2>持续改进 <span id="improve-status" class="badge"></span></h2>
-    <textarea id="improve-direction" placeholder="改进方向（下一轮提案使用；留空用默认方向）"></textarea>
-    <div class="row">
-      <label class="muted">间隔（秒）<input id="improve-interval" type="number" min="60" max="86400" style="width:110px"></label>
-      <span id="improve-msg" class="muted"></span>
-      <div class="spacer"></div>
-      <button id="improve-save">保存方向</button>
-      <button id="improve-start" class="primary">开始</button>
-      <button id="improve-pause">暂停</button>
-      <button id="improve-stop" class="danger">停止</button>
-    </div>
-  </section>
-
-  <section>
-    <h2>趋势 <span id="metrics-range" class="badge"></span></h2>
-    <div class="charts" id="charts"></div>
   </section>
 
   <section>
     <h2>运行中 <span id="count-running" class="badge"></span></h2>
-    <table><thead><tr><th>任务号</th><th>优先级</th><th>仓库</th><th>状态</th><th>阶段</th><th>耗时</th><th>内容</th><th>分支</th><th>PR</th><th>操作</th></tr></thead><tbody id="rows-running"></tbody></table>
+    <table><thead><tr><th>任务号</th><th>仓库</th><th>状态</th><th>阶段</th><th>耗时</th><th>内容</th><th>操作</th></tr></thead><tbody id="rows-running"></tbody></table>
   </section>
 
   <section>
     <h2>排队 <span id="count-queued" class="badge"></span></h2>
-    <table><thead><tr><th>任务号</th><th>优先级</th><th>仓库</th><th>状态</th><th>阶段</th><th>耗时</th><th>内容</th><th>分支</th><th>PR</th><th>操作</th></tr></thead><tbody id="rows-queued"></tbody></table>
+    <table><thead><tr><th>任务号</th><th>仓库</th><th>状态</th><th>阶段</th><th>耗时</th><th>内容</th><th>操作</th></tr></thead><tbody id="rows-queued"></tbody></table>
   </section>
 
   <section>
     <h2>最近完成 <span id="count-finished" class="badge"></span></h2>
-    <table><thead><tr><th>任务号</th><th>优先级</th><th>仓库</th><th>状态</th><th>阶段</th><th>耗时</th><th>内容</th><th>分支</th><th>PR</th><th>操作</th></tr></thead><tbody id="rows-finished"></tbody></table>
-  </section>
-
-  <section id="detail" hidden></section>
-
-  <section>
-    <h2>历史 <span id="history-total" class="badge"></span></h2>
-    <div class="row" style="flex-wrap:wrap">
-      <select id="history-status">
-        <option value="">全部状态</option>
-        <option value="paused">中断</option>
-        <option value="failed">失败</option>
-        <option value="cancelled">取消</option>
-        <option value="succeeded">成功</option>
-        <option value="rewound">已撤销</option>
-        <option value="queued">排队</option>
-        <option value="running">运行中</option>
-      </select>
-      <select id="history-repo"><option value="">全部仓库</option></select>
-      <select id="history-range">
-        <option value="1">最近 24 小时</option>
-        <option value="7" selected>最近 7 天</option>
-        <option value="30">最近 30 天</option>
-        <option value="0">全部时间</option>
-      </select>
-      <input id="history-q" placeholder="关键词：任务号或内容" style="max-width:240px">
-      <button id="history-search">筛选</button>
-      <button id="history-refresh">刷新</button>
-    </div>
-    <div id="history-summary" class="muted"></div>
-    <table><thead><tr><th>任务号</th><th>优先级</th><th>仓库</th><th>状态</th><th>阶段</th><th>耗时</th><th>内容</th><th>分支</th><th>PR</th><th>操作</th></tr></thead><tbody id="rows-history"></tbody></table>
-    <div class="row">
-      <button id="history-prev">上一页</button>
-      <span id="history-page" class="muted"></span>
-      <button id="history-next">下一页</button>
-    </div>
-  </section>
-
-  <section>
-    <h2>仓库 <span id="repo-count" class="badge"></span></h2>
-    <table><thead><tr><th>别名</th><th>路径</th><th>主干</th><th>remote</th><th>启用</th><th>操作</th></tr></thead><tbody id="rows-repos"></tbody></table>
-    <div class="form-grid" style="margin-top:8px">
-      <label>别名<input id="repo-alias" placeholder="demo"></label>
-      <label>路径<input id="repo-path" placeholder="/path/to/repo"></label>
-      <label>主干<input id="repo-branch" placeholder="main"></label>
-      <label>remote<input id="repo-remote" placeholder="origin（可选，填了就校验可达）"></label>
-    </div>
-    <div class="row">
-      <span id="repo-msg" class="muted"></span>
-      <div class="spacer"></div>
-      <button id="repo-add" class="primary">新增仓库</button>
-    </div>
-    <p class="muted">新增/移除只改配置文件（保留 .bak），绝不删除磁盘文件；重启 pisa 后生效。</p>
-  </section>
-
-${CONFIG_HTML}
-
-  <section>
-    <h2>审计 <span id="audit-path" class="muted"></span></h2>
-    <table><thead><tr><th>时间</th><th>动作</th><th>对象</th><th>结果</th><th>详情</th></tr></thead><tbody id="rows-audit"></tbody></table>
+    <table><thead><tr><th>任务号</th><th>仓库</th><th>状态</th><th>阶段</th><th>耗时</th><th>内容</th><th>操作</th></tr></thead><tbody id="rows-finished"></tbody></table>
   </section>
 </main>
+
+<div class="modal-backdrop" id="modal-settings" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-header">
+      <h2 id="settings-title">设置</h2>
+      <div class="spacer"></div>
+      <button id="settings-close" class="modal-close" data-close aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <section>
+        <h2>派活</h2>
+        <textarea id="prompt" placeholder="描述要做的事；Enter 提交，Shift+Enter 换行"></textarea>
+        <div class="row">
+          <span id="dispatch-msg" class="muted"></span>
+          <div class="spacer"></div>
+          <button id="send" class="primary">派活</button>
+        </div>
+      </section>
+
+      <section>
+        <h2>服务</h2>
+        <div class="row">
+          <button id="service-start">启动</button>
+          <button id="service-stop" class="danger">停止</button>
+          <button id="service-restart">重启</button>
+        </div>
+        <pre id="service-commands" class="muted" hidden></pre>
+      </section>
+
+      <section>
+        <h2>持续改进 <span id="improve-status" class="badge"></span></h2>
+        <textarea id="improve-direction" placeholder="改进方向（下一轮提案使用；留空用默认方向）"></textarea>
+        <div class="row">
+          <label class="muted">间隔（秒）<input id="improve-interval" type="number" min="60" max="86400" style="width:110px"></label>
+          <span id="improve-msg" class="muted"></span>
+          <div class="spacer"></div>
+          <button id="improve-save">保存方向</button>
+          <button id="improve-start" class="primary">开始</button>
+          <button id="improve-pause">暂停</button>
+          <button id="improve-stop" class="danger">停止</button>
+        </div>
+      </section>
+
+      <section>
+        <h2>仓库 <span id="repo-count" class="badge"></span></h2>
+        <table><thead><tr><th>别名</th><th>路径</th><th>主干</th><th>remote</th><th>启用</th><th>操作</th></tr></thead><tbody id="rows-repos"></tbody></table>
+        <div class="form-grid" style="margin-top:8px">
+          <label>别名<input id="repo-alias" placeholder="demo"></label>
+          <label>路径<input id="repo-path" placeholder="/path/to/repo"></label>
+          <label>主干<input id="repo-branch" placeholder="main"></label>
+          <label>remote<input id="repo-remote" placeholder="origin（可选，填了就校验可达）"></label>
+        </div>
+        <div class="row">
+          <span id="repo-msg" class="muted"></span>
+          <div class="spacer"></div>
+          <button id="repo-add" class="primary">新增仓库</button>
+        </div>
+        <p class="muted">新增/移除只改配置文件（保留 .bak），绝不删除磁盘文件；重启 pisa 后生效。</p>
+      </section>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="modal-trend" hidden>
+  <div class="modal large" role="dialog" aria-modal="true" aria-labelledby="trend-title">
+    <div class="modal-header">
+      <h2 id="trend-title">趋势</h2>
+      <span id="metrics-range" class="badge"></span>
+      <div class="spacer"></div>
+      <button id="trend-close" class="modal-close" data-close aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="charts" id="charts"></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="modal-history" hidden>
+  <div class="modal large" role="dialog" aria-modal="true" aria-labelledby="history-title">
+    <div class="modal-header">
+      <h2 id="history-title">历史</h2>
+      <span id="history-total" class="badge"></span>
+      <div class="spacer"></div>
+      <button id="history-close" class="modal-close" data-close aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="row" style="margin-top:0;flex-wrap:wrap">
+        <select id="history-status">
+          <option value="">全部状态</option>
+          <option value="paused">中断</option>
+          <option value="failed">失败</option>
+          <option value="cancelled">取消</option>
+          <option value="succeeded">成功</option>
+          <option value="rewound">已撤销</option>
+          <option value="queued">排队</option>
+          <option value="running">运行中</option>
+        </select>
+        <select id="history-repo"><option value="">全部仓库</option></select>
+        <select id="history-range">
+          <option value="1">最近 24 小时</option>
+          <option value="7" selected>最近 7 天</option>
+          <option value="30">最近 30 天</option>
+          <option value="0">全部时间</option>
+        </select>
+        <input id="history-q" placeholder="关键词：任务号或内容" style="max-width:240px">
+        <button id="history-search">筛选</button>
+        <button id="history-refresh">刷新</button>
+      </div>
+      <div id="history-summary" class="muted"></div>
+      <table><thead><tr><th>任务号</th><th>仓库</th><th>状态</th><th>阶段</th><th>耗时</th><th>内容</th><th>操作</th></tr></thead><tbody id="rows-history"></tbody></table>
+      <div class="row">
+        <button id="history-prev">上一页</button>
+        <span id="history-page" class="muted"></span>
+        <button id="history-next">下一页</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="modal-audit" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="audit-title">
+    <div class="modal-header">
+      <h2 id="audit-title">审计</h2>
+      <span id="audit-path" class="muted"></span>
+      <div class="spacer"></div>
+      <button id="audit-close" class="modal-close" data-close aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <table><thead><tr><th>时间</th><th>动作</th><th>对象</th><th>结果</th><th>详情</th></tr></thead><tbody id="rows-audit"></tbody></table>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="modal-task" hidden>
+  <div class="modal large" role="dialog" aria-modal="true" aria-labelledby="task-title">
+    <div class="modal-header">
+      <h2 id="task-title">任务详情</h2>
+      <div class="spacer"></div>
+      <button id="task-close" class="modal-close" data-close aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="detail"></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="modal-config" hidden>
+  <div class="modal large" role="dialog" aria-modal="true" aria-labelledby="config-modal-title">
+    <div class="modal-header">
+      <h2 id="config-modal-title">配置中心</h2>
+      <span id="config-path" class="muted"></span>
+      <div class="spacer"></div>
+      <button id="config-close" class="modal-close" data-close aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+${CONFIG_HTML}
+    </div>
+  </div>
+</div>
+
 <div id="toast" hidden></div>
 
 <script>
 (function () {
   'use strict';
   var state = {
-    repo: '', busy: false, detail: null, drag: null,
+    repo: '', busy: false, detail: null, drag: null, taskLogFocus: false,
     history: { status: '', repo: '', range: '7', q: '', page: 1, pageSize: 20, total: 0 }
   };
   var token = new URLSearchParams(location.search).get('token');
@@ -253,10 +340,19 @@ ${CONFIG_HTML}
     if (placeholder) input.placeholder = placeholder;
     return input;
   }
+${DIALOG_SCRIPT}
+  var dialogs = createDialogs(document);
+  var MODALS = {
+    settings: 'modal-settings', trend: 'modal-trend', history: 'modal-history',
+    audit: 'modal-audit', task: 'modal-task', config: 'modal-config'
+  };
+  function modalEl(name) { return document.getElementById(MODALS[name]); }
+  function openModal(name, onClose) { dialogs.open(modalEl(name), onClose); }
+  Object.keys(MODALS).forEach(function (name) { dialogs.attach(modalEl(name)); });
+
   var PRIORITY_LABEL = { high: '高', normal: '普通', low: '低' };
   function priorityText(value) { return PRIORITY_LABEL[value] || '普通'; }
-  function prioritySelect(task, editable) {
-    if (!editable) return el('span', 'muted', priorityText(task.queuePriority));
+  function prioritySelect(task) {
     var select = el('select');
     ['high', 'normal', 'low'].forEach(function (value) {
       var option = el('option', null, priorityText(value) + ' · ' + value);
@@ -270,34 +366,7 @@ ${CONFIG_HTML}
     });
     return select;
   }
-  function taskActions(task, kind) {
-    var box = el('div', 'row');
-    box.style.marginTop = '0';
-    function act(label, cls, run) {
-      var btn = el('button', cls, label);
-      btn.addEventListener('click', run);
-      box.appendChild(btn);
-    }
-    if (kind === 'queued') {
-      act('开始', 'primary', function () {
-        queueWrite('/api/queue', { confirm: true, id: task.id, zone: 'running' }, '已置顶并尝试启动');
-      });
-      act('回队列', null, function () {
-        queueWrite('/api/tasks/' + encodeURIComponent(task.id) + '/requeue', { confirm: true }, '已放回队列');
-      });
-    } else if (kind === 'running') {
-      act('回队列', null, function () {
-        if (!confirm('停止 ' + task.id + ' 并放回队列？\\n\\n保留分支、工作副本与会话，Worker 退出后重新排队。')) return;
-        queueWrite('/api/queue', { confirm: true, id: task.id, zone: 'queued' }, '正在停止并放回队列');
-      });
-      act('停止', 'danger', function () {
-        if (!confirm('取消任务 ' + task.id + '？')) return;
-        writeAction('/api/tasks/' + encodeURIComponent(task.id) + '/cancel', { confirm: true }, '已取消 ' + task.id);
-      });
-    }
-    return box;
-  }
-  function taskRow(task, index, kind) {
+  function taskRow(task, kind) {
     var row = el('tr');
     row.dataset.id = task.id;
     if (kind === 'running' || kind === 'queued') {
@@ -310,9 +379,8 @@ ${CONFIG_HTML}
     }
     var idBtn = el('button', 'link', task.id);
     idBtn.title = '查看详情';
-    idBtn.addEventListener('click', function () { openDetail(task.id); });
+    idBtn.addEventListener('click', function () { openTask(task.id); });
     cell(row, idBtn, 'num');
-    cell(row, prioritySelect(task, kind === 'running' || kind === 'queued'), 'num');
     cell(row, el('span', null, task.repo));
     cell(row, el('span', task.status === 'failed' ? 'bad' : (task.status === 'succeeded' ? 'ok' : null), task.statusLabel));
     cell(row, el('span', null, task.stage + '（' + task.stageLabel + '）'), 'num');
@@ -320,17 +388,10 @@ ${CONFIG_HTML}
     var prompt = el('div', 'prompt', task.prompt);
     prompt.title = task.prompt;
     cell(row, prompt, 'prompt');
-    cell(row, el('span', null, task.branch || '-'));
-    if (task.prUrl) {
-      var link = el('a', null, 'PR');
-      link.href = task.prUrl;
-      link.target = '_blank';
-      link.rel = 'noopener';
-      cell(row, link);
-    } else {
-      cell(row, el('span', 'muted', '-'));
-    }
-    cell(row, taskActions(task, kind), 'num');
+    var log = el('button', 'link', '日志');
+    log.title = '打开日志';
+    log.addEventListener('click', function () { openTask(task.id, true); });
+    cell(row, log, 'num');
     return row;
   }
   function fillRows(id, tasks, kind) {
@@ -339,19 +400,18 @@ ${CONFIG_HTML}
     if (!tasks.length) {
       var row = el('tr');
       var td = el('td', 'muted', '（空）');
-      td.colSpan = 10;
+      td.colSpan = 7;
       row.appendChild(td);
       body.appendChild(row);
       return;
     }
-    tasks.forEach(function (task, index) { body.appendChild(taskRow(task, index, kind)); });
+    tasks.forEach(function (task) { body.appendChild(taskRow(task, kind)); });
   }
   function renderBoard(data) {
     var daemon = document.getElementById('daemon');
     daemon.className = data.daemon.alive ? 'muted' : 'muted bad';
     daemon.textContent = '守护进程' + (data.daemon.alive ? '在线' : '离线') +
-      '（心跳 ' + (data.daemon.ageMs === null ? '无记录' : Math.round(data.daemon.ageMs / 1000) + 's 前') + '）' +
-      ' · 运行 ' + data.counts.running + ' / 排队 ' + data.counts.queued + ' / 中断 ' + data.counts.paused;
+      '（心跳 ' + (data.daemon.ageMs === null ? '无记录' : Math.round(data.daemon.ageMs / 1000) + 's 前') + '）';
     var select = document.getElementById('repo');
     if (select.options.length <= 1 && data.repos.length) {
       data.repos.forEach(function (alias) {
@@ -361,6 +421,11 @@ ${CONFIG_HTML}
       });
       select.value = state.repo;
     }
+    document.getElementById('stat-running').textContent = String(data.counts.running);
+    document.getElementById('stat-queued').textContent = String(data.counts.queued);
+    document.getElementById('stat-paused').textContent = String(data.counts.paused);
+    document.getElementById('stat-finished').textContent = String(data.finished.length);
+    document.getElementById('overview-note').textContent = '运行 ' + data.counts.running + ' / 排队 ' + data.counts.queued + ' / 中断 ' + data.counts.paused;
     document.getElementById('count-running').textContent = data.running.length + ' 条';
     document.getElementById('count-queued').textContent = data.queued.length + ' 条';
     document.getElementById('count-finished').textContent = data.finished.length + ' 条（最多 20）';
@@ -485,6 +550,9 @@ ${CONFIG_HTML}
     var summary = data.summary;
     document.getElementById('metrics-range').textContent = data.hours + ' 小时 · 完成 ' + summary.finished +
       ' · 成功率 ' + fmtRate(summary.successRate) + ' · P50 ' + fmtMs(summary.p50Ms) + ' · P95 ' + fmtMs(summary.p95Ms);
+    document.getElementById('stat-success').textContent = fmtRate(summary.successRate);
+    document.getElementById('stat-p50').textContent = fmtMs(summary.p50Ms);
+    document.getElementById('stat-p95').textContent = fmtMs(summary.p95Ms);
     var box = document.getElementById('charts');
     box.textContent = '';
     var buckets = data.buckets || [];
@@ -710,7 +778,7 @@ ${CONFIG_HTML}
       state.busy = false;
       document.body.style.cursor = '';
       await loadBoard();
-      if (state.detail) await openDetail(state.detail.id);
+      if (state.detail && dialogs.isOpen(modalEl('task'))) await openDetail(state.detail.id);
       await loadAudit();
     }
   }
@@ -783,13 +851,12 @@ ${CONFIG_SCRIPT}
   }
   function renderDetail(data) {
     state.detail = data.task;
+    document.getElementById('task-title').textContent = '任务 ' + data.task.id;
     var box = document.getElementById('detail');
     box.textContent = '';
-    box.hidden = false;
-    var head = el('h2');
-    head.appendChild(el('span', null, '任务 ' + data.task.id));
-    var headSpacer = el('span', 'spacer');
-    head.appendChild(headSpacer);
+
+    var toolbar = el('div', 'row');
+    toolbar.style.marginTop = '0';
     var copy = el('button', null, '复制任务号');
     copy.addEventListener('click', async function () {
       try {
@@ -801,16 +868,14 @@ ${CONFIG_SCRIPT}
     });
     var reload = el('button', null, '刷新');
     reload.addEventListener('click', function () { openDetail(data.task.id); });
-    var close = el('button', null, '关闭');
-    close.addEventListener('click', function () { box.hidden = true; state.detail = null; });
-    head.appendChild(copy);
-    head.appendChild(reload);
-    head.appendChild(close);
-    box.appendChild(head);
+    toolbar.appendChild(copy);
+    toolbar.appendChild(reload);
+    box.appendChild(toolbar);
 
     var dl = el('dl');
     detailRow(dl, '状态', data.task.statusLabel);
     detailRow(dl, '阶段', data.task.stage + '（' + data.task.stageLabel + '）');
+    detailRow(dl, '优先级', prioritySelect(data.task));
     detailRow(dl, '仓库', data.task.repo);
     detailRow(dl, '耗时', data.task.duration);
     detailRow(dl, '分支', data.task.branch);
@@ -831,23 +896,38 @@ ${CONFIG_SCRIPT}
     box.appendChild(dl);
 
     var actions = el('div', 'row');
-    var cancel = el('button', 'danger', '取消任务');
-    var cancellable = data.task.status === 'queued' || data.task.status === 'running' || data.task.status === 'paused';
-    cancel.disabled = !cancellable;
-    cancel.addEventListener('click', function () {
+    function act(label, cls, enabled, run) {
+      var btn = el('button', cls, label);
+      btn.disabled = !enabled;
+      btn.addEventListener('click', run);
+      actions.appendChild(btn);
+    }
+    var status = data.task.status;
+    if (status === 'queued') {
+      act('开始', 'primary', true, function () {
+        queueWrite('/api/queue', { confirm: true, id: data.task.id, zone: 'running' }, '已置顶并尝试启动');
+      });
+    }
+    if (status === 'running') {
+      act('回队列', null, true, function () {
+        if (!confirm('停止 ' + data.task.id + ' 并放回队列？\\n\\n保留分支、工作副本与会话，Worker 退出后重新排队。')) return;
+        queueWrite('/api/queue', { confirm: true, id: data.task.id, zone: 'queued' }, '正在停止并放回队列');
+      });
+      act('停止', 'danger', true, function () {
+        if (!confirm('取消任务 ' + data.task.id + '？')) return;
+        writeAction('/api/tasks/' + encodeURIComponent(data.task.id) + '/cancel', { confirm: true }, '已取消 ' + data.task.id);
+      });
+    }
+    act('取消任务', 'danger', status === 'queued' || status === 'running' || status === 'paused', function () {
       if (!confirm('取消任务 ' + data.task.id + '？')) return;
-      writeAction('/api/tasks/' + data.task.id + '/cancel', { confirm: true }, '已取消 ' + data.task.id);
+      writeAction('/api/tasks/' + encodeURIComponent(data.task.id) + '/cancel', { confirm: true }, '已取消 ' + data.task.id);
     });
-    var merge = el('button', 'primary', '合并到主干');
-    merge.disabled = data.task.status !== 'succeeded' || !data.task.branch;
-    merge.addEventListener('click', function () {
+    act('合并到主干', 'primary', status === 'succeeded' && !!data.task.branch, function () {
       var tips = '把 ' + data.task.branch + ' 合并到 ' + (data.task.baseRef || '主干') + '？\\n\\n合并会先验证（有测试就跑测试），通过后快进主干；失败不会改动主干。';
       if (!confirm(tips)) return;
-      writeAction('/api/tasks/' + data.task.id + '/merge', { confirm: true }, '已合并 ' + data.task.id);
+      writeAction('/api/tasks/' + encodeURIComponent(data.task.id) + '/merge', { confirm: true }, '已合并 ' + data.task.id);
     });
-    var rewind = el('button', 'danger', '撤销…');
-    rewind.disabled = !(data.task.status === 'succeeded' || data.task.status === 'failed' || data.task.status === 'cancelled');
-    rewind.addEventListener('click', async function () {
+    act('撤销…', 'danger', status === 'succeeded' || status === 'failed' || status === 'cancelled', async function () {
       state.busy = true;
       try {
         var preview = await api('/api/tasks/' + encodeURIComponent(data.task.id) + '/rewind');
@@ -867,16 +947,17 @@ ${CONFIG_SCRIPT}
         state.busy = false;
       }
     });
-    actions.appendChild(cancel);
-    actions.appendChild(merge);
-    actions.appendChild(rewind);
     box.appendChild(actions);
 
     box.appendChild(el('h2', null, 'Prompt'));
-    var prompt = el('pre', null, data.task.prompt);
-    box.appendChild(prompt);
+    box.appendChild(el('pre', null, data.task.prompt));
     box.appendChild(el('h2', null, '日志尾部（最后 ' + data.logTail.length + ' 行）'));
-    box.appendChild(el('pre', null, data.logTail.length ? data.logTail.join('\\n') : '（还没有日志）'));
+    var log = el('pre', null, data.logTail.length ? data.logTail.join('\\n') : '（还没有日志）');
+    box.appendChild(log);
+    if (state.taskLogFocus) {
+      state.taskLogFocus = false;
+      if (log.scrollIntoView) log.scrollIntoView({ block: 'start' });
+    }
   }
   async function openDetail(id) {
     try {
@@ -884,6 +965,11 @@ ${CONFIG_SCRIPT}
     } catch (err) {
       toast(err.message, true);
     }
+  }
+  function openTask(id, focusLog) {
+    state.taskLogFocus = !!focusLog;
+    openModal('task', function () { state.detail = null; state.taskLogFocus = false; });
+    openDetail(id);
   }
   async function writeAction(path, body, doneText) {
     state.busy = true;
@@ -898,7 +984,7 @@ ${CONFIG_SCRIPT}
       state.busy = false;
       document.body.style.cursor = '';
       await loadBoard();
-      if (state.detail) await openDetail(state.detail.id);
+      if (state.detail && dialogs.isOpen(modalEl('task'))) await openDetail(state.detail.id);
       await loadAudit();
     }
   }
@@ -942,6 +1028,28 @@ ${CONFIG_SCRIPT}
     state.repo = event.target.value;
     loadBoard();
   });
+  document.getElementById('open-settings').addEventListener('click', function () {
+    openModal('settings');
+    loadService();
+    loadImprove();
+    loadRepos();
+  });
+  document.getElementById('open-trend').addEventListener('click', function () {
+    openModal('trend');
+    loadMetrics();
+  });
+  document.getElementById('open-history').addEventListener('click', function () {
+    openModal('history');
+    loadHistory();
+  });
+  document.getElementById('open-audit').addEventListener('click', function () {
+    openModal('audit');
+    loadAudit();
+  });
+  document.getElementById('open-config').addEventListener('click', function () {
+    openModal('config');
+    loadConfigForm();
+  });
   document.getElementById('send').addEventListener('click', dispatch);
   document.getElementById('prompt').addEventListener('keydown', function (event) {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
@@ -980,10 +1088,8 @@ ${CONFIG_SCRIPT}
   bindQueueDnD();
   loadBoard();
   loadMetrics();
-  loadAudit();
   loadService();
   loadImprove();
-  loadHistory();
   loadRepos();
   setInterval(function () {
     if (!state.busy && !document.hidden) refreshAll();

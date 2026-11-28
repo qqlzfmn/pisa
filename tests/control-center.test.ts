@@ -516,4 +516,19 @@ describe("控制中心页面", () => {
     const used = new Set([...script.matchAll(/(?:getElementById|field)\('([\w-]+)'\)/g)].map((match) => match[1] as string));
     expect([...used].filter((id) => !ids.has(id))).toEqual([]);
   });
+
+  test("主视图只留概览与任务列表，细节入口开页内弹框", () => {
+    const main = WEB_UI.slice(WEB_UI.indexOf("<main>"), WEB_UI.indexOf("</main>"));
+    for (const id of ["overview", "rows-running", "rows-queued", "rows-finished"]) {
+      expect(main).toContain(`id="${id}"`);
+    }
+    for (const moved of ["配置中心", "rows-audit", "rows-history", "rows-repos", "service-start", "improve-start", "charts"]) {
+      expect(main).not.toContain(moved);
+    }
+    for (const entry of ["open-trend", "open-settings", "open-config", "open-history", "open-audit"]) {
+      expect(WEB_UI).toContain(`id="${entry}"`);
+    }
+    expect(WEB_UI.match(/class="modal-backdrop"/g)).toHaveLength(6);
+    expect(WEB_UI).toContain("@media (max-width: 720px)");
+  });
 });

@@ -2,6 +2,7 @@
 
 - 状态：implemented
 - 关联：026（管理 API）、027（配置中心）、021（Web 控制台 Phase 2）、023（槽位优先级）、010（状态板）
+- 迭代：031（管理页信息分层：主视图只留概览与任务列表，细节进页内弹框）
 - 改进项：`seed:uiux-control-center`
 - 依赖：Bun、SQLite、`src/web.ts` 的 `127.0.0.1` 服务与 token
 

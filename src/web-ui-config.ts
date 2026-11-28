@@ -3,7 +3,6 @@
  * 脚本刻意不用模板字符串：它本身是模板字符串的内容，反引号与 ${ 会打断拼接。
  */
 export const CONFIG_HTML = `  <section id="config">
-    <h2>配置中心 <span id="config-path" class="muted"></span></h2>
     <div class="muted" id="config-note">保存只改文件，重启 pisa 后生效；token/secret 只填环境变量名，页面不读取也不显示值。</div>
 
     <h3>基础</h3>
@@ -519,5 +518,4 @@ export const CONFIG_SCRIPT = `
   field('load-config').addEventListener('click', loadConfigForm);
   field('save-config').addEventListener('click', saveConfig);
   field('restart-pisa').addEventListener('click', restartPisa);
-  loadConfigForm();
 `;

@@ -39,6 +39,7 @@
 
 ### 变更
 
+- 管理页信息分层：主视图只留概览统计（运行/排队/中断/最近完成/24h 成功率与分位）与运行中、排队、最近完成三张摘要表；服务、派活、持续改进、趋势、历史、仓库、配置中心、审计、任务详情改为页内大弹框（X、遮罩、Esc 关闭，焦点还原与 Tab 循环，打开时锁定滚动，≤720px 全屏），任务列表只留任务号/仓库/状态/阶段/耗时/内容/日志，优先级编辑与动作进任务弹框（`src/web-ui.ts`、`src/web-ui-dialog.ts`、`src/web-ui-config.ts`、`tests/web-ui-dialog.test.ts`、`tests/ui-dom.ts`、`docs/specs/031-layered-modals/`）
 - `/pisa retry <任务号>`：把重试耗尽的交付动作放回队列立即补做，成功时补记 `task_effects` 并清掉 `delivery_error`（`src/router.ts`、`src/config.ts`）
 - 交付提交按路径拦截敏感文件：`.github/workflows/**`、`.github/actions/**`、`.env*`、`*.pem`、`*.key`、`id_*`、`.npmrc`、`.netrc`、`**/secrets*` 用 `git reset` 剔出索引，回执列出未提交路径；全部被拦时不产生空提交
 - 推送、建 PR、回帖改为经 outbox 执行：失败不再只记日志，退避到期后自动补发；建 PR 失败仍退回 `compare` 链接，任务终态不变
