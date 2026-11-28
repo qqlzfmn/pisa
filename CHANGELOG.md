@@ -23,6 +23,7 @@
 
 ### 修复
 
+- 交付有上限、失败不再假成功：`commitAll`/`pushBranch`/`createPr`/`findPr` 支持 `delivery.timeoutSec`（默认 600 秒），到点 SIGKILL，`deliver` 的等待同样有预算，网络半挂不再占住槽位、取消请求也能被处理；推送失败或超时不再把任务判 `failed`（此前 `cancelTask` 会删掉刚入队的 push 行），改为任务 `succeeded` + `tasks.delivery_error`「推送未完成，已入队重试」，行留在 outbox 退避重试；重试耗尽时 `EffectQueue.onTerminal` 把「推送失败，已停止重试」写回任务且同一任务只提醒一次，`/pisa status` 标「交付未完成」，`/pisa reconcile` 列出该任务与 `/pisa retry <任务号>`（`src/git.ts`、`src/deliver.ts`、`src/effects.ts`、`src/router.ts`、`src/store.ts`、`src/status.ts`、`src/reconcile.ts`、`tests/deliver.test.ts`、`tests/effects.test.ts`、`tests/router.test.ts`、`docs/specs/028-delivery-reliability/`）
 - 取消/超时不再只杀直接子进程：Worker 以独立进程组启动，取消、超时、卡死与正常退出后都对整组补 `SIGKILL`，`Worker.run` 等到组内进程全部退出才返回，之后 Router 才删工作副本、写终态；agent 派生的孙进程不会在已删除的目录里继续写，也不会再持有 stdout/stderr 让 `run()` 挂住（`src/worker.ts`、`tests/worker.test.ts`、`docs/specs/001-router-worker/spec.md`）
 - 会话 id 不再依赖过程消息开关落库：`notifications.progress` 默认关闭时 Router 仍轮询进度文件写入 `session_id`，Worker 结束时再补读一次最后一行；默认配置下崩溃的中断任务现在能判为 `paused` 并用 `/pisa resume` 续跑，开关只控制转发（`src/router.ts`、`tests/router.test.ts`、`docs/specs/005-crash-resume/`）
 - 恢复前重校验：`/pisa resume` 按任务记录的来源与原发起人用当前策略重判，并重跑白名单与仓库检查；降权、名单外或来源关闭时拒绝恢复并回 `旧版本 → 当前版本`（此前被降权的用户仍能拉起中断任务）
@@ -36,6 +37,7 @@
 
 ### 变更
 
+- `/pisa retry <任务号>`：把重试耗尽的交付动作放回队列立即补做，成功时补记 `task_effects` 并清掉 `delivery_error`（`src/router.ts`、`src/config.ts`）
 - 交付提交按路径拦截敏感文件：`.github/workflows/**`、`.github/actions/**`、`.env*`、`*.pem`、`*.key`、`id_*`、`.npmrc`、`.netrc`、`**/secrets*` 用 `git reset` 剔出索引，回执列出未提交路径；全部被拦时不产生空提交
 - 推送、建 PR、回帖改为经 outbox 执行：失败不再只记日志，退避到期后自动补发；建 PR 失败仍退回 `compare` 链接，任务终态不变
 - README 从配置说明改为产品首页：一句话定位、三类读者路径、30 秒上手、架构图与分层表、三个带预期输出的场景、与 CNB NPC / Copilot cloud agent 的边界对比、FAQ、已知限制、演示 GIF（`docs/assets/demo.gif`）

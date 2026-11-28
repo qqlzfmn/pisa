@@ -68,7 +68,7 @@ core 内部模块关系：
 | `scheduler.ts` | cron 到点开单 | 构造时注入 `enqueue` |
 | `proactive.ts` | 群聊关键词与定时探针 | 构造时注入 `enqueue` |
 | `rewind.ts` | 撤销计划与执行（纯逻辑 + 探测接口注入） | `planRewind`、`applyRewind` |
-| `reconcile.ts` | 资源对账：任务记录与分支/工作副本/PR 的差异（纯计划 + 执行） | `planReconcile`、`applyReconcile`、`formatReconcile` |
+| `reconcile.ts` | 资源对账：任务记录与分支/工作副本/PR/交付的差异（纯计划 + 执行） | `planReconcile`、`applyReconcile`、`formatReconcile` |
 | `stage.ts` / `status.ts` | 任务阶段规则表与对外投影：阶段、JSON 字段、看板文本 | `taskStage()`、`taskJson()`、`formatStatusBoard()` |
 | `metrics.ts` | 指标聚合：24h 汇总与按小时历史（成功率、耗时分位、队列/运行采样）；看板、CLI、`/health` 与 `/api/metrics` 共用 | `computeWindowMetrics()`、`windowMetrics()`、`metricHistory()`、`percentile()` |
 | `web.ts` / `web-ui.ts` / `web-ui-config.ts` | 本机控制台：HTTP 外壳 + 单页（配置中心片段单独成文件）；写操作转成 `IncomingMessage` 交给 `router.handle`，不复制鉴权与状态机；配置编辑复用 `config-edit.ts`，撤销复用 `Router.rewindPreview/rewindExecute`，重启入口调用注入的 `shutdown` | `createWebApp()`、`startWebServer()`、`ReplyBus`、`CONFIG_HTML`、`CONFIG_SCRIPT` |
@@ -161,8 +161,8 @@ cancelled ─┘
 6. **工作副本**（`runTask`，`src/router.ts`）。`resuming` 用工作副本是否存在判断；新建时 `git worktree add -b <branch> <workdir> <baseRef|baseBranch|HEAD>`，随后记两条副作用（`worktree`、`branch`；共用父分支时 `detail="shared"`），回 `开始执行`，启动进度转发。
 7. **执行**（`Worker.run`，`src/worker.ts`）。`adapter.buildArgs` 生成命令行（omp：`-e <extension> [-r <sessionId>] --mode=json -p <prompt> --cwd <workdir>`），`Bun.spawn` 的 cwd 就是工作副本，环境变量附带 `PISA_WORKDIR`、`PISA_PROGRESS_FILE`。超时按 `worker.timeoutSec`（默认 3600s）`SIGTERM`，10s 后 `SIGKILL`；取消每 2s 轮询一次，同样先礼后兵。stdout 按行交给 `adapter.parseLine`，最终 `summary` 与 `error` 都过 `redact`。
 8. **进度回传**。skill 把 `session`/`tool`/`blocked`/`done` 追加进 `.pisa/progress/<taskId>.jsonl`；`watchProgress`（`src/router.ts`）每 2s 读增量，节流 6s，转成 `🛠`/`✏️`/`⛔` 消息发到原对话。progress 只是旁路，丢了不影响任务结果。
-9. **交付**（`GitDeliverer.deliver`，`src/deliver.ts`）。`git status --porcelain` 无改动直接返回；有改动则 `commitAll`（`pisa: <首行>`，正文带任务号）：`git add -A` 后按路径分拣，`.github/workflows/**`、`.github/actions/**`、`.env*`、`*.pem`、`*.key`、`id_*`、`.npmrc`、`.netrc`、`**/secrets*` 命中即 `git reset` 剔出索引，不信任 `.gitignore`；全被拦下时不产生空提交，任务照常成功，回执追加「⚠️ 未提交的敏感路径」。推送与建 PR 都经 outbox（`src/effects.ts`）：先按 `(kind,key)` 落 `effects` 行再执行，`push` 失败抛错让任务落 `failed`，`pr` 失败留在队列里退避重试、本轮退回 `compare` 链接。若 `delivery.pr`、远程在 github.com、`gh` 可用，先 `gh pr list --head <branch>` 认领该分支上已有的开放 PR（上次建好却没来得及记账），没查到才 `gh pr create`（PR 正文带 `Closes #<issue>`）；两者都在仓库根目录执行，工作副本删掉后重试仍可用。成功后由 Router 记 `push`/`pr` 副作用并回填 `pr_url`。无改动且任务无 `prUrl` 时，若分支已在 origin 上同样先认领一次。
-10. **收尾**。`transition(succeeded)` 写入 `summary/branch/prUrl/endedAt` → 删工作副本（保留分支与副作用账本）→ `replyToSource` 经 outbox 回 PR/Issue（正文带隐藏标记 `<!-- pisa:reply task=… -->`，线程里已有同标记即视为发过，退避重试也不会重复回帖）→ 最终回执（摘要、文件清单、分支、链接、会话 id）。任务失败或取消时清掉该任务未完成的 effect 行。
+9. **交付**（`GitDeliverer.deliver`，`src/deliver.ts`）。`git status --porcelain` 无改动直接返回；有改动则 `commitAll`（`pisa: <首行>`，正文带任务号）：`git add -A` 后按路径分拣，`.github/workflows/**`、`.github/actions/**`、`.env*`、`*.pem`、`*.key`、`id_*`、`.npmrc`、`.netrc`、`**/secrets*` 命中即 `git reset` 剔出索引，不信任 `.gitignore`；全被拦下时不产生空提交，任务照常成功，回执追加「⚠️ 未提交的敏感路径」。推送与建 PR 都经 outbox（`src/effects.ts`）：先按 `(kind,key)` 落 `effects` 行再执行；每个 git/gh 调用带 `delivery.timeoutSec`（默认 600 秒）上限，到点 SIGKILL，交付调用本身也有同样预算的等待上限，网络半挂不会占住槽位。推送失败或超时不抛错、不判任务失败：任务照常 `succeeded`，`tasks.delivery_error` 记「推送未完成，已入队重试」，回执与看板标出交付未完成，行留在队列退避重试；推送没落地就不建 PR、也不给分支链接。`pr` 失败同样留在队列重试、本轮退回 `compare` 链接。
+10. **收尾**。`transition(succeeded)` 写入 `summary/branch/prUrl/deliveryError/endedAt` → 删工作副本（保留分支与副作用账本）→ `replyToSource` 经 outbox 回 PR/Issue（正文带隐藏标记 `<!-- pisa:reply task=… -->`，线程里已有同标记即视为发过，退避重试也不会重复回帖）→ 最终回执（摘要、文件清单、分支、链接、会话 id；交付没落地时追加「⚠️ 推送未完成，已入队重试」与重试命令）。交付动作重试耗尽时 `EffectQueue.onTerminal` 把「推送失败，已停止重试」写回任务，同一任务只提醒一次；`/pisa status` 标「交付未完成」，`/pisa reconcile` 列出该任务与 `/pisa retry <任务号>`。任务失败或取消时清掉该任务未完成的 effect 行。
 
 一次成功任务落盘的东西：
 

@@ -63,6 +63,12 @@ export interface EffectQueueDeps {
   onError?: (row: EffectRow, err: unknown) => void;
 }
 
+/** 行已终止（重试次数耗尽）：调用方据此把「交付未完成」落到任务记录上 */
+export type TerminalHandler = (row: EffectRow, err: unknown) => void;
+
+/** 重试次数耗尽：再 exec 同一动作也不会执行 */
+export class EffectTerminalError extends Error {}
+
 /**
  * 外部动作的 outbox：动作先写 effects 行再执行，同一 (kind, key) 只执行一次；
  * 失败按指数退避留在库里，进程重启后由 flush 继续。
@@ -74,6 +80,7 @@ export class EffectQueue {
   private flushing = false;
   /** 正在执行的行：exec 与 flush 撞上同一行时共用一个结果，不重复动作 */
   private readonly inFlight = new Map<string, Promise<unknown>>();
+  private readonly terminalHandlers: TerminalHandler[] = [];
 
   constructor(
     private readonly store: Store,
@@ -89,6 +96,12 @@ export class EffectQueue {
     return this;
   }
 
+  /** 订阅「行终止」：每条行最多触发一次，用于把失败写回任务并提醒一次 */
+  onTerminal(handler: TerminalHandler): this {
+    this.terminalHandlers.push(handler);
+    return this;
+  }
+
   /**
    * 确保一次外部动作最终发生：先落库，已完成直接返回上次结果，否则立刻执行一次。
    * 执行失败会抛出（调用方据此保留现有分支行为），行留在库里等后台重试。
@@ -101,7 +114,7 @@ export class EffectQueue {
   ): Promise<OutboxResults[K]> {
     const row = this.store.enqueueEffect({ kind, key, taskId, payload: JSON.stringify(payload), at: this.now() });
     if (row.status === "done") return (row.result === null ? null : JSON.parse(row.result)) as OutboxResults[K];
-    if (row.status === "failed") throw new Error(`effect ${kind}:${key} 已终止：${row.lastError ?? ""}`);
+    if (row.status === "failed") throw new EffectTerminalError(`effect ${kind}:${key} 已终止：${row.lastError ?? ""}`);
     return (await this.dispatch(kind, row)) as OutboxResults[K];
   }
 
@@ -166,13 +179,16 @@ export class EffectQueue {
       return result;
     } catch (err) {
       const attempts = row.attempts + 1;
-      this.store.failEffect(
+      const failed = this.store.failEffect(
         kind,
         row.key,
         (err instanceof Error ? err.message : String(err)).slice(0, 500),
         { nextAt: this.now() + effectBackoff(attempts), terminal: attempts >= MAX_ATTEMPTS },
         this.now(),
       );
+      if (failed?.status === "failed") {
+        for (const handler of this.terminalHandlers) handler(failed, err);
+      }
       throw err;
     }
   }

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/store";
-import { EffectQueue, effectBackoff } from "../src/effects";
+import { EffectQueue, EffectTerminalError, effectBackoff } from "../src/effects";
 
 /** 推送类 payload 的最小样例 */
 function pushPayload(taskId = "t1") {
@@ -186,5 +186,44 @@ describe("EffectQueue", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("终止与重试", () => {
+  test("重试耗尽触发一次 onTerminal，revive 后重新入队", async () => {
+    const store = new Store(":memory:");
+    let clock = 1_000;
+    const queue = new EffectQueue(store, { now: () => clock, onError: () => {} });
+    const terminal: string[] = [];
+    queue.onTerminal((row) => terminal.push(row.kind));
+    let runs = 0;
+    let fail = true;
+    queue.register("push", async () => {
+      runs += 1;
+      if (fail) throw new Error("一直失败");
+      return null;
+    });
+
+    await expect(queue.exec("push", "k", "t1", pushPayload())).rejects.toThrow("一直失败");
+    for (let i = 0; i < 20; i += 1) {
+      clock += 60_000;
+      await queue.flush();
+    }
+
+    const row = store.effectRow("push", "k")!;
+    expect(row.status).toBe("failed");
+    expect(runs).toBe(10);
+    // 终止只通知一次，后续 flush 不再选中该行
+    expect(terminal).toEqual(["push"]);
+    expect(store.dueEffects(clock, ["push"])).toEqual([]);
+    await expect(queue.exec("push", "k", "t1", pushPayload())).rejects.toBeInstanceOf(EffectTerminalError);
+
+    expect(store.reviveEffects("t1", clock)).toBe(1);
+    expect(store.effectRow("push", "k")).toMatchObject({ status: "pending", attempts: 0 });
+    fail = false;
+    expect(await queue.flush()).toEqual({ done: 1, failed: 0 });
+    expect(runs).toBe(11);
+    expect(store.effectRow("push", "k")?.status).toBe("done");
+    store.close();
   });
 });

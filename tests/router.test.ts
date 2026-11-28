@@ -9,7 +9,9 @@ import { GitDeliverer } from "../src/deliver";
 import { parseCommand, taskGuard, type Config } from "../src/config";
 import type { ChannelAdapter, IncomingMessage, Task, WorkerResult } from "../src/types";
 import type { WorkerRunner } from "../src/worker";
-import { sh, changedFiles, createWorktree } from "../src/git";
+import { sh, changedFiles, createWorktree, pushBranch, type ExecResult } from "../src/git";
+import { EffectQueue } from "../src/effects";
+import { formatReconcile, planReconcile } from "../src/reconcile";
 
 class FakeChannel implements ChannelAdapter {
   name = "fake";
@@ -86,6 +88,10 @@ describe("parseCommand", () => {
 
   test("确认命令", () => {
     expect(parseCommand("/pisa confirm", "/pisa")).toEqual({ kind: "confirm", body: "" });
+  });
+
+  test("交付重试命令", () => {
+    expect(parseCommand("/pisa retry t_1", "/pisa")).toEqual({ kind: "retry", body: "t_1" });
   });
 });
 
@@ -1338,5 +1344,157 @@ describe("执行器丢失与合并门禁", () => {
     await router.handle(msg("/pisa merge t_done"));
     expect(channel.sent.at(-1)!.text).toContain("还有 1 个任务在执行");
     store.close();
+  });
+});
+
+describe("交付未完成：超时、入队重试与对账", () => {
+  let repo: string;
+  let stateDir: string;
+  let store: Store;
+  let channel: FakeChannel;
+  let cfg: Config;
+  let clock: number;
+  const now = () => clock;
+  let bares: string[] = [];
+
+  beforeEach(() => {
+    repo = makeRepo();
+    stateDir = mkdtempSync(join(tmpdir(), "pisa-delivery-state-"));
+    store = new Store(":memory:");
+    channel = new FakeChannel();
+    cfg = makeCfg(repo, stateDir);
+    cfg.delivery.push = true;
+    cfg.delivery.timeoutSec = 0.2;
+    clock = 1_000_000;
+    bares = [];
+  });
+
+  afterEach(() => {
+    store.close();
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+    for (const bare of bares) rmSync(bare, { recursive: true, force: true });
+  });
+
+  /** 本地裸仓库当 origin：推送要真的落地才能算交付完成 */
+  function withRemote(): void {
+    const bare = mkdtempSync(join(tmpdir(), "pisa-delivery-bare-"));
+    bares.push(bare);
+    expect(sh(["git", "init", "--bare", "-q", bare]).code).toBe(0);
+    expect(sh(["git", "-C", repo, "remote", "add", "origin", bare]).code).toBe(0);
+  }
+
+  function build(deliverer: GitDeliverer, queue: EffectQueue) {
+    return new Router({ cfg, store, worker: okWorker, deliverer, channel, effects: queue, now });
+  }
+
+  test("推送永不返回：任务在超时内结束、槽位释放、动作留在 outbox", async () => {
+    withRemote();
+    const hang = Promise.withResolvers<ExecResult>();
+    const queue = new EffectQueue(store, { now, onError: () => {} });
+    const router = build(new GitDeliverer(cfg, { push: () => hang.promise }), queue);
+
+    const t0 = Date.now();
+    await router.handle(msg("/pisa 改一下 out.txt"));
+    await router.drainOnce();
+
+    const task = store.recentTasks(1)[0]!;
+    expect(Date.now() - t0).toBeLessThan(10_000);
+    expect(task.status).toBe("succeeded");
+    expect(task.deliveryError).toBe("推送未完成，已入队重试");
+    expect(router.slots().used).toBe(0);
+    const row = store.effectRow("push", `${task.id}:pisa/${task.id}`)!;
+    expect(row.status).toBe("pending");
+    expect(row.attempts).toBe(0);
+    expect(store.effectsOf(task.id).some((e) => e.kind === "push")).toBe(false);
+  });
+
+  test("推送首轮失败不判任务失败；下一轮 flush 成功后补记账本", async () => {
+    withRemote();
+    let fail = true;
+    const push = (workdir: string, branch: string, timeoutMs?: number) =>
+      fail ? { code: 128, out: "", err: "网络断开" } : pushBranch(workdir, branch, timeoutMs);
+    const queue = new EffectQueue(store, { now, onError: () => {} });
+    const router = build(new GitDeliverer(cfg, { push }), queue);
+
+    await router.handle(msg("/pisa 改一下 out.txt"));
+    await router.drainOnce();
+
+    const task = store.recentTasks(1)[0]!;
+    expect(task.status).toBe("succeeded");
+    expect(task.deliveryError).toBe("推送未完成，已入队重试");
+    expect(store.effectsOf(task.id).some((e) => e.kind === "push")).toBe(false);
+
+    fail = false;
+    clock += 60_000;
+    expect(await queue.flush()).toEqual({ done: 1, failed: 0 });
+
+    expect(store.effectRow("push", `${task.id}:pisa/${task.id}`)?.status).toBe("done");
+    expect(store.effectsOf(task.id).map((e) => e.kind).sort()).toEqual(["branch", "push"]);
+    expect(store.get(task.id)?.deliveryError).toBeNull();
+  });
+
+  test("重试耗尽：只提醒一次、看板带标记、对账列出任务与重试命令、行不再重试", async () => {
+    withRemote();
+    const queue = new EffectQueue(store, { now, onError: () => {} });
+    const router = build(new GitDeliverer(cfg, { push: () => ({ code: 128, out: "", err: "网络断开" }) }), queue);
+
+    await router.handle(msg("/pisa 改一下 out.txt"));
+    await router.drainOnce();
+    const task = store.recentTasks(1)[0]!;
+
+    for (let i = 0; i < 9; i += 1) {
+      clock += 120_000;
+      await queue.flush();
+    }
+
+    const row = store.effectRow("push", `${task.id}:pisa/${task.id}`)!;
+    expect(row.status).toBe("failed");
+    expect(row.attempts).toBe(10);
+    const after = store.get(task.id)!;
+    expect(after.status).toBe("succeeded");
+    expect(after.deliveryError).toBe("推送失败，已停止重试");
+    expect(channel.sent.filter((m) => m.text.includes("交付未完成")).length).toBe(1);
+    expect(formatStatusBoard(store, router.slots())).toContain("交付未完成");
+    expect(store.dueEffects(clock, ["push", "pr", "comment"])).toEqual([]);
+
+    const findings = planReconcile({
+      tasks: store.allTasks(),
+      repos: [],
+      worktrees: [],
+      worktreeRoot: join(stateDir, "worktrees"),
+    });
+    const text = formatReconcile(
+      { scope: null, scopeRecorded: true, findings, outcomes: null, tasks: 1, repos: 0 },
+      cfg.trigger,
+    );
+    expect(text).toContain(task.id);
+    expect(text).toContain(`${cfg.trigger} retry ${task.id}`);
+  });
+
+  test("/pisa retry 补做终止的推送并清掉交付标记", async () => {
+    withRemote();
+    let fail = true;
+    const push = (workdir: string, branch: string, timeoutMs?: number) =>
+      fail ? { code: 128, out: "", err: "网络断开" } : pushBranch(workdir, branch, timeoutMs);
+    const queue = new EffectQueue(store, { now, onError: () => {} });
+    const router = build(new GitDeliverer(cfg, { push }), queue);
+
+    await router.handle(msg("/pisa 改一下 out.txt"));
+    await router.drainOnce();
+    const task = store.recentTasks(1)[0]!;
+    for (let i = 0; i < 9; i += 1) {
+      clock += 120_000;
+      await queue.flush();
+    }
+    expect(store.effectRow("push", `${task.id}:pisa/${task.id}`)?.status).toBe("failed");
+
+    fail = false;
+    await router.handle(msg(`${cfg.trigger} retry ${task.id}`));
+
+    expect(store.effectRow("push", `${task.id}:pisa/${task.id}`)?.status).toBe("done");
+    expect(store.effectsOf(task.id).map((e) => e.kind).sort()).toEqual(["branch", "push"]);
+    expect(store.get(task.id)?.deliveryError).toBeNull();
+    expect(channel.sent.at(-1)!.text).toContain("交付已补做");
   });
 });

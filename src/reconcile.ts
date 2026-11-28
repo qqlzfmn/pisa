@@ -9,7 +9,7 @@ import { sh } from "./git";
  * 计划是纯函数，实际状态由调用方探测后传入，测试直接构造。
  */
 
-export type ReconcileKind = "worktree" | "local-branch" | "remote-branch" | "pr";
+export type ReconcileKind = "worktree" | "local-branch" | "remote-branch" | "pr" | "delivery";
 
 /** fixable 可清理；keep 有意保留；missing 任务需要但资源缺失；unknown 外部状态查不到 */
 export type Disposition = "fixable" | "keep" | "missing" | "unknown";
@@ -90,6 +90,7 @@ const KIND_ORDER: Record<ReconcileKind, number> = {
   "local-branch": 1,
   "remote-branch": 2,
   pr: 3,
+  delivery: 4,
 };
 
 interface Verdict {
@@ -293,6 +294,20 @@ export function planReconcile(input: ReconcileInput): Finding[] {
     }
   }
 
+  // 交付对账：任务记录说成功，但推送/建 PR/回帖没落地（outbox 已重试耗尽）
+  for (const t of input.tasks) {
+    if (!t.deliveryError) continue;
+    findings.push({
+      kind: "delivery",
+      target: t.id,
+      repo: t.repo,
+      taskIds: [t.id],
+      disposition: "missing",
+      note: `交付未完成：${t.deliveryError}`,
+      action: null,
+    });
+  }
+
   const sorted = findings.sort(
     (a, b) =>
       KIND_ORDER[a.kind] - KIND_ORDER[b.kind] ||
@@ -332,13 +347,15 @@ const DISPOSITION_ORDER: readonly Disposition[] = ["fixable", "keep", "missing",
 function label(f: Finding): string {
   const where = f.repo ? `[${f.repo}] ` : "";
   const what =
-    f.kind === "pr"
-      ? f.target
-        ? `PR #${f.target}`
-        : "PR"
-      : f.kind === "remote-branch"
-        ? `origin/${f.target}`
-        : f.target;
+    f.kind === "delivery"
+      ? `任务 ${f.target}`
+      : f.kind === "pr"
+        ? f.target
+          ? `PR #${f.target}`
+          : "PR"
+        : f.kind === "remote-branch"
+          ? `origin/${f.target}`
+          : f.target;
   return `${where}${what}`;
 }
 
@@ -363,7 +380,8 @@ export function formatReconcile(report: ReconcileReport, trigger: string): strin
       const outcome = outcomes?.find((o) => o.finding === f);
       const mark = outcome ? (outcome.ok ? "✓ " : "✗ ") : "";
       const tail = outcome && !outcome.ok && outcome.error ? `：${outcome.error}` : ` · ${f.note}`;
-      lines.push(`- ${mark}${label(f)}${tail}`);
+      const retry = f.kind === "delivery" ? `；重试：${trigger} retry ${f.target}` : "";
+      lines.push(`- ${mark}${label(f)}${tail}${retry}`);
     }
   }
 

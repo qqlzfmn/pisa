@@ -113,6 +113,7 @@ export function formatStatusBoard(store: Store, slots: SlotState, now = Date.now
   for (const t of finished) {
     const spent = formatDuration((t.endedAt ?? t.createdAt) - (t.startedAt ?? t.createdAt));
     const parts = [FINISHED_LABEL[t.status] ?? t.status, stageText(t), spent, t.repo, preview(t.prompt, 30)];
+    if (t.deliveryError) parts.push("交付未完成");
     if (t.prUrl) parts.push(t.prUrl);
     lines.push(parts.join(" · "));
   }

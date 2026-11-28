@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   capabilities     TEXT,
   summary          TEXT,
   error            TEXT,
+  delivery_error   TEXT,
   created_at       INTEGER NOT NULL,
   started_at       INTEGER,
   ended_at         INTEGER,
@@ -184,6 +185,7 @@ interface Row {
   capabilities: string | null;
   summary: string | null;
   error: string | null;
+  delivery_error: string | null;
   created_at: number;
   started_at: number | null;
   ended_at: number | null;
@@ -273,6 +275,7 @@ function toTask(r: Row): Task {
     capabilities: parseCapabilities(r.capabilities),
     summary: r.summary,
     error: r.error,
+    deliveryError: r.delivery_error ?? null,
     createdAt: r.created_at,
     startedAt: r.started_at,
     endedAt: r.ended_at,
@@ -327,6 +330,9 @@ export class Store {
     }
     if (!cols.some((c) => c.name === "capabilities")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN capabilities TEXT");
+    }
+    if (!cols.some((c) => c.name === "delivery_error")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN delivery_error TEXT");
     }
     this.backfillTriggers();
   }
@@ -412,6 +418,11 @@ export class Store {
     this.db.run("UPDATE tasks SET pr_url = ? WHERE id = ?", [prUrl, id]);
   }
 
+  /** 交付状态：推送/建 PR/回帖没落地时记原因，补做成功后清空 */
+  setDeliveryError(id: string, error: string | null): void {
+    this.db.run("UPDATE tasks SET delivery_error = ? WHERE id = ?", [error, id]);
+  }
+
   /** 记一条副作用；同一任务同类同对象的重复记录合并为最新一条 */
   effect(taskId: string, kind: EffectKind, target: string, detail: string | null = null): void {
     this.db.run(
@@ -481,6 +492,22 @@ export class Store {
       [error, opts.nextAt, opts.terminal ? "failed" : "pending", at, kind, key],
     );
     return this.effectRow(kind, key);
+  }
+
+  /** 任务还没完成的交付动作数：重试后据此给回执 */
+  unfinishedEffects(taskId: string): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS n FROM effects WHERE task_id = ? AND status = 'pending'")
+      .get(taskId) as { n: number };
+    return row.n;
+  }
+
+  /** 重试交付：把终止的行放回队列，退避与次数重新起算 */
+  reviveEffects(taskId: string, at: number): number {
+    return this.db.run(
+      "UPDATE effects SET status = 'pending', attempts = 0, next_at = ?, last_error = NULL, updated_at = ? WHERE task_id = ? AND status = 'failed'",
+      [at, at, taskId],
+    ).changes;
   }
 
   /** 任务终止：它未完成的外部动作不再重试 */
@@ -746,6 +773,7 @@ export class Store {
       priority: "priority",
       summary: "summary",
       error: "error",
+      deliveryError: "delivery_error",
       startedAt: "started_at",
       endedAt: "ended_at",
     };

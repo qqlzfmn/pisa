@@ -22,6 +22,7 @@ pisa 是常驻的编码任务执行者：你在 IM、PR 评论、webhook 或定�
 | 停掉任务 | `/pisa cancel t_xxx` | 2 秒内收口为「取消」，运行中的任务清理工作副本与自建分支 |
 | 撤销副作用 | `/pisa rewind t_xxx` → 加 `--yes` | 关 PR、删分支；已合并用 revert |
 | 对账清残留 | `/pisa reconcile [任务号]` → 加 `--fix` | 列出分支/工作副本/PR 与任务记录的差异；只清已结束任务与孤儿 |
+| 补交付 | `/pisa retry t_xxx` | 推送/建 PR/回帖重试耗尽后放回队列立即补做；`/pisa status` 标「交付未完成」的任务用它 |
 | 合入主干 | `/pisa merge t_xxx` | 临时副本按 worker 白名单环境跑测试（默认 600 秒超时），通过后 `--ff-only` 合并 |
 | CI 失败 | `POST /event` 带 `x-pisa-token` | 与 IM 相同的执行链路 |
 | PR 内派活 | PR 评论 `/pisa 把错误处理补上` | 接续原分支并更新原 PR |

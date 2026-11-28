@@ -124,6 +124,8 @@ export class Router {
   private readonly now: () => number;
   /** 拒绝提示节流：同一用户 24h 只提示一次 */
   private deniedAt = new Map<string, number>();
+  /** 交付失败提醒：同一任务只提醒一次，重试后重新允许 */
+  private readonly deliveryWarned = new Set<string>();
   /** 被拦下的单英文词任务：键 `${chatId}:${userId}`，每人只保留一条 */
   private pending = new Map<string, PendingTask>();
   /** 外部动作的 outbox：推送、建 PR、回帖都先落库再执行 */
@@ -137,6 +139,7 @@ export class Router {
     this.effects = deps.effects ?? new EffectQueue(deps.store, { now: this.now });
     this.policy = resolvePolicy(deps.cfg);
     this.registerEffects(deps.deliverer);
+    this.effects.onTerminal((row, err) => this.deliveryFailed(row, err));
   }
 
   /** 注册外部动作；成功时顺手记账本，重启后的重放走同一条路径 */
@@ -146,14 +149,41 @@ export class Router {
       .register("push", async (p) => {
         await handlers.push(p);
         this.deps.store.effect(p.taskId, "push", "origin", p.branch);
+        this.deps.store.setDeliveryError(p.taskId, null);
         return null;
       })
       .register("pr", async (p) => {
         const res = await handlers.pr(p);
         this.bookPr(p.taskId, p.repo, res.url);
+        this.deps.store.setDeliveryError(p.taskId, null);
         return res;
       })
       .register("comment", (p) => this.commentEffect(p));
+  }
+
+  /**
+   * 交付动作重试耗尽：把「交付未完成」写回任务，并只提醒一次。
+   * 任务本身仍是 succeeded（工作已提交到本地分支），但分支/PR/回帖没有落地。
+   */
+  private deliveryFailed(row: EffectRow, err: unknown): void {
+    const taskId = row.taskId;
+    if (!taskId) return;
+    const task = this.deps.store.get(taskId);
+    if (!task) return;
+    const what = row.kind === "push" ? "推送" : row.kind === "pr" ? "建 PR" : "回帖";
+    const reason = err instanceof Error ? err.message : String(err);
+    this.deps.store.setDeliveryError(taskId, `${what}失败，已停止重试`);
+    if (this.deliveryWarned.has(taskId)) return;
+    this.deliveryWarned.add(taskId);
+    void this.reply(
+      task.chatId,
+      [
+        `⚠️ ${taskId} 交付未完成`,
+        `${what}失败，已停止重试：${reason.slice(0, 500)}`,
+        `重试：${this.deps.cfg.trigger} retry ${taskId}`,
+      ].join("\n"),
+      taskId,
+    );
   }
 
   /** 交付拿到 PR 链接：账本记 PR 并回填 pr_url；effect 与无改动时认领的路径共用 */
@@ -391,6 +421,7 @@ export class Router {
       else if (t === "/rewind" || t.startsWith("/rewind ")) cmd = { kind: "rewind", body: t.slice(7).trim() };
       else if (t === "/reconcile" || t.startsWith("/reconcile "))
         cmd = { kind: "reconcile", body: t.slice(10).trim() };
+      else if (t === "/retry" || t.startsWith("/retry ")) cmd = { kind: "retry", body: t.slice(6).trim() };
       else if (t && !t.startsWith("/")) cmd = { kind: "task", body: t };
       else if (t.startsWith("/")) {
         // 未知斜杠命令：只对可能是命令错拼的单词给提示，其余保持忽略
@@ -502,6 +533,11 @@ export class Router {
 
     if (cmd.kind === "reconcile") {
       await this.handleReconcile(msg, cmd.body);
+      return;
+    }
+
+    if (cmd.kind === "retry") {
+      await this.handleRetry(msg, cmd.body);
       return;
     }
 
@@ -828,6 +864,36 @@ export class Router {
       repos: repos.length,
     };
     await this.reply(msg.chatId, formatReconcile(report, cfg.trigger));
+  }
+
+  /** `/pisa retry <任务号>`：把重试耗尽的交付动作放回队列并立即补做一次 */
+  private async handleRetry(msg: IncomingMessage, body: string): Promise<void> {
+    const { store, cfg } = this.deps;
+    const id = body.trim().split(/\s+/).filter(Boolean)[0];
+    if (!id) {
+      await this.reply(msg.chatId, `用法：${cfg.trigger} retry <任务号>`);
+      return;
+    }
+    if (!store.get(id)) {
+      await this.reply(msg.chatId, `找不到任务 ${id}`);
+      return;
+    }
+    const revived = store.reviveEffects(id, this.now());
+    if (revived === 0) {
+      await this.reply(msg.chatId, `任务 ${id} 没有待重试的交付动作。`);
+      return;
+    }
+    this.deliveryWarned.delete(id);
+    store.setDeliveryError(id, null);
+    await this.effects.flush();
+    // 结果以库为准：终止的消息由 onTerminal 写回，未到期的仍是重试中
+    const after = store.get(id);
+    const message = after?.deliveryError ?? (store.unfinishedEffects(id) > 0 ? "交付重试中，等待下次重试" : null);
+    store.setDeliveryError(id, message);
+    await this.reply(
+      msg.chatId,
+      message ? `⏳ ${id} 交付未完成：${message}` : `✅ ${id} 交付已补做`,
+    );
   }
 
   /** 实际状态探测：只读分支、工作副本、PR，不做任何修改 */
@@ -1535,10 +1601,11 @@ export class Router {
       summary: result.summary,
       branch: delivery.branch ?? branch,
       prUrl: delivery.prUrl ?? null,
+      deliveryError: delivery.deliveryError ?? null,
       endedAt: this.now(),
     });
     this.dropWorktree(repo.path, task, workdir);
-    log.write("done", `files=${delivery.files.length} pushed=${delivery.pushed}`);
+    log.write("done", `files=${delivery.files.length} pushed=${delivery.pushed}${delivery.deliveryError ? ` deliveryError=${delivery.deliveryError}` : ""}`);
     await this.replyToSource(task, result.summary, log);
 
     const fresh = store.get(task.id);
@@ -1547,6 +1614,7 @@ export class Router {
     else lines.push("没有代码改动。");
     if (delivery.blocked.length) lines.push(`⚠️ 未提交的敏感路径：${delivery.blocked.slice(0, 8).join(", ")}`);
     if (result.violations?.length) lines.push(`⛔ 能力越界 ${result.violations.length} 次（已写进任务记录）`);
+    if (delivery.deliveryError) lines.push(`⚠️ ${delivery.deliveryError}（${cfg.trigger} retry ${task.id} 立即重试）`);
     if (delivery.branch) lines.push(`分支：${delivery.branch}`);
     if (delivery.prUrl) lines.push(`链接：${delivery.prUrl}`);
     if (fresh?.sessionId) lines.push(`会话：${fresh.sessionId.slice(0, 8)}`);

@@ -6,7 +6,7 @@ import { GitDeliverer } from "../src/deliver";
 import { EffectQueue } from "../src/effects";
 import { Store } from "../src/store";
 import { Router } from "../src/router";
-import { createWorktree, isSensitivePath, sh } from "../src/git";
+import { commitAll, createWorktree, isSensitivePath, pushBranch, sh, type ExecResult } from "../src/git";
 import type { Config } from "../src/config";
 import type { ChannelAdapter, Task, WorkerResult } from "../src/types";
 import type { WorkerRunner } from "../src/worker";
@@ -216,5 +216,124 @@ describe("交付回执列出被拦下的敏感路径", () => {
     expect(text).toContain("完成");
     expect(text).toContain("改动 1 个文件：a.txt");
     expect(text).toContain("⚠️ 未提交的敏感路径：.env, .github/workflows/ci.yml");
+  });
+});
+
+describe("交付超时与入队重试", () => {
+  let repo: string;
+  let stateDir: string;
+
+  beforeEach(() => {
+    repo = makeRepo();
+    stateDir = mkdtempSync(join(tmpdir(), "pisa-deliver-reliability-"));
+  });
+
+  afterEach(() => {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  function setup(): string {
+    expect(sh(["git", "-C", repo, "branch", "pisa/parent", "main"]).code).toBe(0);
+    const workdir = join(stateDir, "wt");
+    expect(createWorktree(repo, workdir, "pisa/parent").code).toBe(0);
+    return workdir;
+  }
+
+  function bareRemote(): string {
+    const bare = mkdtempSync(join(tmpdir(), "pisa-deliver-bare-"));
+    sh(["git", "init", "--bare", "-q", bare]);
+    sh(["git", "-C", repo, "remote", "add", "origin", bare]);
+    return bare;
+  }
+
+  test("git 调用到点被 SIGKILL：半挂的推送与提交不会永远占住进程", () => {
+    const local = makeRepo();
+    const slow = join(local, "slow.sh");
+    writeFileSync(slow, "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+    // ext:: 传输由一个永不回话的进程充当远端：git push 会一直等它
+    expect(sh(["git", "-C", local, "config", "protocol.ext.allow", "always"]).code).toBe(0);
+    expect(sh(["git", "-C", local, "remote", "add", "origin", `ext::${slow}`]).code).toBe(0);
+    try {
+      const t0 = Date.now();
+      const pushed = pushBranch(local, "main", 300);
+      expect(pushed.timedOut).toBe(true);
+      expect(pushed.code).not.toBe(0);
+      expect(Date.now() - t0).toBeLessThan(10_000);
+
+      // pre-commit 钩子挂住：提交同样必须有上限
+      writeFileSync(join(local, ".git/hooks/pre-commit"), "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+      writeFileSync(join(local, "b.txt"), "b\n");
+      const committed = commitAll(local, "m", "n", "e", 300);
+      expect(committed.timedOut).toBe(true);
+      expect(committed.code).not.toBe(0);
+    } finally {
+      rmSync(local, { recursive: true, force: true });
+    }
+  });
+
+  test("推送永不返回：在 delivery.timeoutSec 内返回，行留在队列", async () => {
+    bareRemote();
+    const workdir = setup();
+    writeFileSync(join(workdir, "a.txt"), "changed\n");
+    const cfg = makeCfg(repo, stateDir, true);
+    cfg.delivery.timeoutSec = 0.2;
+    const store = new Store(":memory:");
+    const hang = Promise.withResolvers<ExecResult>();
+    const deliverer = new GitDeliverer(cfg, { push: () => hang.promise });
+    const handlers = deliverer.effectHandlers();
+    const queue = new EffectQueue(store).register("push", handlers.push).register("pr", handlers.pr);
+
+    try {
+      const t0 = Date.now();
+      const res = await deliverer.deliver(
+        { ...baseTask, id: "t_hang", branch: "pisa/parent" },
+        workdir,
+        cfg.repos[0]!,
+        queue,
+      );
+
+      expect(Date.now() - t0).toBeLessThan(5_000);
+      expect(res.pushed).toBe(false);
+      expect(res.deliveryError).toBe("推送未完成，已入队重试");
+      expect(res.prUrl).toBeUndefined();
+      const row = store.effectRow("push", "t_hang:pisa/parent")!;
+      expect(row.status).toBe("pending");
+      expect(row.attempts).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("推送首轮抛错：不向上抛，行留在队列等重试", async () => {
+    bareRemote();
+    const workdir = setup();
+    writeFileSync(join(workdir, "a.txt"), "changed\n");
+    const cfg = makeCfg(repo, stateDir, true);
+    cfg.delivery.timeoutSec = 5;
+    const store = new Store(":memory:");
+    const deliverer = new GitDeliverer(cfg, {
+      push: () => {
+        throw new Error("网络断开");
+      },
+    });
+    const handlers = deliverer.effectHandlers();
+    const queue = new EffectQueue(store, { now: () => 1_000, onError: () => {} })
+      .register("push", handlers.push)
+      .register("pr", handlers.pr);
+
+    try {
+      const res = await deliverer.deliver(
+        { ...baseTask, id: "t_fail", branch: "pisa/parent" },
+        workdir,
+        cfg.repos[0]!,
+        queue,
+      );
+      expect(res.pushed).toBe(false);
+      expect(res.deliveryError).toBe("推送未完成，已入队重试");
+      expect(store.effectRow("push", "t_fail:pisa/parent")?.status).toBe("pending");
+    } finally {
+      store.close();
+    }
   });
 });
