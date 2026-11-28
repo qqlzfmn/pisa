@@ -48,7 +48,7 @@
 | 交付器（Deliverer） | 把工作副本里的改动提交、推送、开 PR，并在失败时登记可重试的外部动作 | [`Deliverer`](../src/deliver.ts) |
 | 交付结果（DeliveryResult） | 一次交付的产物：分支、PR URL、改动文件、是否推送、被拦截的文件 | [`DeliveryResult`](../src/types.ts) |
 | 账本（Effect） | 已发生的不可逆外部动作：建分支、推送、开 PR、回帖、建 worktree、合并。撤销按账本回退 | [`Effect`](../src/types.ts) |
-| Outbox | 事务性外发队列。外部动作（推送、建 PR、回帖）与生命周期回执先落库再执行，同一 `(kind, key)` 只执行一次，失败按指数退避重放 | [`EffectQueue`](../src/effects.ts) |
+| Outbox | 事务性外发队列。外部动作（推送、建 PR、回帖）与生命周期回执先落库再执行，同一 `(kind, key)` 只执行一次，失败按指数退避重放；生命周期回执的键带代次（放回队列加一），同一代次同一里程碑只发一次 | [`EffectQueue`](../src/effects.ts) |
 | PR 评审 | 对 open PR 的 head SHA 发起的只读任务；同一 PR 同一 SHA 只评审一次，结论回帖到 PR | [`GithubWatcher`](../src/github-watcher.ts) |
 
 ## 4. 恢复与运维

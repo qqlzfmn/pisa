@@ -1629,19 +1629,19 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
 
     expect(task.status).toBe("succeeded");
     expect(channel.sent.some((t) => t.includes("已接单"))).toBe(false);
-    const row = store.effectRow("notify", `${task.id}:accepted`)!;
+    const row = store.effectRow("notify", `${task.id}:accepted:0`)!;
     expect(row.status).toBe("pending");
     expect(row.attempts).toBe(1);
-    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("done");
+    expect(store.effectRow("notify", `${task.id}:done:0`)?.status).toBe("done");
 
     channel.failText = null;
     clock += 2000;
     expect(await queue.flush()).toEqual({ done: 1, failed: 0 });
     expect(channel.sent.filter((t) => t.includes("已接单"))).toHaveLength(1);
-    expect(store.effectRow("notify", `${task.id}:accepted`)?.status).toBe("done");
+    expect(store.effectRow("notify", `${task.id}:accepted:0`)?.status).toBe("done");
 
     // 同一 key 再执行只拿缓存结果，不再发送
-    await queue.exec("notify", `${task.id}:accepted`, task.id, { taskId: task.id, chatId: "c1", text: "重复" });
+    await queue.exec("notify", `${task.id}:accepted:0`, task.id, { taskId: task.id, chatId: "c1", text: "重复" });
     expect(channel.sent.filter((t) => t.includes("已接单"))).toHaveLength(1);
   });
 
@@ -1656,7 +1656,7 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
     await router.drainOnce();
     expect(store.get(task.id)?.status).toBe("succeeded");
     expect(crashed.sent.some((t) => t.includes(`${task.id} 完成`))).toBe(false);
-    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("pending");
+    expect(store.effectRow("notify", `${task.id}:done:0`)?.status).toBe("pending");
 
     // 重启：新的队列与通道，同一个库
     const restarted = new LossyChannel();
@@ -1668,7 +1668,7 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
 
     expect(await queue.flush()).toEqual({ done: 0, failed: 0 });
     expect(restarted.sent.filter((t) => t.includes(`${task.id} 完成`))).toHaveLength(1);
-    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("done");
+    expect(store.effectRow("notify", `${task.id}:done:0`)?.status).toBe("done");
   });
 
   test("过程消息不进队列：outbox 只有生命周期回执，总消息条数不变", async () => {
@@ -1701,8 +1701,108 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
     const keys = (store.db.query("SELECT key FROM effects WHERE task_id = ?").all(task.id) as Array<{ key: string }>)
       .map((r) => r.key)
       .sort();
-    expect(keys).toEqual([`${task.id}:accepted`, `${task.id}:done`]);
+    expect(keys).toEqual([`${task.id}:accepted:0`, `${task.id}:done:0`]);
     // 接单 / 开始执行 / 一条进度 / 完成，与改动前一致
     expect(channel.sent).toHaveLength(4);
+  });
+
+  /** 每轮 Worker 停在闸门上：测试按信号推进，不轮询，也不压真实时钟 */
+  interface Deferred {
+    promise: Promise<void>;
+    resolve: () => void;
+    reject: (reason?: unknown) => void;
+  }
+  function gatedWorker(rounds: number): {
+    worker: WorkerRunner;
+    gates: Deferred[];
+    entered: Array<Promise<void>>;
+  } {
+    const gates = Array.from({ length: rounds }, () => Promise.withResolvers<void>());
+    const entered = Array.from({ length: rounds }, () => Promise.withResolvers<void>());
+    let started = 0;
+    const worker: WorkerRunner = {
+      async run(_task, workdir) {
+        const round = started++;
+        entered[round]!.resolve();
+        await gates[round]!.promise;
+        writeFileSync(join(workdir, `out${round + 1}.txt`), "hi\n");
+        return { ok: true, summary: "ok", exitCode: 0 };
+      },
+    };
+    return { worker, gates, entered: entered.map((e) => e.promise) };
+  }
+
+  function notifyKeys(taskId: string): string[] {
+    return (
+      store.db.query("SELECT key FROM effects WHERE kind = 'notify' AND task_id = ? ORDER BY key").all(taskId) as Array<{
+        key: string;
+      }>
+    ).map((r) => r.key);
+  }
+
+  test("放回队列后再取消：两次回执都送达，同一代次内不重复", async () => {
+    const { worker, gates, entered } = gatedWorker(2);
+    const channel = new LossyChannel();
+    const router = build(channel, worker);
+    await router.handle(msg("/pisa 两轮任务"));
+    const task = store.recentTasks(1)[0]!;
+
+    // 第一轮：运行中被放回队列；drain 循环会接着领取第二轮
+    const draining = router.drainOnce();
+    await entered[0]!;
+    expect(store.get(task.id)?.status).toBe("running");
+    expect((await router.requeueTask(task.id)).ok).toBe(true);
+    gates[0]!.resolve();
+    await entered[1]!;
+    expect(store.get(task.id)?.status).toBe("running");
+    expect(channel.sent.filter((t) => t.includes("已停止并放回队列"))).toHaveLength(1);
+
+    // 第二轮：运行中被取消
+    await router.handle(msg(`/pisa cancel ${task.id}`));
+    gates[1]!.resolve();
+    await draining;
+    expect(store.get(task.id)?.status).toBe("cancelled");
+    expect(channel.sent.filter((t) => t.includes("已取消"))).toHaveLength(1);
+
+    // 接单(第 0 代) / 放回队列(第 1 代) / 取消(第 1 代)：三条键各不相同
+    const keys = notifyKeys(task.id);
+    expect(keys).toHaveLength(3);
+    expect(new Set(keys).size).toBe(3);
+
+    // 同一代次内重复 lifecycle 只发一次
+    const sentBefore = channel.sent.length;
+    await queue.exec("notify", keys[1]!, task.id, { taskId: task.id, chatId: "c1", text: "重复" });
+    expect(channel.sent).toHaveLength(sentBefore);
+  });
+
+  test("取消后放回队列再取消：第二次取消照常回执", async () => {
+    const { worker, gates, entered } = gatedWorker(2);
+    const channel = new LossyChannel();
+    const router = build(channel, worker);
+    await router.handle(msg("/pisa 两轮取消"));
+    const task = store.recentTasks(1)[0]!;
+
+    const first = router.drainOnce();
+    await entered[0]!;
+    await router.handle(msg(`/pisa cancel ${task.id}`));
+    gates[0]!.resolve();
+    await first;
+    expect(store.get(task.id)?.status).toBe("cancelled");
+    expect(channel.sent.filter((t) => t.includes("已取消"))).toHaveLength(1);
+
+    expect((await router.requeueTask(task.id)).ok).toBe(true);
+    expect(store.get(task.id)?.status).toBe("queued");
+
+    const second = router.drainOnce();
+    await entered[1]!;
+    await router.handle(msg(`/pisa cancel ${task.id}`));
+    gates[1]!.resolve();
+    await second;
+    expect(store.get(task.id)?.status).toBe("cancelled");
+
+    expect(channel.sent.filter((t) => t.includes("已取消"))).toHaveLength(2);
+    const cancelled = notifyKeys(task.id).filter((k) => k.includes(":cancelled"));
+    expect(cancelled).toHaveLength(2);
+    expect(new Set(cancelled).size).toBe(2);
   });
 });

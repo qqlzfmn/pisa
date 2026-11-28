@@ -131,6 +131,8 @@ export interface Task {
   startedAt: number | null;
   endedAt: number | null;
   cancelRequested: boolean;
+  /** 代次：每放回队列一次加一；生命周期回执的幂等键按代次区分，同一代次只投递一次。缺省 0 */
+  generation?: number;
 }
 
 export interface WorkerResult {

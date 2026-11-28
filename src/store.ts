@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_at       INTEGER NOT NULL,
   started_at       INTEGER,
   ended_at         INTEGER,
-  cancel_requested INTEGER NOT NULL DEFAULT 0
+  cancel_requested INTEGER NOT NULL DEFAULT 0,
+  generation       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
 
@@ -195,6 +196,7 @@ interface Row {
   started_at: number | null;
   ended_at: number | null;
   cancel_requested: number;
+  generation: number;
 }
 
 /** 一次触发落库的结果 */
@@ -291,6 +293,7 @@ function toTask(r: Row): Task {
     startedAt: r.started_at,
     endedAt: r.ended_at,
     cancelRequested: r.cancel_requested === 1,
+    generation: r.generation ?? 0,
   };
 }
 
@@ -350,6 +353,9 @@ export class Store {
     }
     if (!cols.some((c) => c.name === "queue_rank")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN queue_rank REAL NOT NULL DEFAULT 0");
+    }
+    if (!cols.some((c) => c.name === "generation")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN generation INTEGER NOT NULL DEFAULT 0");
     }
     this.backfillTriggers();
   }
@@ -689,8 +695,8 @@ export class Store {
 
   insertTask(t: Task): void {
     this.db.run(
-      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, session_id, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, queue_priority, queue_rank, mandate, policy_version, started_at, ended_at, cancel_requested)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, session_id, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, queue_priority, queue_rank, mandate, policy_version, started_at, ended_at, cancel_requested, generation)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         t.id,
         t.source,
@@ -718,6 +724,7 @@ export class Store {
         t.startedAt,
         t.endedAt,
         t.cancelRequested ? 1 : 0,
+        t.generation ?? 0,
       ],
     );
   }
@@ -835,14 +842,14 @@ export class Store {
   }
 
   /**
-   * 回到队列：保留分支、工作副本、会话与上下文，只把状态改回 queued。
+   * 回到队列：保留分支、工作副本、会话与上下文，只把状态改回 queued，代次加一。
    * 只接受 paused / cancelled（以及没有活跃执行器的 running，由 Router 判定）；
    * 不经过 transition()，因为终态默认不可重开，这是显式的「放回队列」动作。
    */
   requeue(id: string): boolean {
     const res = this.db.run(
       `UPDATE tasks SET status = 'queued', cancel_requested = 0, started_at = NULL, ended_at = NULL,
-         error = NULL, summary = NULL
+         error = NULL, summary = NULL, generation = generation + 1
        WHERE id = ? AND status IN ('paused','cancelled','running')`,
       [id],
     );
