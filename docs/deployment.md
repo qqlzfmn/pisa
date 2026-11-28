@@ -41,6 +41,8 @@ bun run src/index.ts --channel cli
 
 看到 `[pisa] ready · channel=cli · repos=pisa · concurrency=2` 即启动成功。前台按 Ctrl-C 会以 75 退出，这是主动关停的约定，不是崩溃。
 
+同一 `stateDir` 只允许一个守护进程。启动时先取 `<stateDir>/pisa.lock`（pid + 随机标识），已有存活实例时第二个进程打印占用者并以 1 退出；进程被 SIGKILL 留下的陈旧锁在下次启动时按 pid 接管，正常退出只删自己那把锁。锁的实现在 [`src/instance-lock.ts`](../src/instance-lock.ts)。
+
 常驻用 launchd（开机自启，退出后自动拉起）：
 
 ```bash
