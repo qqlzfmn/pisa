@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import type { CapabilityConfig } from "./capabilities";
 
 export interface RepoConfig {
   alias: string;
@@ -167,6 +168,8 @@ export interface Config {
     /** `/pisa merge` 在验证副本跑测试的超时，默认 600 秒 */
     verifyTimeoutSec?: number;
   };
+  /** Runtime 能力清单：按默认、仓库、任务类型三层覆盖；缺省即默认拒绝网络与 GUI */
+  capabilities?: CapabilityConfig;
   delivery: { push: boolean; pr: boolean; commitName: string; commitEmail: string };
   /** 通知详细程度；progress=false 时只发接单/执行/完成等生命周期消息 */
   notifications?: { progress?: boolean };
@@ -254,6 +257,7 @@ function merge(base: Config, patch: Partial<Config>): Config {
     ...patch,
     whitelist: { ...base.whitelist, ...(patch.whitelist ?? {}) },
     worker: { ...base.worker, ...(patch.worker ?? {}) },
+    capabilities: patch.capabilities ?? base.capabilities,
     delivery: { ...base.delivery, ...(patch.delivery ?? {}) },
     channels: { ...base.channels, ...(patch.channels ?? {}) },
     web: { ...(base.web ?? DEFAULT_WEB), ...(patch.web ?? {}) },

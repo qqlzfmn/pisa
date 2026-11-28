@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   priority         TEXT NOT NULL DEFAULT 'normal',
   mandate          TEXT,
   policy_version   TEXT,
+  capabilities     TEXT,
   summary          TEXT,
   error            TEXT,
   created_at       INTEGER NOT NULL,
@@ -169,6 +170,7 @@ interface Row {
   priority: string | null;
   mandate: string | null;
   policy_version: string | null;
+  capabilities: string | null;
   summary: string | null;
   error: string | null;
   created_at: number;
@@ -225,6 +227,16 @@ function parseMandate(raw: string | null): Task["mandate"] {
   }
 }
 
+/** 能力清单同样是自由 JSON；坏数据按未记录处理，回落到默认清单 */
+function parseCapabilities(raw: string | null): Task["capabilities"] {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as Task["capabilities"];
+  } catch {
+    return null;
+  }
+}
+
 function toTask(r: Row): Task {
   return {
     id: r.id,
@@ -247,6 +259,7 @@ function toTask(r: Row): Task {
     priority: r.priority === "human" ? "human" : "normal",
     mandate: parseMandate(r.mandate),
     policyVersion: r.policy_version,
+    capabilities: parseCapabilities(r.capabilities),
     summary: r.summary,
     error: r.error,
     createdAt: r.created_at,
@@ -300,6 +313,9 @@ export class Store {
     }
     if (!cols.some((c) => c.name === "policy_version")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN policy_version TEXT");
+    }
+    if (!cols.some((c) => c.name === "capabilities")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN capabilities TEXT");
     }
     this.backfillTriggers();
   }
@@ -588,8 +604,8 @@ export class Store {
 
   insertTask(t: Task): void {
     this.db.run(
-      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, mandate, policy_version)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, mandate, policy_version, capabilities)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         t.id,
         t.source,
@@ -611,6 +627,7 @@ export class Store {
         t.priority ?? "normal",
         t.mandate ? JSON.stringify(t.mandate) : null,
         t.policyVersion ?? null,
+        t.capabilities ? JSON.stringify(t.capabilities) : null,
       ],
     );
   }

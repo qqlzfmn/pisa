@@ -1,3 +1,5 @@
+import type { CapabilityProfile } from "./capabilities";
+
 export type TaskStatus = "queued" | "running" | "paused" | "succeeded" | "failed" | "cancelled" | "rewound";
 
 /** 任务对外产生的副作用种类：rewind 的依据 */
@@ -110,6 +112,8 @@ export interface Task {
   mandate?: TaskMandate | null;
   /** 派活时的策略版本；恢复前与当前版本比对后重校验 */
   policyVersion?: string | null;
+  /** 派活时解析出的 Runtime 能力清单；旧任务没有这条记录时按默认清单运行 */
+  capabilities?: CapabilityProfile | null;
   summary: string | null;
   error: string | null;
   createdAt: number;

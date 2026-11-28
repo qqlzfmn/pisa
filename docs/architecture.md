@@ -57,6 +57,7 @@ core 内部模块关系：
 | `router.ts` | 全局唯一编排者：事件入口、命令、状态跃迁、进度转发、回帖 | `handle()`、`start()/stop()`、`recoverInterrupted()` |
 | `store.ts` | SQLite 持久化：任务、消息映射、事件去重、副作用账本、外部动作队列 | `insertTask`、`claimQueued`、`transition`、`taskByPr`、`effectsOf`、`enqueueEffect`、`dueEffects` |
 | `worker.ts` | 拉起 agent 进程、解析输出、超时与取消 | `class Worker implements WorkerRunner` |
+| `capabilities.ts` | Runtime 能力清单：按默认、仓库、任务类型合并；生成 env、可写目录与 blocked 命令；校验域名与文件路径 | `resolveCapabilities`、`runtimeManifest`、`blockedCommands`、`pathViolation` |
 | `adapters/` | 把 pisa 的任务翻译成某个 agent 的命令行与输出格式 | `getAdapter(name)` |
 | `deliver.ts` | 提交 → 推送 → 开 PR；推送与建 PR 交给 outbox 执行 | `GitDeliverer.deliver()`、`effectHandlers()` |
 | `effects.ts` | 外部动作 outbox：先落库再执行，按 `(kind,key)` 去重，失败指数退避，重启后重放 | `EffectQueue.exec()`、`start()/stop()`、`cancelTask()` |
@@ -316,7 +317,7 @@ interface ChannelAdapter {
 
 ### 5.2 已知限制
 
-1. **无沙箱**。agent 进程以当前用户身份运行，能读写工作副本之外的文件；环境变量只继承 `worker.envAllow` 白名单里的键（默认 `PATH`、`HOME`、`LANG`、`LC_ALL`、`TERM`、`TMPDIR`、`SHELL`、`USER`），其余不进子进程。`extensions/pisa-worker.ts` 的拦截是按 bash 命令文本首段匹配的正则 denylist（`git push`、`git reset --hard`、带 `f` 的 `git clean`、`rm -rf /`（`/tmp` 除外）、`sudo`、改 `/etc` 的 `chmod/chown`），`/usr/bin/git push`、`git -c … push`、脚本包装、非 bash 工具写文件都不在覆盖范围。worktree 只隔离同一仓库的分支，不是文件系统隔离。
+1. **无 OS 沙箱**。agent 进程以当前用户身份运行，文件系统没有内核级隔离。边界由声明式能力清单收窄：任务创建时按 `capabilities.default` → `capabilities.repos.<别名>` → `capabilities.modes.<work|review>` → `capabilities.tasks.<任务号>` 解析可读/可写目录、可用密钥变量、可访问域名与 GUI 开关，写入任务记录；Worker 只继承清单里的环境变量（基线仍是 `worker.envAllow`），并把清单以 `PISA_CAPABILITIES` 下发给扩展。`extensions/guard.ts` 拦截：`git push`、`reset --hard`、`clean -f`、切换分支、`worktree remove/prune`、`branch -D`、`rebase`、`commit --amend`、`sudo`、删除根目录、改 `/etc`、未声明域名的网络命令、GUI 关闭时的 GUI 命令、可写目录之外的重定向与文件修改命令、可读目录之外的文件工具路径。bash 的读边界、包管理器网络与脚本内部行为不在覆盖范围；worktree 只隔离同一仓库的分支，不是文件系统隔离。
 2. **单机**。SQLite、worktree、日志、agent 会话都在本机 `.pisa` 与 agent 自己的存储里。`supervise.sh` 在本机按 1→30s 退避重启，机器下线即系统下线；没有跨机器接管。
 3. **并发**。普通任务上限是 `worker.concurrency`（默认 2），人类追问另有 1 个保留槽位（`src/slots.ts` 的 `HUMAN_RESERVE`），按进程内活跃任务显式计数；多任务共享同一 `.git` 对象库，交付只 `git add -A` 自己的工作副本；同一分支不能有两个 worktree，续跑同一分支的第二个任务会直接失败；`merge` 要求主工作区停在 base 分支，并先 rebase 到最新主干（否则历史前进后快进必然失败）。
 4. **信号只到直接子进程**：超时与取消对 agent 进程 `SIGTERM`→`SIGKILL`，它派生的孙进程可能残留。

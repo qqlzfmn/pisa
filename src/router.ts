@@ -14,6 +14,7 @@ import {
 import type { ChannelAdapter, IncomingMessage, Task, TaskPriority, WorkerResult } from "./types";
 import type { EffectRow, Store } from "./store";
 import { workerEnv, type WorkerRunner } from "./worker";
+import { resolveCapabilities } from "./capabilities";
 import type { Deliverer } from "./deliver";
 import { EffectQueue, type CommentPayload, type PrPayload, type PushPayload } from "./effects";
 import { createWorktree, currentBranch, deleteBranch, isGitRepo, listWorktrees, localBranches, remoteBranches, remoteUrl, removeWorktree, sh } from "./git";
@@ -570,8 +571,9 @@ export class Router {
       text: prompt,
       version: msg.version,
     });
+    const id = newTaskId(this.now());
     const task: Task = {
-      id: newTaskId(this.now()),
+      id,
       source: msg.eventId,
       channel: msg.channel,
       chatId: msg.chatId,
@@ -591,6 +593,7 @@ export class Router {
       priority,
       mandate: admission.mandate,
       policyVersion: admission.policyVersion,
+      capabilities: resolveCapabilities(cfg, repo.alias, msg.mode ?? "work", id),
       summary: null,
       error: null,
       createdAt: this.now(),
@@ -1168,14 +1171,18 @@ export class Router {
     return buf.lastIndexOf("\n") + 1;
   }
 
-  /** 轮询 pi 扩展写出的进度文件，节流后转发到对话；start 为已转发过的位置 */
-  private watchProgress(task: Task, start: number): () => void {
+  /**
+   * 轮询 pi 扩展写出的进度文件：拦截与能力清单始终写入任务日志，
+   * 过程消息是否推送到对话只由 notifications.progress 决定。
+   */
+  private watchProgress(task: Task, start: number, log: TaskLogger): () => void {
     const file = join(resolve(this.deps.cfg.stateDir), "progress", `${task.id}.jsonl`);
     let size = start;
     let lastSentAt = 0;
     let lastMsg = "";
 
     const push = (text: string) => {
+      if (!this.progressOn) return;
       const now = Date.now();
       if (text === lastMsg || now - lastSentAt < 6000) return;
       lastMsg = text;
@@ -1202,7 +1209,16 @@ export class Router {
           continue;
         }
         if (o.type === "session" && o.sessionId) this.deps.store.setSessionId(task.id, String(o.sessionId));
-        if (o.type === "blocked") push(`⛔ 拦下一条命令：${String(o.detail ?? "").slice(0, 120)}`);
+        if (o.type === "session" && o.capabilities) {
+          log.write("capabilities", JSON.stringify(o.capabilities));
+        }
+        if (o.type === "blocked") {
+          const tool = String(o.tool ?? "");
+          const detail = String(o.detail ?? "");
+          const reason = String(o.reason ?? "");
+          log.write("blocked", `${tool} ${detail} · ${reason}`.trim());
+          push(`⛔ 拦下一条命令：${detail.slice(0, 120)}${reason ? ` · ${reason.slice(0, 80)}` : ""}`);
+        }
         if (o.type !== "tool") continue;
         const tool = String(o.tool ?? "");
         const detail = String(o.detail ?? "").slice(0, 120);
@@ -1278,9 +1294,11 @@ export class Router {
     const target = `${task.replyRepo ?? ""}#${task.replyPr ?? ""}`;
     const cleanup = () => rmSync(workdir, { recursive: true, force: true });
     log.write("start", `review ${target}`);
+    log.write("capabilities", JSON.stringify(task.capabilities ?? null));
 
     await this.reply(task.chatId, `开始评审 · ${task.id}\nPR ${target}`, task.id);
 
+    const stopWatch = this.watchProgress(task, this.progressSeen(task.id), log);
     let result: WorkerResult;
     try {
       result = await worker.run(task, workdir, (line) => log.write("worker", line), () =>
@@ -1288,6 +1306,8 @@ export class Router {
       );
     } catch (err) {
       result = { ok: false, summary: "", error: (err as Error).message, exitCode: -1 };
+    } finally {
+      stopWatch();
     }
 
     // 关停中：不写终态、不清理临时目录，任务留在 running 等下次启动分流
@@ -1341,6 +1361,7 @@ export class Router {
     // 恢复中断任务：工作副本已存在，直接在其上继续，不重建也不重置分支
     const resuming = existsSync(workdir);
     log.write("start", `${repo.alias} ${branch}`);
+    log.write("capabilities", JSON.stringify(task.capabilities ?? null));
 
     if (resuming) {
       log.write("resume", "复用已有工作副本");
@@ -1364,9 +1385,7 @@ export class Router {
 
     await this.reply(task.chatId, `开始执行 · ${task.id}\n分支 ${branch}`, task.id);
 
-    const stopWatch = this.progressOn
-      ? this.watchProgress(task, resuming ? this.progressSeen(task.id) : 0)
-      : () => {};
+    const stopWatch = this.watchProgress(task, resuming ? this.progressSeen(task.id) : 0, log);
     let result: WorkerResult;
     try {
       result = await worker.run(

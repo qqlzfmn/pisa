@@ -35,6 +35,43 @@
     "idleTimeoutSec": 900,
     "verifyTimeoutSec": 600
   },
+  "capabilities": {
+    "default": {
+      "read": [
+        "."
+      ],
+      "write": [
+        "."
+      ],
+      "env": [],
+      "domains": [],
+      "gui": false,
+      "blocked": []
+    },
+    "repos": {
+      "<别名>": {
+        "domains": [
+          "api.github.com"
+        ],
+        "env": [
+          "GH_TOKEN"
+        ]
+      }
+    },
+    "modes": {
+      "review": {
+        "write": [],
+        "gui": false
+      }
+    },
+    "tasks": {
+      "<任务号>": {
+        "write": [
+          "/tmp/scratch"
+        ]
+      }
+    }
+  },
   "delivery": {
     "push": false,
     "pr": false,

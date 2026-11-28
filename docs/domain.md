@@ -44,6 +44,7 @@
 | Worker 适配器（WorkerAdapter） | 换 agent 的三段接口：拼参数、注入环境、解析一行输出。Router 不感知具体 CLI | [`WorkerAdapter`](../src/adapters/types.ts) |
 | `AdapterInput` | 适配器拿到的只读上下文：任务、工作目录、扩展入口、进度文件、worker 配置、是否续跑 | [`AdapterInput`](../src/adapters/types.ts) |
 | `envAllow` | 允许传给 Worker 的环境变量白名单。未列出的变量（包括凭据）不会进入子进程 | [`workerEnv`](../src/worker.ts) |
+| `capabilities` | Runtime 能力清单：可读/可写目录、可用密钥、可访问域名、GUI 开关与额外 blocked 命令；按默认、仓库、任务类型、任务号四层合并，默认拒绝网络与 GUI | [`resolveCapabilities`、`runtimeManifest`](../src/capabilities.ts) |
 | 工作副本（worktree） | 每个任务独立的 git 工作树，位于 `<stateDir>/worktrees/<任务号>`；交付与合并后清理 | [`Router`](../src/router.ts) |
 | 交付器（Deliverer） | 把工作副本里的改动提交、推送、开 PR，并在失败时登记可重试的外部动作 | [`Deliverer`](../src/deliver.ts) |
 | 交付结果（DeliveryResult） | 一次交付的产物：分支、PR URL、改动文件、是否推送、被拦截的文件 | [`DeliveryResult`](../src/types.ts) |

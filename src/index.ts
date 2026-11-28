@@ -11,6 +11,7 @@ import {
 import { Store } from "./store";
 import { Router } from "./router";
 import { Worker, workerEnv } from "./worker";
+import { blockedCommands, resolveCapabilities } from "./capabilities";
 import { GitDeliverer } from "./deliver";
 import { Proactive } from "./proactive";
 import { GithubWatcher } from "./github-watcher";
@@ -141,6 +142,15 @@ async function main(): Promise<void> {
   }
   const allowedEnv = Object.keys(workerEnv(cfg.worker.envAllow ?? DEFAULT_ENV_ALLOW, process.env));
   console.log(`[pisa] Worker 环境白名单 · ${allowedEnv.join(",") || "(空)"}`);
+  // 能力清单按仓库打印：可读/可写目录、可用密钥、可访问域名、GUI 与 blocked 命令一眼可见
+  for (const repo of cfg.repos.length > 0 ? cfg.repos : [{ alias: "(默认)" }]) {
+    const caps = resolveCapabilities(cfg, repo.alias, "work");
+    console.log(
+      `[pisa] Worker 能力 · ${repo.alias} · read=${caps.read.join(",")} write=${caps.write.join(",")}` +
+        ` env=${caps.env.join(",") || "(空)"} domains=${caps.domains.join(",") || "(空)"}` +
+        ` gui=${caps.gui} blocked=${blockedCommands(caps).join(",") || "(无)"}`,
+    );
+  }
 
   // 通用触发适配层：GitHub Actions、飞书、企业微信、文件监听，全部归一成同一条消息流
   let triggers: TriggersRuntime | null = null;

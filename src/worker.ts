@@ -1,6 +1,7 @@
 import { join, resolve } from "node:path";
 import { mkdirSync, statSync } from "node:fs";
 import { DEFAULT_ENV_ALLOW, type Config } from "./config";
+import { baseCapabilities, runtimeManifest } from "./capabilities";
 import type { Task, WorkerResult } from "./types";
 import { redact } from "./log";
 import { getAdapter, type WorkerAdapter } from "./adapters";
@@ -53,6 +54,7 @@ export class Worker implements WorkerRunner {
     const progressDir = resolve(this.stateDir, "progress");
     mkdirSync(progressDir, { recursive: true });
 
+    const capabilities = task.capabilities ?? baseCapabilities(this.cfg.envAllow ?? DEFAULT_ENV_ALLOW);
     const input = {
       task,
       workdir,
@@ -68,8 +70,9 @@ export class Worker implements WorkerRunner {
       stderr: "pipe",
       // 只继承白名单里的变量；适配器注入的 PISA_* 始终放行
       env: {
-        ...workerEnv(this.cfg.envAllow ?? DEFAULT_ENV_ALLOW, process.env),
+        ...workerEnv(capabilities.env, process.env),
         ...this.adapter.buildEnv(input),
+        PISA_CAPABILITIES: JSON.stringify(runtimeManifest(capabilities, workdir)),
       },
     });
 

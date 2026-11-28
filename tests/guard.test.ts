@@ -93,7 +93,9 @@ describe("blockBash · 破坏性命令", () => {
   test("sudo 与根目录删除拦截", () => {
     expect(blocked("sudo rm -rf /tmp/x")).toContain("sudo");
     expect(blocked("rm -rf /")).not.toBeNull();
-    expect(blocked("rm -rf /tmp/x")).toBeNull();
+    // 默认能力清单只有工作副本可写：/tmp 也不在放行范围
+    expect(blocked("rm -rf /tmp/x")).not.toBeNull();
+    expect(blocked("rm -rf ./tmp/x")).toBeNull();
   });
 
   test("chmod/chown 作用于 /etc 拦截", () => {

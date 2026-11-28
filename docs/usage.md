@@ -39,9 +39,21 @@ pisa 是常驻的编码任务执行者：你在 IM、PR 评论、webhook 或定�
 
 ## 能力边界
 
-### 无沙箱
+### 无沙箱，但有声明式能力清单
 
-Worker 在独立 git worktree 里跑 agent，扩展只拦截少数破坏性命令（`git push`、`git reset --hard`、`git clean -f`、`rm -rf /` 除 `/tmp`、`sudo`、改 `/etc` 权限）。其余命令以当前用户权限直接执行，没有容器或虚拟机隔离，也没有网络限制。只在受信仓库和自己有权限的机器上运行。
+Worker 在独立 git worktree 里跑 agent。启动时按 `capabilities.default` → `capabilities.repos.<别名>` → `capabilities.modes.<work|review>` → `capabilities.tasks.<任务号>` 解析出该任务的可读目录、可写目录、可用密钥、可访问域名与 GUI 开关，清单写进任务记录并在 `<stateDir>/logs/<任务号>.log` 留痕。
+
+默认只有工作副本可读写、没有可访问域名、GUI 关闭：网络命令、GUI 命令、工作副本外的重定向与文件修改、文件工具越界路径都会被 guard 拒绝并记录。要放开就在配置里显式声明，例如：
+
+```json
+{
+  "capabilities": {
+    "repos": { "demo": { "domains": ["api.github.com"], "env": ["GH_TOKEN"] } }
+  }
+}
+```
+
+这不是 OS 沙箱：bash 的读边界、脚本内部行为与包管理器网络仍不受限；扩展也只拦已知命令形态。只在受信仓库和自己有权限的机器上运行。
 
 ### 回滚不完整
 

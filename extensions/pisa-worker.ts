@@ -3,13 +3,26 @@
 // 由 Router 通过 `omp -e extensions/pisa-worker.ts` 挂载。
 
 import { appendFileSync } from "node:fs";
-import { blockBash, outsideWorkdir } from "./guard";
+import { blockBash } from "./guard";
+import { pathViolation, type RuntimeManifest } from "../src/capabilities";
 
 const FILE = process.env.PISA_PROGRESS_FILE;
 const WORKDIR = process.env.PISA_WORKDIR ?? "";
 
+/** Router 在启动 Worker 时下发的能力清单；缺失时按默认清单（只有工作副本）校验文件路径 */
+const CAPS: RuntimeManifest | null = (() => {
+  try {
+    const raw = JSON.parse(process.env.PISA_CAPABILITIES ?? "null") as RuntimeManifest | null;
+    return raw && Array.isArray(raw.read) && Array.isArray(raw.write) ? raw : null;
+  } catch {
+    return null;
+  }
+})();
+
 /** 文件工具的路径参数名，四者同等对待 */
 const PATH_KEYS = ["path", "file_path", "filePath", "target"];
+/** 写类工具：路径必须落在可写目录；其余工具落在可读或可写目录即可 */
+const WRITE_TOOL = /write|edit|patch|create|delete|move|copy|rename|mkdir|rm/i;
 
 /** pi 扩展 API 的最小形状（上游没有发布类型） */
 interface WorkerEvent {
@@ -44,7 +57,7 @@ function bashDetail(cmd: string): string {
 }
 
 function denied(tool: string, detail: string, reason: string): Block {
-  emit({ type: "blocked", tool, detail: detail.slice(0, 200) });
+  emit({ type: "blocked", tool, detail: detail.slice(0, 200), reason: reason.slice(0, 300) });
   return { block: true, reason: `pisa guard：${reason}` };
 }
 
@@ -56,7 +69,7 @@ export default async function (pi: Pi) {
     } catch {
       sid = "";
     }
-    emit({ type: "session", sessionId: sid, cwd: ctx?.cwd ?? WORKDIR });
+    emit({ type: "session", sessionId: sid, cwd: ctx?.cwd ?? WORKDIR, capabilities: CAPS });
   });
 
   pi.on("tool_call", (event) => {
@@ -65,16 +78,22 @@ export default async function (pi: Pi) {
 
     if (name === "bash") {
       const cmd = String(input.command ?? "");
-      const reason = blockBash(cmd, WORKDIR);
+      const reason = blockBash(cmd, WORKDIR, CAPS ?? undefined);
       if (reason) return denied(name, bashDetail(cmd), reason);
       emit({ type: "tool", tool: "bash", detail: bashDetail(cmd) });
       return;
     }
 
+    const kind: "read" | "write" = WRITE_TOOL.test(name) ? "write" : "read";
     for (const key of PATH_KEYS) {
       const value = input[key];
       if (typeof value !== "string") continue;
-      const reason = outsideWorkdir(value, WORKDIR);
+      const reason = pathViolation(
+        value,
+        kind,
+        CAPS ?? { read: ["."], write: ["."] },
+        WORKDIR,
+      );
       if (reason) return denied(name, value, reason);
     }
 

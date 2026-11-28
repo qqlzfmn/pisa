@@ -2,6 +2,7 @@
 // pisa-worker.ts 只负责事件接线；测试直接 import 本模块。
 
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { blockedCommands, domainAllowed, hostsIn, NETWORK_COMMANDS, pathViolation, type RuntimeManifest } from "../src/capabilities";
 
 /** path 解析后落在 workdir 之外时返回原因，否则 null */
 export function outsideWorkdir(p: string, workdir: string): string | null {
@@ -89,10 +90,10 @@ interface GitCommand {
 }
 
 /** 剥离全局选项，返回子命令与剩余参数；路径型全局选项越界时 reason 非空 */
-function parseGit(args: string[], workdir: string): GitCommand {
+function parseGit(args: string[], workdir: string, caps: RuntimeManifest): GitCommand {
   let reason: string | null = null;
   const outside = (opt: string, value: string) => {
-    const hit = outsideWorkdir(value, workdir);
+    const hit = pathViolation(value, "write", caps, workdir);
     if (hit && !reason) reason = `${opt} ${hit}`;
   };
 
@@ -125,12 +126,19 @@ function parseGit(args: string[], workdir: string): GitCommand {
   return { sub: "", args: [], reason };
 }
 
-function checkGit(args: string[], workdir: string): string | null {
-  const { sub, args: rest, reason } = parseGit(args, workdir);
+function checkGit(args: string[], workdir: string, caps: RuntimeManifest): string | null {
+  const { sub, args: rest, reason } = parseGit(args, workdir, caps);
   if (reason) return reason;
   const has = (pred: (t: string) => boolean) => rest.some(pred);
   const flagWithF = (t: string) =>
     t === "--force" || (t.startsWith("-") && !t.startsWith("--") && t.includes("f"));
+
+  if (sub === "fetch" || sub === "pull" || sub === "clone") {
+    if (caps.domains.length === 0) return `未声明可访问域名，禁止 git ${sub}`;
+    for (const host of hostsIn(rest)) {
+      if (!domainAllowed(host, caps.domains)) return `未声明的可访问域名：${host}`;
+    }
+  }
 
   switch (sub) {
     case "push":
@@ -165,7 +173,101 @@ const WRAPPERS: Record<string, true> = {
   time: true,
 };
 
-function checkSegment(tokens: string[], workdir: string, depth: number): string | null {
+const WRITE_ALL: Record<string, true> = {
+  rm: true,
+  rmdir: true,
+  unlink: true,
+  mkdir: true,
+  touch: true,
+  tee: true,
+  truncate: true,
+  shred: true,
+};
+const WRITE_LAST: Record<string, true> = { cp: true, mv: true, ln: true, install: true };
+const DEV_SINKS = /^\/dev\/(?:null|stdout|stderr|tty)$|^\/proc\/self\/fd\/\d+$/;
+
+/** 默认清单：只限工作副本，域名与 GUI 都拒绝；与 src/capabilities.ts 的默认值一致 */
+const DEFAULT_CAPS: RuntimeManifest = {
+  read: ["."],
+  write: ["."],
+  domains: [],
+  gui: false,
+  blocked: blockedCommands({ domains: [], gui: false, blocked: [] }),
+};
+
+function isPathArg(t: string): boolean {
+  return t !== "-" && !t.startsWith("-") && !t.startsWith("&") && !/^\d+$/.test(t) && !t.includes("://");
+}
+
+/** 文件修改类命令的写目标校验；重定向单独处理 */
+function mutationViolation(
+  head: string,
+  args: string[],
+  workdir: string,
+  caps: RuntimeManifest,
+): string | null {
+  const write = (p: string) => pathViolation(p, "write", caps, workdir);
+
+  if (head === "dd") {
+    for (const arg of args) {
+      if (!arg.startsWith("of=")) continue;
+      const hit = write(arg.slice(3));
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (WRITE_ALL[head]) {
+    for (const arg of args) {
+      if (!isPathArg(arg)) continue;
+      const hit = write(arg);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (WRITE_LAST[head]) {
+    const paths = args.filter(isPathArg);
+    const target = paths[paths.length - 1];
+    return target ? write(target) : null;
+  }
+  if (head === "sed" && args.some((t) => t.startsWith("--in-place") || /^-[A-Za-z]*i/.test(t))) {
+    const paths = args.filter(isPathArg);
+    const files = args.some((t) => t === "-e" || t.startsWith("--expression=")) ? paths : paths.slice(1);
+    for (const file of files) {
+      const hit = write(file);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/** `>` / `>>` / `2>` 的写目标必须落在可写目录；`/dev/null` 这类 sink 放行 */
+function redirectionViolation(tokens: string[], workdir: string, caps: RuntimeManifest): string | null {
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    const inline = /^(?:\d*|&)>>?\|?(.+)$/.exec(tok);
+    if (inline) {
+      const target = inline[1]!;
+      if (!target.startsWith("&") && !DEV_SINKS.test(target)) {
+        const hit = pathViolation(target, "write", caps, workdir);
+        if (hit) return hit;
+      }
+      continue;
+    }
+    if (!/^(?:\d*|&)>>?\|?$/.test(tok)) continue;
+    const target = tokens[i + 1];
+    if (!target || target.startsWith("&") || DEV_SINKS.test(target)) continue;
+    const hit = pathViolation(target, "write", caps, workdir);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function checkSegment(
+  tokens: string[],
+  workdir: string,
+  caps: RuntimeManifest,
+  depth: number,
+): string | null {
   let at = 0;
   while (
     at < tokens.length &&
@@ -174,7 +276,8 @@ function checkSegment(tokens: string[], workdir: string, depth: number): string 
     at++;
   }
   const rest = tokens.slice(at);
-  const head = rest[0] ?? "";
+  const rawHead = rest[0] ?? "";
+  const head = rawHead.includes("/") ? rawHead.slice(rawHead.lastIndexOf("/") + 1) : rawHead;
   const args = rest.slice(1);
 
   if (head === "sudo") return "禁止 sudo";
@@ -187,31 +290,44 @@ function checkSegment(tokens: string[], workdir: string, depth: number): string 
   ) {
     return `禁止 ${head} /etc`;
   }
+  if (caps.blocked.includes(head)) return `未在能力清单放行：${head}`;
   if (head === "git") {
-    const hit = checkGit(args, workdir);
+    const hit = checkGit(args, workdir, caps);
     if (hit) return hit;
   }
+  if (caps.domains.length > 0 && NETWORK_COMMANDS.includes(head)) {
+    for (const host of hostsIn(args)) {
+      if (!domainAllowed(host, caps.domains)) return `未声明的可访问域名：${host}`;
+    }
+  }
+  const mutation = mutationViolation(head, args, workdir, caps);
+  if (mutation) return mutation;
+  const redirect = redirectionViolation(tokens, workdir, caps);
+  if (redirect) return redirect;
 
   // `bash -c "git push"`、`$(...)`、反引号：含空格的词当命令再判一次
   if (depth < 2) {
     for (const tok of tokens) {
       if (!/\s/.test(tok)) continue;
-      const hit = scan(tok, workdir, depth + 1);
+      const hit = scan(tok, workdir, caps, depth + 1);
       if (hit) return hit;
     }
   }
   return null;
 }
 
-function scan(cmd: string, workdir: string, depth: number): string | null {
+function scan(cmd: string, workdir: string, caps: RuntimeManifest, depth: number): string | null {
   for (const seg of segments(cmd)) {
-    const hit = checkSegment(seg, workdir, depth);
+    const hit = checkSegment(seg, workdir, caps, depth);
     if (hit) return hit;
   }
   return null;
 }
 
-/** 命中返回原因，放行返回 null。workdir 用于判定 `-C` / `--work-tree` / `--git-dir` 越界 */
-export function blockBash(cmd: string, workdir: string): string | null {
-  return scan(cmd, workdir, 0);
+/**
+ * 命中返回原因，放行返回 null。
+ * 不传 caps 时按默认清单判定：只有工作副本可读写，域名与 GUI 一律拒绝。
+ */
+export function blockBash(cmd: string, workdir: string, caps: RuntimeManifest = DEFAULT_CAPS): string | null {
+  return scan(cmd, workdir, caps, 0);
 }
