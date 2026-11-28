@@ -101,6 +101,24 @@ interface ActiveRun {
 /** 必须送达的四类生命周期回执：键为 `<taskId>:<milestone>:<代次>`，同一任务同一代次的同一里程碑只发一次 */
 type Milestone = "accepted" | "failed" | "done" | "cancelled";
 
+/** 可收尾的终态：成功、失败、取消 */
+type SettleStatus = Extract<TaskStatus, "succeeded" | "failed" | "cancelled">;
+
+/** 终态收尾的输入：状态、原因/摘要与要保留的资源，其余一律由 settle 统一回收 */
+interface SettleOptions {
+  status: SettleStatus;
+  error?: string;
+  summary?: string;
+  /** 保留工作副本与分支（回队列继续用），只落状态 */
+  keepWorktree?: boolean;
+  /** 工作目录：评审任务的临时目录由此传入，默认 `<stateDir>/worktrees/<任务号>` */
+  workdir?: string;
+  /** 完成时随状态落库的交付结果 */
+  delivery?: { branch?: string | null; prUrl?: string | null; deliveryError?: string | null };
+  /** 完成回执正文；缺省按状态与摘要生成 */
+  receipt?: string;
+}
+
 /** 管理 API 复用恢复/取消逻辑时使用的管理员消息，不回执到真实通道 */
 function mgmtMessage(task: Task, at: number): IncomingMessage {
   return {
@@ -281,7 +299,7 @@ export class Router {
       }
       if (task.cancelRequested) {
         if (store.transition(task.id, "cancelled", { endedAt: this.now() })) {
-          this.effects.cancelTask(task.id);
+          this.endDelivery(task.id);
           result.cancelled += 1;
         }
         continue;
@@ -290,7 +308,7 @@ export class Router {
       if (task.sessionId && existsSync(workdir)) {
         if (store.transition(task.id, "paused")) result.paused += 1;
       } else if (store.transition(task.id, "failed", { error: "进程重启，任务中断", endedAt: this.now() })) {
-        this.effects.cancelTask(task.id);
+        this.endDelivery(task.id);
         result.failed += 1;
       }
     }
@@ -313,7 +331,7 @@ export class Router {
       if (task.sessionId && existsSync(workdir)) {
         if (store.transition(task.id, "paused", { error: "执行器丢失，任务暂停" })) n += 1;
       } else if (store.transition(task.id, "failed", { error: "执行器丢失，任务中断", endedAt: this.now() })) {
-        this.effects.cancelTask(task.id);
+        this.endDelivery(task.id);
         n += 1;
       }
     }
@@ -1298,14 +1316,14 @@ export class Router {
     if (!task) return { text: `找不到任务 ${id}` };
     if (!msg.admin && task.requester !== msg.userId) return { text: "只有原请求者可以取消。" };
     if (task.status === "queued" || task.status === "paused") {
-      this.effects.cancelTask(id);
+      this.endDelivery(id);
       store.transition(id, "cancelled", { endedAt: this.now() });
       return { text: `已取消 · ${id}`, cancelled: true };
     }
     if (task.status !== "running") return { text: `任务 ${id} 已结束（${task.status}）` };
     if (!this.active.has(id)) {
       // 进程重启后遗留的 running 行没有执行器，requestCancel 对它无效
-      this.effects.cancelTask(id);
+      this.endDelivery(id);
       store.transition(id, "cancelled", { endedAt: this.now() });
       return { text: `已取消（无活跃执行器）· ${id}`, cancelled: true };
     }
@@ -1531,19 +1549,61 @@ export class Router {
   }
 
   /**
-   * 失败/取消清理：只删任务自建的分支。
-   * 续跑复用父任务分支时该分支是共享资产，删掉会毁掉上一轮成果与原 PR。
+   * 任务终止：未完成的交付动作不再重试，避免对着已删除的工作副本重试。
+   * 生命周期回执不依赖工作副本，由 outbox 保留补发。
    */
-  private cleanupBranch(repoPath: string, task: Task, branch: string): void {
-    if (branch !== `pisa/${task.id}`) return;
-    deleteBranch(repoPath, branch);
-    this.deps.store.removeEffect(task.id, "branch", branch);
+  private endDelivery(taskId: string): void {
+    this.effects.cancelTask(taskId);
   }
 
-  /** 移除工作副本并同步账本；账本只留仍然存在的副作用 */
-  private dropWorktree(repoPath: string, task: Task, workdir: string): void {
-    removeWorktree(repoPath, workdir);
-    this.deps.store.removeEffect(task.id, "worktree", workdir);
+  /**
+   * 终态收尾的唯一路径：回收工作副本与自建分支、同步账本、落任务状态、发一条生命周期回执。
+   * 任何新的终态（交付回帖超时等）都走这里，避免少写一步留下孤儿 worktree/分支或未清 effect。
+   */
+  private async settle(task: Task, opts: SettleOptions): Promise<void> {
+    const { cfg, store } = this.deps;
+    const repo = repoByAlias(cfg, task.repo);
+    const workdir = opts.workdir ?? resolve(cfg.stateDir, "worktrees", task.id);
+    if (!opts.keepWorktree) {
+      if (task.mode === "review") {
+        // 评审任务的工作目录是临时目录，不在 git 账本里
+        rmSync(workdir, { recursive: true, force: true });
+      } else if (repo) {
+        removeWorktree(repo.path, workdir);
+        store.removeEffect(task.id, "worktree", workdir);
+      }
+    }
+    if (opts.status !== "succeeded" && !opts.keepWorktree) {
+      // 只删任务自建的分支；续跑复用父任务分支时它是共享资产，删掉会毁掉上一轮成果与原 PR
+      const branch = task.branch ?? `pisa/${task.id}`;
+      if (repo && branch === `pisa/${task.id}`) {
+        deleteBranch(repo.path, branch);
+        store.removeEffect(task.id, "branch", branch);
+      }
+      this.endDelivery(task.id);
+    }
+
+    const patch: Partial<Omit<Task, "id" | "status">> = { endedAt: this.now() };
+    if (opts.status === "failed") patch.error = opts.error ?? "未知错误";
+    if (opts.status === "succeeded") {
+      patch.summary = opts.summary ?? "";
+      if (opts.delivery) Object.assign(patch, opts.delivery);
+    }
+    store.transition(task.id, opts.status, patch);
+
+    const milestone: Milestone =
+      opts.status === "succeeded" ? "done" : opts.status === "failed" ? "failed" : "cancelled";
+    await this.lifecycle(task.id, task.chatId, milestone, opts.receipt ?? this.receiptOf(task, opts));
+  }
+
+  /** 缺省回执：成功带摘要，失败带原因，取消只报任务号 */
+  private receiptOf(task: Task, opts: SettleOptions): string {
+    if (opts.status === "succeeded") {
+      const what = task.mode === "review" ? "评审完成" : "完成";
+      return `✅ ${task.id} ${what}\n\n${(opts.summary ?? "").slice(0, 1200)}`;
+    }
+    if (opts.status === "failed") return `失败 · ${task.id}\n${(opts.error ?? "未知错误").slice(0, 800)}`;
+    return `已取消 · ${task.id}`;
   }
 
   /**
@@ -1555,7 +1615,6 @@ export class Router {
     const workdir = mkdtempSync(join(tmpdir(), "pisa-review-"));
     const log = new TaskLogger(cfg.stateDir, task.id);
     const target = `${task.replyRepo ?? ""}#${task.replyPr ?? ""}`;
-    const cleanup = () => rmSync(workdir, { recursive: true, force: true });
     log.write("start", `review ${target}`);
 
     await this.reply(task.chatId, `开始评审 · ${task.id}\nPR ${target}`, task.id);
@@ -1576,27 +1635,19 @@ export class Router {
     }
 
     if (store.isCancelRequested(task.id) || result.error === "任务已取消") {
-      cleanup();
-      this.effects.cancelTask(task.id);
-      store.transition(task.id, "cancelled", { endedAt: this.now() });
-      await this.lifecycle(task.id, task.chatId, "cancelled", `已取消 · ${task.id}`);
+      await this.settle(task, { status: "cancelled", workdir });
       return;
     }
 
     if (!result.ok) {
       log.write("failed", result.error ?? "");
-      cleanup();
-      this.effects.cancelTask(task.id);
-      store.transition(task.id, "failed", { error: result.error ?? "未知错误", endedAt: this.now() });
-      await this.lifecycle(task.id, task.chatId, "failed", `失败 · ${task.id}\n${(result.error ?? "").slice(0, 800)}`);
+      await this.settle(task, { status: "failed", error: result.error ?? "未知错误", workdir });
       return;
     }
 
-    store.transition(task.id, "succeeded", { summary: result.summary, endedAt: this.now() });
-    cleanup();
     log.write("done", "review");
     await this.replyToSource(task, result.summary, log);
-    await this.lifecycle(task.id, task.chatId, "done", `✅ ${task.id} 评审完成\n\n${result.summary.slice(0, 1200)}`);
+    await this.settle(task, { status: "succeeded", summary: result.summary, workdir });
   }
 
   private async runTask(task: Task): Promise<void> {
@@ -1608,8 +1659,7 @@ export class Router {
     const branch = task.branch ?? `pisa/${task.id}`;
     const repo = repoByAlias(cfg, task.repo);
     if (!repo) {
-      store.transition(task.id, "failed", { error: `仓库未配置：${task.repo}`, endedAt: this.now() });
-      await this.lifecycle(task.id, task.chatId, "failed", `失败 · ${task.id}：仓库未配置`);
+      await this.settle(task, { status: "failed", error: `仓库未配置：${task.repo}` });
       return;
     }
 
@@ -1631,8 +1681,7 @@ export class Router {
         const reason = occupied ? `分支 ${branch} 已被其它工作副本占用` : `创建工作副本失败（分支 ${branch}）`;
         const error = `${reason}：${wt.err || wt.out}`;
         log.write("worktree", error);
-        store.transition(task.id, "failed", { error, endedAt: this.now() });
-        await this.lifecycle(task.id, task.chatId, "failed", `失败 · ${task.id}\n${error.slice(0, 800)}`);
+        await this.settle(task, { status: "failed", error });
         return;
       }
     }
@@ -1679,28 +1728,19 @@ export class Router {
     if (store.isCancelRequested(task.id) || result.error === "任务已取消") {
       if (requeueRequested) {
         // 保留工作副本、分支、会话与上下文：只把任务放回队列，供下次领取继续
-        store.transition(task.id, "cancelled", { endedAt: this.now() });
         if (store.requeue(task.id)) {
           log.write("requeue", "按用户要求回到队列，保留工作副本与分支");
           await this.lifecycle(task.id, task.chatId, "accepted", `已停止并放回队列 · ${task.id}`);
           return;
         }
       }
-      this.dropWorktree(repo.path, task, workdir);
-      this.cleanupBranch(repo.path, task, branch);
-      this.effects.cancelTask(task.id);
-      store.transition(task.id, "cancelled", { endedAt: this.now() });
-      await this.lifecycle(task.id, task.chatId, "cancelled", `已取消 · ${task.id}`);
+      await this.settle(task, { status: "cancelled" });
       return;
     }
 
     if (!result.ok) {
       log.write("failed", result.error ?? "");
-      this.dropWorktree(repo.path, task, workdir);
-      this.cleanupBranch(repo.path, task, branch);
-      this.effects.cancelTask(task.id);
-      store.transition(task.id, "failed", { error: result.error ?? "未知错误", endedAt: this.now() });
-      await this.lifecycle(task.id, task.chatId, "failed", `失败 · ${task.id}\n${(result.error ?? "").slice(0, 800)}`);
+      await this.settle(task, { status: "failed", error: result.error ?? "未知错误" });
       return;
     }
 
@@ -1712,22 +1752,14 @@ export class Router {
       });
     } catch (err) {
       log.write("deliver", (err as Error).message);
-      this.dropWorktree(repo.path, task, workdir);
-      this.cleanupBranch(repo.path, task, branch);
-      this.effects.cancelTask(task.id);
-      store.transition(task.id, "failed", { error: (err as Error).message, endedAt: this.now() });
-      await this.lifecycle(task.id, task.chatId, "failed", `失败 · ${task.id}\n${(err as Error).message.slice(0, 800)}`);
+      await this.settle(task, { status: "failed", error: (err as Error).message });
       return;
     }
 
     // 交付途中取消：已发生的动作收不回来，没发生的不再做；按取消收尾
     if (delivery.cancelled) {
       log.write("cancelled", "交付阶段发现取消，停止外推");
-      this.dropWorktree(repo.path, task, workdir);
-      this.cleanupBranch(repo.path, task, branch);
-      this.effects.cancelTask(task.id);
-      store.transition(task.id, "cancelled", { endedAt: this.now() });
-      await this.lifecycle(task.id, task.chatId, "cancelled", `已取消 · ${task.id}`);
+      await this.settle(task, { status: "cancelled" });
       return;
     }
 
@@ -1735,14 +1767,6 @@ export class Router {
     // 无改动时按分支认领到的 PR 不经过 effect，这里补记
     if (!task.prUrl) this.bookPr(task.id, repo.alias, delivery.prUrl ?? null);
 
-    store.transition(task.id, "succeeded", {
-      summary: result.summary,
-      branch: delivery.branch ?? branch,
-      prUrl: delivery.prUrl ?? null,
-      deliveryError: delivery.deliveryError ?? null,
-      endedAt: this.now(),
-    });
-    this.dropWorktree(repo.path, task, workdir);
     log.write("done", `files=${delivery.files.length} pushed=${delivery.pushed}${delivery.deliveryError ? ` deliveryError=${delivery.deliveryError}` : ""}`);
     await this.replyToSource(task, result.summary, log);
 
@@ -1756,6 +1780,15 @@ export class Router {
     if (delivery.branch) lines.push(`分支：${delivery.branch}`);
     if (delivery.prUrl) lines.push(`链接：${delivery.prUrl}`);
     if (fresh?.sessionId) lines.push(`会话：${fresh.sessionId.slice(0, 8)}`);
-    await this.lifecycle(task.id, task.chatId, "done", lines.join("\n\n"));
+    await this.settle(task, {
+      status: "succeeded",
+      summary: result.summary,
+      delivery: {
+        branch: delivery.branch ?? branch,
+        prUrl: delivery.prUrl ?? null,
+        deliveryError: delivery.deliveryError ?? null,
+      },
+      receipt: lines.join("\n\n"),
+    });
   }
 }
