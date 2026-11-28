@@ -128,6 +128,8 @@ export interface Task {
   /** 交付（推送/建 PR/回帖）未完成的原因；已成功或没有待补的交付时为 null */
   deliveryError?: string | null;
   createdAt: number;
+  /** 状态代次：每领取一次执行或放回队列 +1；生命周期回执的幂等键带代次，区分同一任务的多次跃迁 */
+  generation?: number;
   startedAt: number | null;
   endedAt: number | null;
   cancelRequested: boolean;

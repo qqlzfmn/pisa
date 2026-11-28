@@ -29,7 +29,7 @@ export interface CommentPayload {
   body: string;
 }
 
-/** 生命周期回执：key 为 `<taskId>:<milestone>`，同一任务同一里程碑只发一次 */
+/** 生命周期回执：key 为 `<taskId>:<milestone>:<generation>`，同一代次同一里程碑只发一次 */
 export interface NotifyPayload {
   taskId: string;
   chatId: string;

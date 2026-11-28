@@ -20,3 +20,8 @@
 - [x] T006 过程消息与其它回执不进队列；新增测试断言 outbox 只有两条生命周期行、总消息数不变 (FR-007)
 - [x] T007 `docs/architecture.md`、`docs/domain.md`、`CHANGELOG.md` 同步
 - [x] T008 `bun test` + `bunx tsc --noEmit`
+
+## 幂等键加代次
+
+- [x] T009 `src/store.ts`、`src/types.ts`、`src/router.ts`：`tasks.generation`（`claimQueued`/`requeue` 各 +1），`lifecycle()` 键改为 `<taskId>:<milestone>:<generation>` (FR-002)
+      验证：`tests/router.test.ts`「放回队列后重跑再取消：新一代回执各有独立键，不被上一代吞掉」

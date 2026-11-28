@@ -1554,19 +1554,19 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
 
     expect(task.status).toBe("succeeded");
     expect(channel.sent.some((t) => t.includes("已接单"))).toBe(false);
-    const row = store.effectRow("notify", `${task.id}:accepted`)!;
+    const row = store.effectRow("notify", `${task.id}:accepted:0`)!;
     expect(row.status).toBe("pending");
     expect(row.attempts).toBe(1);
-    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("done");
+    expect(store.effectRow("notify", `${task.id}:done:1`)?.status).toBe("done");
 
     channel.failText = null;
     clock += 2000;
     expect(await queue.flush()).toEqual({ done: 1, failed: 0 });
     expect(channel.sent.filter((t) => t.includes("已接单"))).toHaveLength(1);
-    expect(store.effectRow("notify", `${task.id}:accepted`)?.status).toBe("done");
+    expect(store.effectRow("notify", `${task.id}:accepted:0`)?.status).toBe("done");
 
     // 同一 key 再执行只拿缓存结果，不再发送
-    await queue.exec("notify", `${task.id}:accepted`, task.id, { taskId: task.id, chatId: "c1", text: "重复" });
+    await queue.exec("notify", `${task.id}:accepted:0`, task.id, { taskId: task.id, chatId: "c1", text: "重复" });
     expect(channel.sent.filter((t) => t.includes("已接单"))).toHaveLength(1);
   });
 
@@ -1581,7 +1581,7 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
     await router.drainOnce();
     expect(store.get(task.id)?.status).toBe("succeeded");
     expect(crashed.sent.some((t) => t.includes(`${task.id} 完成`))).toBe(false);
-    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("pending");
+    expect(store.effectRow("notify", `${task.id}:done:1`)?.status).toBe("pending");
 
     // 重启：新的队列与通道，同一个库
     const restarted = new LossyChannel();
@@ -1593,7 +1593,63 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
 
     expect(await queue.flush()).toEqual({ done: 0, failed: 0 });
     expect(restarted.sent.filter((t) => t.includes(`${task.id} 完成`))).toHaveLength(1);
-    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("done");
+    expect(store.effectRow("notify", `${task.id}:done:1`)?.status).toBe("done");
+  });
+
+  test("放回队列后重跑再取消：新一代回执各有独立键，不被上一代吞掉", async () => {
+    const channel = new LossyChannel();
+    // 两轮执行各用一对信号量：进入 Worker 即放行测试，测试要它退出时才放行 Worker
+    const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const runs: string[] = [];
+    const worker: WorkerRunner = {
+      async run(task) {
+        runs.push(task.id);
+        const i = runs.length - 1;
+        started[i]!.resolve();
+        await release[i]!.promise;
+        return { ok: false, summary: "", error: "任务已取消", exitCode: 130 };
+      },
+    };
+    const router = build(channel, worker);
+    await router.handle(msg("/pisa 跑很久的任务"));
+    const task = store.recentTasks(1)[0]!;
+    expect(store.effectRow("notify", `${task.id}:accepted:0`)?.status).toBe("done");
+
+    const drain = router.drainOnce();
+    await started[0]!.promise;
+
+    // 运行中放回队列：Worker 退出后任务回到 queued，并回执「已停止并放回队列」
+    expect(await router.requeueTask(task.id)).toMatchObject({ ok: true, pending: true });
+    release[0]!.resolve();
+    await started[1]!.promise;
+    expect(channel.sent.filter((t) => t.includes("已停止并放回队列"))).toHaveLength(1);
+
+    // 第二轮执行中取消：回执不能再被上一代行挡住
+    await router.handle(msg(`/pisa cancel ${task.id}`));
+    release[1]!.resolve();
+    await drain;
+
+    expect(store.get(task.id)!.status).toBe("cancelled");
+    expect(channel.sent.filter((t) => t.includes(`已取消 · ${task.id}`))).toHaveLength(1);
+
+    const notifyKeys = (
+      store.db.query("SELECT key FROM effects WHERE task_id = ? AND kind = 'notify'").all(task.id) as Array<{
+        key: string;
+      }>
+    ).map((r) => r.key);
+    // 接单与「已放回队列」是两次状态跃迁：键必须不同
+    const acceptedKeys = notifyKeys.filter((k) => k.startsWith(`${task.id}:accepted:`));
+    expect(acceptedKeys).toHaveLength(2);
+    expect(new Set(acceptedKeys).size).toBe(2);
+    expect(notifyKeys.filter((k) => k.startsWith(`${task.id}:cancelled:`))).toHaveLength(1);
+
+    // 同一代次内重复投递仍只发一次
+    const before = channel.sent.length;
+    for (const key of notifyKeys) {
+      await queue.exec("notify", key, task.id, { taskId: task.id, chatId: "c1", text: "重复" });
+    }
+    expect(channel.sent.length).toBe(before);
   });
 
   test("过程消息不进队列：outbox 只有生命周期回执，总消息条数不变", async () => {
@@ -1626,7 +1682,7 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
     const keys = (store.db.query("SELECT key FROM effects WHERE task_id = ?").all(task.id) as Array<{ key: string }>)
       .map((r) => r.key)
       .sort();
-    expect(keys).toEqual([`${task.id}:accepted`, `${task.id}:done`]);
+    expect(keys).toEqual([`${task.id}:accepted:0`, `${task.id}:done:1`]);
     // 接单 / 开始执行 / 一条进度 / 完成，与改动前一致
     expect(channel.sent).toHaveLength(4);
   });

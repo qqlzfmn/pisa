@@ -168,11 +168,13 @@ export class Router {
   }
 
   /**
-   * 四类生命周期回执经 outbox 发送：先落 `<taskId>:<milestone>` 行再发，
+   * 四类生命周期回执经 outbox 发送：先落 `<taskId>:<milestone>:<generation>` 行再发，
    * 发送失败留在队列按退避重试，重启后补发；同一键不会重复投递。
+   * 键带代次：任务被放回队列后重跑/再取消是新的状态跃迁，不能被上一代已 done 的行静默吞掉。
    */
   private async lifecycle(taskId: string, chatId: string, milestone: Milestone, text: string): Promise<void> {
-    const key = `${taskId}:${milestone}`;
+    const generation = this.deps.store.get(taskId)?.generation ?? 0;
+    const key = `${taskId}:${milestone}:${generation}`;
     try {
       await this.effects.exec("notify", key, taskId, { taskId, chatId, text });
     } catch (err) {

@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_at       INTEGER NOT NULL,
   started_at       INTEGER,
   ended_at         INTEGER,
-  cancel_requested INTEGER NOT NULL DEFAULT 0
+  cancel_requested INTEGER NOT NULL DEFAULT 0,
+  generation       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
 
@@ -195,6 +196,7 @@ interface Row {
   started_at: number | null;
   ended_at: number | null;
   cancel_requested: number;
+  generation: number;
 }
 
 /** 一次触发落库的结果 */
@@ -288,6 +290,7 @@ function toTask(r: Row): Task {
     error: r.error,
     deliveryError: r.delivery_error ?? null,
     createdAt: r.created_at,
+    generation: r.generation ?? 0,
     startedAt: r.started_at,
     endedAt: r.ended_at,
     cancelRequested: r.cancel_requested === 1,
@@ -350,6 +353,9 @@ export class Store {
     }
     if (!cols.some((c) => c.name === "queue_rank")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN queue_rank REAL NOT NULL DEFAULT 0");
+    }
+    if (!cols.some((c) => c.name === "generation")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN generation INTEGER NOT NULL DEFAULT 0");
     }
     this.backfillTriggers();
   }
@@ -689,8 +695,8 @@ export class Store {
 
   insertTask(t: Task): void {
     this.db.run(
-      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, session_id, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, queue_priority, queue_rank, mandate, policy_version, started_at, ended_at, cancel_requested)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, session_id, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, queue_priority, queue_rank, mandate, policy_version, started_at, ended_at, cancel_requested, generation)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         t.id,
         t.source,
@@ -718,6 +724,7 @@ export class Store {
         t.startedAt,
         t.endedAt,
         t.cancelRequested ? 1 : 0,
+        t.generation ?? 0,
       ],
     );
   }
@@ -727,10 +734,10 @@ export class Store {
     return row ? toTask(row) : null;
   }
 
-  /** 原子占位：queued → running，失败说明已被别的槽位取走 */
+  /** 原子占位：queued → running，失败说明已被别的槽位取走；代次 +1 表示进入新一轮执行 */
   claimQueued(id: string, startedAt: number, branch: string | null): boolean {
     const res = this.db.run(
-      "UPDATE tasks SET status = 'running', started_at = ?, branch = ? WHERE id = ? AND status = 'queued'",
+      "UPDATE tasks SET status = 'running', started_at = ?, branch = ?, generation = generation + 1 WHERE id = ? AND status = 'queued'",
       [startedAt, branch, id],
     );
     return res.changes > 0;
@@ -842,7 +849,7 @@ export class Store {
   requeue(id: string): boolean {
     const res = this.db.run(
       `UPDATE tasks SET status = 'queued', cancel_requested = 0, started_at = NULL, ended_at = NULL,
-         error = NULL, summary = NULL
+         error = NULL, summary = NULL, generation = generation + 1
        WHERE id = ? AND status IN ('paused','cancelled','running')`,
       [id],
     );
