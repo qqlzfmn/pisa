@@ -318,7 +318,7 @@ interface ChannelAdapter {
 ### 5.2 已知限制
 
 1. **无沙箱**。agent 进程以当前用户身份运行，能读工作副本之外的文件；能拦住的是声明过的边界：`worker.capabilities` 解析出的能力清单通过 `PISA_CAPABILITIES` 交给 `extensions/pisa-worker.ts`，guard 按清单拒绝工作副本/临时目录之外的写、清单外的域名、额外禁止的命令与未开启的 GUI 工具，并拒绝基础 denylist（`git push`、`reset --hard`、带 `f` 的 `git clean`、`rm -rf /`（`/tmp` 除外）、`sudo`、改 `/etc` 的 `chmod/chown`）。环境变量只继承清单里的键。README 里「能读写整台机器」仍然成立：bash 的读越界、解释器内写文件、网络连接本身都不受控；域名只检查命令文本，`/usr/bin/git push`、脚本包装、非 bash 工具写文件仍是盲区。worktree 只隔离同一仓库的分支，不是文件系统隔离。
-2. **单机**。SQLite、worktree、日志、agent 会话都在本机 `.pisa` 与 agent 自己的存储里。`supervise.sh` 在本机按 1→30s 退避重启，机器下线即系统下线；没有跨机器接管。
+2. **单机、单实例**。SQLite、worktree、日志、agent 会话都在本机 `.pisa` 与 agent 自己的存储里。`supervise.sh` 在本机按 1→30s 退避重启，机器下线即系统下线；没有跨机器接管。同一 `stateDir` 只允许一个守护进程：启动先取 `<stateDir>/pisa.pid` 实例锁，已有存活实例时直接退出（`已有实例运行中 pid=N`，退出码 1），`kill -9` 留下的锁按 pid 已死判陈旧并接管（`src/instance-lock.ts`）。CLI 与管理 API 是短连接客户端，不取该锁。
 3. **并发**。普通任务上限是 `worker.concurrency`（默认 2），人类追问另有 1 个保留槽位（`src/slots.ts` 的 `HUMAN_RESERVE`），按进程内活跃任务显式计数；多任务共享同一 `.git` 对象库，交付只 `git add -A` 自己的工作副本；同一分支不能有两个 worktree，续跑同一分支的第二个任务会直接失败；`merge` 要求主工作区停在 base 分支，并先 rebase 到最新主干（否则历史前进后快进必然失败）。
 4. **信号只到直接子进程**：超时与取消对 agent 进程 `SIGTERM`→`SIGKILL`，它派生的孙进程可能残留。
 5. **去重按触发身份**：鉴权与参数校验通过才写 `triggers`，同一触发身份只会有一个任务；载荷指纹取解析后的需求正文，同一条消息换入口包装（`/pisa X` 与裸 `X`）仍命中同一个触发。旧库升级时 `Store` 构造会按任务自身信息补齐触发器，重放旧事件不会重复建任务。

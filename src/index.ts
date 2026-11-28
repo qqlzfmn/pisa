@@ -16,11 +16,19 @@ import { ReplyBus, startWebServer, type WebServer } from "./web";
 import { AuditLog } from "./audit";
 import { webhookHandler } from "./webhook";
 import { startTriggers, type TriggersRuntime } from "./triggers";
+import { acquireInstanceLock, readInstanceLockPid, releaseInstanceLock } from "./instance-lock";
 import type { ChannelAdapter } from "./types";
 
 async function main(): Promise<void> {
   const configPath = resolveConfigPath();
   const cfg = loadConfig(configPath);
+  // 实例锁必须在建库与 recoverInterrupted 之前：第二个进程会把第一个正在跑的任务判成中断，
+  // 推送/PR/回帖的幂等前提（单实例 + 先落库再执行）也随之失效。
+  if (acquireInstanceLock(cfg.stateDir) === false) {
+    console.error(`[pisa] 已有实例运行中 pid=${readInstanceLockPid(cfg.stateDir) ?? "未知"}`);
+    process.exit(1);
+  }
+  process.once("exit", () => releaseInstanceLock(cfg.stateDir));
   const prompts = cfg.prompts ?? BUILTIN_PROMPTS;
   console.log(
     `[pisa] 提示词 ${promptsLabel(prompts)} · 覆盖 ${prompts.overridden.length} 段${prompts.path ? ` · ${prompts.path}` : ""}`,

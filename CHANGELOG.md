@@ -23,6 +23,7 @@
 
 ### 修复
 
+- 同一 `stateDir` 只允许一个守护进程：启动先取实例锁（`pisa.pid`，排他创建 + pid 存活判定），已有实例时输出「已有实例运行中 pid=N」并以退出码 1 结束，不建库、不执行 `recoverInterrupted`、不启动任何部件；`kill -9` 留下的锁按 pid 已死判陈旧并接管，正常退出删除自己的锁；此前两个进程共享同一 DB，第二个会把第一个正在跑的任务判成 paused（`src/instance-lock.ts`、`src/index.ts`、`tests/instance-lock.test.ts`、`tests/instance-lock-daemon.test.ts`、`docs/specs/028-single-instance/`）
 - 会话 id 不再依赖过程消息开关落库：`notifications.progress` 默认关闭时 Router 仍轮询进度文件写入 `session_id`，Worker 结束时再补读一次最后一行；默认配置下崩溃的中断任务现在能判为 `paused` 并用 `/pisa resume` 续跑，开关只控制转发（`src/router.ts`、`tests/router.test.ts`、`docs/specs/005-crash-resume/`）
 - 恢复前重校验：`/pisa resume` 按任务记录的来源与原发起人用当前策略重判，并重跑白名单与仓库检查；降权、名单外或来源关闭时拒绝恢复并回 `旧版本 → 当前版本`（此前被降权的用户仍能拉起中断任务）
 - 探针告警跨重启幂等：失败签名与触发时间写入 `meta` 的 `probe:<jobId>`，`eventId` 由签名与冷却窗口推导；崩溃循环重启不再为同一故障重复开单、重复提 PR
