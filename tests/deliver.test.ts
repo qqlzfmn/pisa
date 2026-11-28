@@ -6,7 +6,7 @@ import { GitDeliverer } from "../src/deliver";
 import { EffectQueue } from "../src/effects";
 import { Store } from "../src/store";
 import { Router } from "../src/router";
-import { commitAll, createWorktree, isSensitivePath, pushBranch, sh, type ExecResult } from "../src/git";
+import { commitAll, createWorktree, hasCredential, isSensitivePath, pushBranch, sh, type ExecResult } from "../src/git";
 import type { Config } from "../src/config";
 import type { ChannelAdapter, Task, WorkerResult } from "../src/types";
 import type { WorkerRunner } from "../src/worker";
@@ -98,6 +98,78 @@ describe("isSensitivePath", () => {
   test("普通源码与文档不误伤", () => {
     const misses = ["a.txt", "src/env.ts", "src/key.ts", "docs/workflows.md", ".github/ISSUE_TEMPLATE/bug.md", "keyboard.keymap"];
     expect(misses.filter(isSensitivePath)).toEqual([]);
+  });
+});
+
+/** 拼出来的特征串：源码里不留完整样例，避免这份测试文件自己命中内容扫描 */
+const privateKey = ["-----BEGIN RSA ", "PRIVATE KEY-----"].join("");
+
+describe("hasCredential", () => {
+  test("私钥块、平台 token 与 JWT 命中", () => {
+    const hits = [
+      privateKey,
+      "AKIA" + "ABCDEFGHIJKLMNOP",
+      "ghp_" + "A".repeat(36),
+      "github_pat_" + "B".repeat(24),
+      "sk-" + "C".repeat(32),
+      "sk-proj-" + "E".repeat(30),
+      "xoxb-" + "123456789012",
+      ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0In0", "c2lnbmF0dXJl"].join("."),
+    ];
+    expect(hits.filter((line) => !hasCredential(line))).toEqual([]);
+  });
+
+  test("普通文本与等长随机串不误伤", () => {
+    const misses = [
+      "abcdefghijklmnopqrstuvwxyz012345",
+      "sk-learn is a library",
+      "task-sk-abcdefghij",
+      "sk-proj-short",
+      "AKIA is a word in prose",
+      "docs example: ghp_ short",
+    ];
+    expect(misses.filter(hasCredential)).toEqual([]);
+  });
+});
+
+describe("交付提交按内容拦截凭据", () => {
+  let repo: string;
+
+  beforeEach(() => {
+    repo = makeRepo();
+  });
+
+  afterEach(() => {
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  test("改名或内联的凭据整份剔出索引，等长普通串照常提交", () => {
+    writeFileSync(join(repo, "a.txt"), "changed\n");
+    writeFileSync(join(repo, "notes.txt"), `${privateKey}\nMIIEowIBAAKCAQEA\n`);
+    writeFileSync(join(repo, "README.md"), `# 文档\n${"ghp_" + "A".repeat(30)}\n`);
+    writeFileSync(join(repo, "凭据.txt"), `${privateKey}\n`);
+    writeFileSync(join(repo, "plain.txt"), "abcdefghijklmnopqrstuvwxyz012345\n");
+
+    const res = commitAll(repo, "content", "t", "t@t");
+
+    expect(res.code).toBe(0);
+    expect(res.blocked).toEqual(["README.md", "notes.txt", "凭据.txt"]);
+    expect(res.files).toEqual(["a.txt", "plain.txt"]);
+    const shown = sh(["git", "-C", repo, "show", "--name-only", "--format=", "HEAD"]).out.split("\n").filter(Boolean);
+    expect(shown).toEqual(["a.txt", "plain.txt"]);
+  });
+
+  test("只扫本次新增行：已提交的样例文本不误伤", () => {
+    writeFileSync(join(repo, "sample.txt"), `${privateKey}\n`);
+    sh(["git", "-C", repo, "add", "-A"]);
+    expect(sh(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "sample"]).code).toBe(0);
+    writeFileSync(join(repo, "sample.txt"), `${privateKey}\nordinary line\n`);
+
+    const res = commitAll(repo, "append", "t", "t@t");
+
+    expect(res.code).toBe(0);
+    expect(res.files).toEqual(["sample.txt"]);
+    expect(res.blocked).toEqual([]);
   });
 });
 

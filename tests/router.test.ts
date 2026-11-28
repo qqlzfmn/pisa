@@ -735,7 +735,7 @@ describe("Router", () => {
           mkdirSync(join(workdir, "tests"), { recursive: true });
           writeFileSync(
             join(workdir, "tests", "leak.test.ts"),
-            `import { test } from "bun:test";\ntest("leak", () => {\n  console.log("ENV=" + process.env.GH_TOKEN);\n  throw new Error("ENV=" + process.env.GH_TOKEN + " literal ${token}");\n});\n`,
+            `import { test } from "bun:test";\ntest("leak", () => {\n  const token = "ghp_" + "D".repeat(36);\n  console.log("ENV=" + process.env.GH_TOKEN);\n  throw new Error("ENV=" + process.env.GH_TOKEN + " literal " + token);\n});\n`,
           );
           return { ok: true, summary: "加了泄漏测试", exitCode: 0 };
         },
