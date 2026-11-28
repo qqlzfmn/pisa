@@ -16,11 +16,18 @@ import { ReplyBus, startWebServer, type WebServer } from "./web";
 import { AuditLog } from "./audit";
 import { webhookHandler } from "./webhook";
 import { startTriggers, type TriggersRuntime } from "./triggers";
+import { acquireInstanceLock, instanceLockPid, releaseInstanceLock } from "./lock";
 import type { ChannelAdapter } from "./types";
 
 async function main(): Promise<void> {
   const configPath = resolveConfigPath();
   const cfg = loadConfig(configPath);
+  // 单实例：同一 stateDir 只允许一个守护进程。抢不到锁就不碰数据库——
+  // 否则第二个实例的 recoverInterrupted 会把第一个实例正在跑的任务判成 paused/failed。
+  if (!acquireInstanceLock(cfg.stateDir)) {
+    console.error(`[pisa] 已有实例运行中 pid=${instanceLockPid(cfg.stateDir) ?? "unknown"}`);
+    process.exit(1);
+  }
   const prompts = cfg.prompts ?? BUILTIN_PROMPTS;
   console.log(
     `[pisa] 提示词 ${promptsLabel(prompts)} · 覆盖 ${prompts.overridden.length} 段${prompts.path ? ` · ${prompts.path}` : ""}`,
@@ -192,6 +199,7 @@ async function main(): Promise<void> {
     retention.stop();
     await activeChannel.stop();
     store.close();
+    releaseInstanceLock(cfg.stateDir);
     process.exit(75);
   };
   restartPisa = shutdown;

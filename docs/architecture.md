@@ -74,6 +74,7 @@ core 内部模块关系：
 | `web.ts` / `web-ui.ts` / `web-ui-config.ts` | 本机控制台：HTTP 外壳 + 单页（配置中心片段单独成文件）；写操作转成 `IncomingMessage` 交给 `router.handle`，不复制鉴权与状态机；配置编辑复用 `config-edit.ts`，撤销复用 `Router.rewindPreview/rewindExecute`，重启入口调用注入的 `shutdown` | `createWebApp()`、`startWebServer()`、`ReplyBus`、`CONFIG_HTML`、`CONFIG_SCRIPT` |
 | `config-edit.ts` | 配置的可编辑投影、按段校验、按段合并保存；写临时文件 + rename 原子替换，原文件复制为 `.bak`；保存后需重启生效 | `editableConfig()`、`validateConfigPatch()`、`saveConfigPatch()`、`backupPath()` |
 | `audit.ts` | 写操作审计：`<stateDir>/audit.log` 追加 JSONL，超 1MiB 轮转一代 | `AuditLog` |
+| `lock.ts` | 单实例守护进程锁：启动时原子创建 `<stateDir>/pisa.lock`（内容为 pid），第二个实例退出码 1 且不碰数据库；残留锁按 pid 是否存活判陈旧并接管 | `acquireInstanceLock()`、`releaseInstanceLock()`、`instanceLockPid()` |
 | `log.ts` / `config.ts` / `types.ts` | 日志脱敏、配置加载与默认值、共享类型与状态机表 | — |
 
 ## 2. 任务状态机与恢复语义

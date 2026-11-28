@@ -186,6 +186,7 @@ Worker 进程的退出码不会变成 pisa 的退出码：非零退出只把该�
 | `triggers.<name> 已启用，但 triggers.chatId / triggers.userId 未配置` | 触发入口没有归属身份 | 在 `triggers` 下补 `chatId`、`userId`，且身份在 `whitelist.users` 里 |
 | `文件监听路径不存在：...` | `fileWatch.paths[].path` 写错 | 改成绝对路径，或用 `$PISA_HOME` 拼出来 |
 | `[pisa] 触发适配层启动失败：...` 且带 `EADDRINUSE` | 端口被占 | 运行 `lsof -nP -iTCP:8790 -sTCP:LISTEN` 找进程，改 `triggers.http.port` 或停掉占用者 |
+| `[pisa] 已有实例运行中 pid=N` | 同一 `stateDir` 已经有一个守护进程（或同目录被两个 launchd/supervisor 拉起） | `ps -p N -o command` 确认是 pisa 后停掉重复实例；确认已无进程仍报此错时删 `<stateDir>/pisa.lock` 再启动 |
 | `警告：没有检测到运行中的 pisa 守护进程` | 只跑了 `pisa task`，没有常驻进程 | 前台或 launchd 启动 pisa，再投递 |
 | `未知的 Worker 适配器：...（可用：omp）` | `worker.adapter` 没注册 | 改回 `omp`，或按 [extending.md](./extending.md#5-加-workeradapter) 注册 |
 | `卡死：超过 900 秒没有任何输出或进度` | agent 静默超过 `worker.idleTimeoutSec` | 看任务日志确认卡住的位置；确属推理慢就调大 `idleTimeoutSec`，否则修提示词或拆任务 |

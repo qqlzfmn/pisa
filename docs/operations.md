@@ -26,7 +26,7 @@ README 只放 30 秒上手；这份文档是完整的手册：配置项、命令
 
 配置文件按以下顺序定位：`--config <路径>` → 环境变量 `PISA_CONFIG` → 从当前目录向上找 `pisa.config.json`。相对 `stateDir` 与仓库路径以配置文件所在目录为基准，从子目录调用也指向同一份状态。
 
-`stateDir` 默认 `.pisa`，里面是数据库、工作副本与任务日志。
+`stateDir` 默认 `.pisa`，里面是数据库、工作副本与任务日志。守护进程启动时在这里建 `pisa.lock`（内容为 pid）：同一 `stateDir` 已有实例在跑时，第二个守护进程打印「已有实例运行中 pid=N」并以退出码 1 结束；进程被 `kill -9` 留下的锁会在下一次启动按 pid 判陈旧后接管。`pisa status` / `pisa task` 等子命令不受锁限制，可与守护进程共用数据库。
 
 Telegram 通道：
 
