@@ -24,6 +24,7 @@
 
 ### 修复
 
+- 控制台 token 用完即摘：`?token=` 只在 `GET /ui`、`GET /` 作一次交换，校验通过后下发 `pisa_web` cookie 并 302 到不带参数的 `/ui`，地址栏、浏览器历史与书签不再留长期凭据；`/api/*` 只认 `Authorization: Bearer`、`x-pisa-token` 与 cookie，`?token=` 一律 401；页面去掉把 token 拼进请求 URL 的旧逻辑，同源请求只靠 cookie（`src/web.ts`、`src/web-ui.ts`、`tests/web.test.ts`、`docs/specs/015-web-console/`）
 - 「放回队列」意图落库：管理页把运行中任务拖回排队区时，`cancel_requested` 与新增的 `tasks.requeue_requested` 一条语句写库，删掉只在进程内存在的 `pendingRequeue` 集合；进程在 Worker 退出前重启，`recoverInterrupted` 先兑现回队意图（任务回 `queued`，代次加一，保留工作副本、分支、会话与上下文），不再退化成 `cancelled` 要人工重派；显式取消会清掉未兑现的回队意图，回队兑现后两个标记一起清零，启动日志与恢复计数新增 `requeued`（`src/store.ts`、`src/router.ts`、`src/types.ts`、`src/index.ts`、`tests/router.test.ts`、`docs/specs/033-requeue-intent-persisted/`）
 - 取消即否决交付：`cancel_requested` 在交付阶段同样生效。进入 `GitDeliverer.deliver` 先查一次，已取消则连提交都不做、不入队 push/pr；推送返回后、建 PR 之前再查一次，已取消则不再建 PR；`runTask` 按取消收尾（删工作副本与自建分支、清未完成 effect、任务转 `cancelled`），不再出现「取消中」后仍推送、建 PR 并判 `succeeded` 的情况（`src/deliver.ts`、`src/router.ts`、`src/types.ts`、`tests/deliver.test.ts`、`tests/router.test.ts`、`docs/specs/032-cancel-vetoes-delivery/`）
 - 生命周期回执不再静默丢失：接单/失败/完成/取消四类必须说的消息改为经 outbox（`notify` 行，键 `<任务号>:<accepted|failed|done|cancelled>:<代次>`）先落库再发送，发不出去按退避重试、进程重启后补发、同一键只投递一次；代次是任务的第几轮，放回队列时加一，再次接单与再次取消拿到新键，不会被上一轮已 done 的行吞掉；`TelegramChannel.send` 在 429 冷却期内抛错交给 outbox 重试，不再返回空回执把「没发出」当成「已发送」；过程消息与其它回执不进队列，消息条数不变（`src/effects.ts`、`src/router.ts`、`src/channels/telegram.ts`、`src/store.ts`、`src/types.ts`、`tests/router.test.ts`、`tests/telegram.test.ts`、`docs/specs/029-lifecycle-receipts/`）

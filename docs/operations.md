@@ -250,8 +250,8 @@ PISA_WEB_TOKEN=<自定义 token> bun run web
 # Web 控制台：http://127.0.0.1:8787/ui?token=<token>
 ```
 
-- 只监听 `127.0.0.1`；`/ui` 与 `/api/*` 都要 token（查询参数、`Authorization: Bearer`、`x-pisa-token`、cookie 任一），缺失或错误一律 401
-- 用带 token 的 `/ui` 打开后下发 `HttpOnly` cookie，页面随即把地址栏里的 token 抹掉
+- 只监听 `127.0.0.1`；`/ui` 与 `/api/*` 都要 token（`Authorization: Bearer`、`x-pisa-token` 或 cookie），缺失或错误一律 401
+- 用带 token 的 `/ui` 打开：服务端校验后下发 `HttpOnly` cookie 并 302 到不带参数的 `/ui`，地址栏、历史与书签里不留 token；之后同源请求只靠 cookie。`?token=` 对 `/api/*` 无效，脚本与 agent 用请求头
 - 看板三段：运行中 / 排队 / 最近完成（最多 20 条），可按仓库筛选，5 秒自动刷新；运行中与排队两段支持拖拽，行内也有「开始 / 回队列 / 停止」按钮
 - 队列优先级：每个任务可设 `high/normal/low`，排队按优先级 → 手动顺序 → 创建时间领取；拖到另一任务前会同步目标优先级并写入手动顺序，拖入运行区会置顶并尝试补槽位。人类任务默认 `normal`，自动改进提案默认 `low`
 - 服务区：显示 Web（本进程）与守护进程心跳、执行器暂停状态；停止退出 0，重启退出 75（看护模式），启动只在守护进程心跳失效时可用。launchd 的 KeepAlive 会在任何退出后拉起，彻底停止需 `launchctl bootout gui/$(id -u)/ai.pisa.supervisor`

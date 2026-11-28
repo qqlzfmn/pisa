@@ -273,19 +273,38 @@ describe("web 控制台", () => {
       }
     });
 
-    test("/ui?token= 下发 cookie 并返回页面", async () => {
-      const res = await call(`/ui?token=${TOKEN}`);
-      expect(res.status).toBe(200);
-      expect(res.headers.get("content-type")).toContain("text/html");
+    test("query token 只做一次交换：302 到 /ui 并种 cookie", async () => {
+      const res = await call(`/ui?token=${TOKEN}`, { redirect: "manual" });
+      expect(res.status).toBe(302);
+      expect(res.headers.get("location")).toBe("/ui");
       expect(res.headers.get("set-cookie")).toContain(`pisa_web=${TOKEN}`);
       expect(res.headers.get("set-cookie")).toContain("HttpOnly");
-      expect(await res.text()).toContain("pisa 控制台");
+      const cookie = { cookie: `pisa_web=${TOKEN}` };
+      const page = await call("/ui", { headers: cookie });
+      expect(page.status).toBe(200);
+      expect(page.headers.get("content-type")).toContain("text/html");
+      expect(await page.text()).toContain("pisa 控制台");
     });
 
-    test("/ 跳转到 /ui 并保留 token", async () => {
-      const res = await call(`/?token=${TOKEN}`, { redirect: "manual" });
+    test("query token 对 /api/* 无效，请求头仍放行", async () => {
+      expect((await call(`/api/tasks?token=${TOKEN}`)).status).toBe(401);
+      expect((await call("/api/tasks", { headers: { "x-pisa-token": TOKEN } })).status).toBe(200);
+    });
+
+    test("错误 token 交换 401，不下发 cookie", async () => {
+      const res = await call("/ui?token=wrong", { redirect: "manual" });
+      expect(res.status).toBe(401);
+      expect(res.headers.get("set-cookie")).toBeNull();
+    });
+
+    test("/ 跳转到 /ui，不携带 token", async () => {
+      const res = await call("/", { redirect: "manual" });
       expect(res.status).toBe(302);
-      expect(res.headers.get("location")).toBe(`/ui?token=${TOKEN}`);
+      expect(res.headers.get("location")).toBe("/ui");
+      const withToken = await call(`/?token=${TOKEN}`, { redirect: "manual" });
+      expect(withToken.status).toBe(302);
+      expect(withToken.headers.get("location")).toBe("/ui");
+      expect(withToken.headers.get("set-cookie")).toContain(`pisa_web=${TOKEN}`);
     });
 
     test("不支持的方法 405", async () => {
