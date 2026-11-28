@@ -138,6 +138,19 @@ export interface DeliveryReceipt {
   messageId?: string;
 }
 
+/**
+ * 通道此刻发不出去（限流冷却、余额不足等），但等一会儿就能发：
+ * 消息没有送达，调用方应等 retryAfterMs 后重试，而不是当作已发送。
+ */
+export interface RetryableSendError {
+  retryAfterMs: number;
+}
+
+export function isRetryableSendError(err: unknown): err is RetryableSendError {
+  const ms = (err as Partial<RetryableSendError> | null)?.retryAfterMs;
+  return typeof ms === "number" && ms > 0;
+}
+
 export interface ChannelAdapter {
   name: string;
   start(onMessage: (m: IncomingMessage) => Promise<void> | void): Promise<void>;

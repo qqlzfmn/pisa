@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { describe, expect, test, beforeEach, afterEach, vi } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { formatStatusBoard } from "../src/status";
 import { GitDeliverer } from "../src/deliver";
 import { parseCommand, taskGuard, type Config } from "../src/config";
 import type { ChannelAdapter, IncomingMessage, Task, WorkerResult } from "../src/types";
+import { TelegramCooldownError } from "../src/channels/telegram";
 import type { WorkerRunner } from "../src/worker";
 import { sh, changedFiles, createWorktree } from "../src/git";
 
@@ -377,6 +378,130 @@ describe("Router", () => {
     expect(existsSync(join(stateDir, "worktrees", task.id))).toBe(false);
     // 回执
     expect(channel.sent.some((s) => s.text.includes("完成"))).toBe(true);
+  });
+
+  describe("生命周期回执", () => {
+    /** 首轮 429 进入冷却、冷却结束后成功的通道，与 Telegram 的 retry_after 行为一致 */
+    class CooldownChannel implements ChannelAdapter {
+      name = "cooldown";
+      sent: string[] = [];
+      private cooling = 0;
+      constructor(private readonly clock: () => number) {}
+      async start(): Promise<void> {}
+      async stop(): Promise<void> {}
+      async send(_chatId: string, text: string): Promise<{ messageId: string }> {
+        const left = this.cooling - this.clock();
+        if (this.cooling > 0 && left > 0) throw new TelegramCooldownError(left);
+        if (this.cooling === 0) {
+          // 第一次发送就撞上限流：进入 2s 冷却
+          this.cooling = this.clock() + 2_000;
+          throw new TelegramCooldownError(2_000);
+        }
+        this.sent.push(text);
+        return { messageId: String(this.sent.length) };
+      }
+    }
+
+    test("429 冷却期不丢：冷却结束后补发一次，行落 done", async () => {
+      let clock = 1_000;
+      const now = () => clock;
+      const cooldown = new CooldownChannel(now);
+      const router = new Router({ cfg, store, worker: okWorker, deliverer: new GitDeliverer(cfg), channel: cooldown, now });
+
+      await router.handle(msg("/pisa 做点事"));
+      const task = store.recentTasks()[0]!;
+      expect(cooldown.sent).toHaveLength(0);
+      const pending = store.effectRow("notify", `${task.id}:accepted`)!;
+      expect(pending.status).toBe("pending");
+      expect(pending.attempts).toBe(0); // 限流冷却不算失败，不耗重试次数
+
+      clock += 2_000;
+      expect(await router.flushEffects()).toEqual({ done: 1, failed: 0 });
+      expect(cooldown.sent.filter((t) => t.includes("已接单"))).toHaveLength(1);
+      expect(store.effectRow("notify", `${task.id}:accepted`)?.status).toBe("done");
+
+      // 同键已完成，再重放也不会说第二遍
+      clock += 60_000;
+      await router.flushEffects();
+      expect(cooldown.sent.filter((t) => t.includes("已接单"))).toHaveLength(1);
+    });
+
+    test("状态落库后进程中断：重启补发一次，接单先于终态", async () => {
+      let clock = 5_000;
+      const now = () => clock;
+      const dead = {
+        name: "dead",
+        start: async () => {},
+        stop: async () => {},
+        send: async () => {
+          throw new Error("网络断开");
+        },
+      } satisfies ChannelAdapter;
+      const router = new Router({ cfg, store, worker: okWorker, deliverer: new GitDeliverer(cfg), channel: dead, now });
+
+      await router.handle(msg("/pisa 做点事"));
+      await router.drainOnce();
+      const task = store.recentTasks()[0]!;
+      // 任务已成功落库，两条回执都还在 outbox 里等重试
+      expect(store.get(task.id)?.status).toBe("succeeded");
+      expect(store.effectRow("notify", `${task.id}:accepted`)?.status).toBe("pending");
+      expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("pending");
+
+      // 重启：同一份库、新进程、通道恢复
+      clock += 60_000;
+      const recovered = new FakeChannel();
+      const restarted = new Router({ cfg, store, worker: okWorker, deliverer: new GitDeliverer(cfg), channel: recovered, now });
+      expect(await restarted.flushEffects()).toEqual({ done: 2, failed: 0 });
+
+      expect(recovered.sent.filter((s) => s.text.includes("已接单"))).toHaveLength(1);
+      expect(recovered.sent.filter((s) => s.text.includes("完成"))).toHaveLength(1);
+      expect(recovered.sent.findIndex((s) => s.text.includes("已接单"))).toBeLessThan(
+        recovered.sent.findIndex((s) => s.text.includes("完成")),
+      );
+      expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("done");
+
+      // 再重放一轮：两个键都已完成，不重复投递
+      await restarted.flushEffects();
+      expect(recovered.sent.filter((s) => s.text.includes("已接单"))).toHaveLength(1);
+      expect(recovered.sent.filter((s) => s.text.includes("完成"))).toHaveLength(1);
+    });
+
+    test("progress 过程消息不进 outbox，队列里只有生命周期回执", async () => {
+      cfg = { ...cfg, notifications: { progress: true } };
+      const gate = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      const holding: WorkerRunner = {
+        async run(_task, workdir) {
+          writeFileSync(join(workdir, "out.txt"), "hi\n");
+          started.resolve();
+          await gate.promise;
+          return { ok: true, summary: "完成", exitCode: 0 };
+        },
+      };
+      vi.useFakeTimers();
+      try {
+        const router = build(holding);
+        await router.handle(msg("/pisa 做点事"));
+        const task = store.recentTasks()[0]!;
+
+        const drain = router.drainOnce();
+        await started.promise;
+        mkdirSync(join(stateDir, "progress"), { recursive: true });
+        writeFileSync(join(stateDir, "progress", `${task.id}.jsonl`), '{"type":"tool","tool":"bash","detail":"progress-line"}\n');
+        vi.advanceTimersByTime(2_000); // 一个进度轮询 tick
+        gate.resolve();
+        await drain;
+
+        // 过程消息照常直接发，但不经过 outbox：消息总数仍是接单/开始/进度/完成四条
+        expect(channel.sent.some((s) => s.text.includes("progress-line"))).toBe(true);
+        expect(channel.sent).toHaveLength(4);
+        const rows = store.db.query("SELECT payload FROM effects WHERE kind = 'notify'").all() as Array<{ payload: string }>;
+        expect(rows).toHaveLength(2);
+        expect(rows.some((r) => r.payload.includes("progress-line"))).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   test("能力快照与越界记录写进任务记录", async () => {

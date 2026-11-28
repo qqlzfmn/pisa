@@ -1,4 +1,4 @@
-import type { ChannelAdapter, DeliveryReceipt, IncomingMessage } from "../types";
+import type { ChannelAdapter, DeliveryReceipt, IncomingMessage, RetryableSendError } from "../types";
 
 type Handler = (m: IncomingMessage) => Promise<void> | void;
 
@@ -25,6 +25,14 @@ interface TgUpdate {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/** 429 冷却中：消息没送达，调用方据此稍后重试（outbox 会把「推迟」与「失败」分开处理） */
+export class TelegramCooldownError extends Error implements RetryableSendError {
+  constructor(readonly retryAfterMs: number) {
+    super(`Telegram 限流冷却中，${Math.ceil(retryAfterMs / 1000)}s 后再发`);
+    this.name = "TelegramCooldownError";
+  }
 }
 
 export class TelegramChannel implements ChannelAdapter {
@@ -81,8 +89,9 @@ export class TelegramChannel implements ChannelAdapter {
   }
 
   async send(chatId: string, text: string): Promise<DeliveryReceipt> {
-    // 被 Telegram 限流时静默跳过，避免把 429 传染给调用方
-    if (Date.now() < this.sendAfter) return {};
+    // 冷却期内直接拒绝：静默返回空回执会让调用方以为发出去了，回执就此丢失
+    const cooling = this.sendAfter - Date.now();
+    if (cooling > 0) throw new TelegramCooldownError(cooling);
     const limit = 3800;
     let last: DeliveryReceipt = {};
     for (let i = 0; i < text.length; i += limit) {

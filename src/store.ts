@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS effects (
   attempts   INTEGER NOT NULL DEFAULT 0,
   next_at    INTEGER NOT NULL,
   last_error TEXT,
+  seq        INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (kind, key)
@@ -126,6 +127,8 @@ export interface EffectRow {
   attempts: number;
   nextAt: number;
   lastError: string | null;
+  /** 同一任务内的执行顺序；0 表示不排序 */
+  seq: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -140,6 +143,7 @@ interface EffectDbRow {
   attempts: number;
   next_at: number;
   last_error: string | null;
+  seq: number;
   created_at: number;
   updated_at: number;
 }
@@ -155,6 +159,7 @@ function toEffect(r: EffectDbRow): EffectRow {
     attempts: r.attempts,
     nextAt: r.next_at,
     lastError: r.last_error,
+    seq: r.seq,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -328,6 +333,10 @@ export class Store {
     if (!cols.some((c) => c.name === "capabilities")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN capabilities TEXT");
     }
+    const effectCols = this.db.query("PRAGMA table_info(effects)").all() as Array<{ name: string }>;
+    if (!effectCols.some((c) => c.name === "seq")) {
+      this.db.exec("ALTER TABLE effects ADD COLUMN seq INTEGER NOT NULL DEFAULT 0");
+    }
     this.backfillTriggers();
   }
 
@@ -433,10 +442,18 @@ export class Store {
   }
 
   /** 入队一条外部动作；键已存在时原样返回已有行，由调用方决定是否执行 */
-  enqueueEffect(input: { kind: string; key: string; taskId: string | null; payload: string; at: number }): EffectRow {
+  enqueueEffect(input: {
+    kind: string;
+    key: string;
+    taskId: string | null;
+    payload: string;
+    at: number;
+    /** 同一任务内的执行顺序，缺省 0（不排序） */
+    seq?: number;
+  }): EffectRow {
     this.db.run(
-      "INSERT OR IGNORE INTO effects(kind, key, task_id, payload, status, next_at, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)",
-      [input.kind, input.key, input.taskId, input.payload, input.at, input.at, input.at],
+      "INSERT OR IGNORE INTO effects(kind, key, task_id, payload, status, next_at, seq, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+      [input.kind, input.key, input.taskId, input.payload, input.at, input.seq ?? 0, input.at, input.at],
     );
     const row = this.effectRow(input.kind, input.key);
     if (!row) throw new Error(`effect 入队失败：${input.kind}:${input.key}`);
@@ -448,16 +465,33 @@ export class Store {
     return row ? toEffect(row) : null;
   }
 
-  /** 到期且未完成的 outbox 行，按到期时间排序 */
+  /** 到期且未完成的 outbox 行，按到期时间、任务内顺序排序 */
   dueEffects(at: number, kinds: string[], limit = 20): EffectRow[] {
     if (kinds.length === 0) return [];
     const marks = kinds.map(() => "?").join(", ");
     const rows = this.db
       .query(
-        `SELECT * FROM effects WHERE status = 'pending' AND next_at <= ? AND kind IN (${marks}) ORDER BY next_at, created_at LIMIT ?`,
+        `SELECT * FROM effects WHERE status = 'pending' AND next_at <= ? AND kind IN (${marks}) ORDER BY next_at, seq, created_at LIMIT ?`,
       )
       .all(at, ...kinds, limit) as EffectDbRow[];
     return rows.map(toEffect);
+  }
+
+  /** 同一任务里更早的未完成回执：终态回执要等它先发出，避免顺序颠倒 */
+  pendingNotifyBefore(taskId: string, seq: number): EffectRow | null {
+    const row = this.db
+      .query("SELECT * FROM effects WHERE kind = 'notify' AND task_id = ? AND status = 'pending' AND seq < ? ORDER BY seq LIMIT 1")
+      .get(taskId, seq) as EffectDbRow | null;
+    return row ? toEffect(row) : null;
+  }
+
+  /** 推迟一行：不算失败、不增 attempts，只把 next_at 往后挪 */
+  deferEffect(kind: string, key: string, nextAt: number, note: string, at: number): EffectRow | null {
+    this.db.run(
+      "UPDATE effects SET next_at = ?, last_error = ?, updated_at = ? WHERE kind = ? AND key = ? AND status = 'pending'",
+      [nextAt, note, at, kind, key],
+    );
+    return this.effectRow(kind, key);
   }
 
   completeEffect(kind: string, key: string, result: string | null, at: number): EffectRow | null {
@@ -483,9 +517,12 @@ export class Store {
     return this.effectRow(kind, key);
   }
 
-  /** 任务终止：它未完成的外部动作不再重试 */
+  /**
+   * 任务终止：它未完成的外部动作不再重试，避免对着已删除的工作副本重试。
+   * 生命周期回执（notify）不依赖工作副本，必须继续送达，不能跟着一起丢。
+   */
   dropPendingEffects(taskId: string): number {
-    return this.db.run("DELETE FROM effects WHERE task_id = ? AND status = 'pending'", [taskId]).changes;
+    return this.db.run("DELETE FROM effects WHERE task_id = ? AND status = 'pending' AND kind != 'notify'", [taskId]).changes;
   }
 
   /** 跨重启的单值状态（心跳、轮询游标）；调用方自己约定 key */

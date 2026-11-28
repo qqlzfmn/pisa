@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { BOT_COMMANDS } from "../src/config";
 import { TelegramChannel } from "../src/channels/telegram";
+import { isRetryableSendError } from "../src/types";
 
 const realFetch = globalThis.fetch;
 
@@ -23,5 +24,32 @@ describe("TelegramChannel.setCommands", () => {
     const names = calls[0]!.body.commands.map((c) => c.command).sort();
     expect(names).toEqual(["cancel", "continue", "examples", "gc", "help", "merge", "policy", "prompts", "reconcile", "resume", "rewind", "schedules", "status", "verbose"]);
     expect(calls[0]!.body.commands.every((c) => c.description.length > 0)).toBe(true);
+  });
+});
+
+describe("TelegramChannel.send 限流", () => {
+  test("冷却期内抛可重试错误，不再静默丢弃", async () => {
+    let calls = 0;
+    globalThis.fetch = (async (_url: string | URL | Request, _init?: RequestInit) => {
+      calls += 1;
+      return new Response(
+        JSON.stringify({ ok: false, description: "Too Many Requests", parameters: { retry_after: 30 } }),
+        { status: 429 },
+      );
+    }) as typeof fetch;
+
+    const tg = new TelegramChannel("tok");
+    await expect(tg.send("1", "第一条")).rejects.toThrow("Too Many Requests");
+
+    // 冷却期内不再请求 Telegram，而是把剩余时间交给调用方重试
+    let caught: unknown;
+    try {
+      await tg.send("1", "接单回执");
+    } catch (err) {
+      caught = err;
+    }
+    if (!isRetryableSendError(caught)) throw new Error("冷却期内应抛出可重试错误");
+    expect(caught.retryAfterMs).toBeGreaterThan(0);
+    expect(calls).toBe(1);
   });
 });

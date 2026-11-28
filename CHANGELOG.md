@@ -23,6 +23,7 @@
 
 ### 修复
 
+- 生命周期回执不再丢：接单/失败/完成/取消四类必须说的消息改为经 outbox 的 `notify` 先落库再发（key=`<任务号>:<节点>`，按 `seq` 排序，接单先于终态），发送失败留在队列重试、重启后补发；Telegram 429 冷却期内不再静默返回空回执，改为抛带剩余时间的可重试错误（不耗重试次数，冷却结束自动补发）；过程消息与命令回执仍直接发送，不进队列（`src/effects.ts`、`src/store.ts`、`src/router.ts`、`src/channels/telegram.ts`、`tests/router.test.ts`、`tests/telegram.test.ts`、`docs/specs/028-lifecycle-notify/`）
 - 恢复前重校验：`/pisa resume` 按任务记录的来源与原发起人用当前策略重判，并重跑白名单与仓库检查；降权、名单外或来源关闭时拒绝恢复并回 `旧版本 → 当前版本`（此前被降权的用户仍能拉起中断任务）
 - 探针告警跨重启幂等：失败签名与触发时间写入 `meta` 的 `probe:<jobId>`，`eventId` 由签名与冷却窗口推导；崩溃循环重启不再为同一故障重复开单、重复提 PR
 - webhook 事件号越界占用：`eventId` 必须以 `webhook:` 开头，`cron:` / `github:comment:` / `telegram:` 等通道命名空间返回 400，避免持有 webhook token 的一方先占定时任务与评论派活的键；token 改常量时间比较（长度不等 403），正文上限 64 KiB（413）
