@@ -23,6 +23,7 @@
 
 ### 修复
 
+- 取消/超时不再只杀直接子进程：Worker 以独立进程组启动，取消、超时、卡死与正常退出后都对整组补 `SIGKILL`，`Worker.run` 等到组内进程全部退出才返回，之后 Router 才删工作副本、写终态；agent 派生的孙进程不会在已删除的目录里继续写，也不会再持有 stdout/stderr 让 `run()` 挂住（`src/worker.ts`、`tests/worker.test.ts`、`docs/specs/001-router-worker/spec.md`）
 - 会话 id 不再依赖过程消息开关落库：`notifications.progress` 默认关闭时 Router 仍轮询进度文件写入 `session_id`，Worker 结束时再补读一次最后一行；默认配置下崩溃的中断任务现在能判为 `paused` 并用 `/pisa resume` 续跑，开关只控制转发（`src/router.ts`、`tests/router.test.ts`、`docs/specs/005-crash-resume/`）
 - 恢复前重校验：`/pisa resume` 按任务记录的来源与原发起人用当前策略重判，并重跑白名单与仓库检查；降权、名单外或来源关闭时拒绝恢复并回 `旧版本 → 当前版本`（此前被降权的用户仍能拉起中断任务）
 - 探针告警跨重启幂等：失败签名与触发时间写入 `meta` 的 `probe:<jobId>`，`eventId` 由签名与冷却窗口推导；崩溃循环重启不再为同一故障重复开单、重复提 PR

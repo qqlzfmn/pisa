@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CONFIG, DEFAULT_ENV_ALLOW, loadConfig } from "../src/config";
@@ -169,4 +169,80 @@ describe("Worker.run · 能力清单", () => {
       else process.env.GH_TOKEN = saved.gh;
     }
   });
+});
+
+describe("Worker.run · 取消与超时清掉整个进程组", () => {
+  async function waitFor(pred: () => boolean, ms: number): Promise<boolean> {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (pred()) return true;
+      await Bun.sleep(20);
+    }
+    return pred();
+  }
+
+  function markerLines(file: string): number {
+    try {
+      return readFileSync(file, "utf8").split("\n").length - 1;
+    } catch {
+      return 0;
+    }
+  }
+
+  function alive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 父进程后台起一个每 100ms 追加 marker 的孙进程，再一直 wait；返回可观测的文件路径 */
+  function spawnFamily(dir: string): { script: string; marker: string; pidFile: string } {
+    const marker = join(dir, "marker.txt");
+    const pidFile = join(dir, "grandchild.pid");
+    const script = join(dir, "family.sh");
+    writeFileSync(
+      script,
+      `#!/bin/sh\nsh -c 'while true; do echo marker >> "${marker}"; sleep 0.1; done' &\necho $! > "${pidFile}"\nwait\n`,
+    );
+    chmodSync(script, 0o755);
+    return { script, marker, pidFile };
+  }
+
+  for (const kind of ["cancel", "timeout"] as const) {
+    test(`${kind} 后孙进程停止写、run 返回时已不存在（dropWorktree 在其后）`, async () => {
+      const dir = tempDir();
+      const { script, marker, pidFile } = spawnFamily(dir);
+      const started = Date.now();
+      const worker = new Worker(
+        { adapter: "omp", command: script, timeoutSec: kind === "timeout" ? 1 : 30, extraArgs: [], concurrency: 1 },
+        join(dir, "state"),
+      );
+
+      const running = worker.run(
+        { ...task, id: `t_kill_${kind}` },
+        dir,
+        () => {},
+        () => kind === "cancel" && Date.now() - started > 300,
+      );
+      // 先确认孙进程确实在写，否则后面的“停止”没有意义
+      expect(await waitFor(() => markerLines(marker) >= 2, 3000)).toBe(true);
+      const result = await running;
+
+      // Router 在 run 返回后才 dropWorktree：此刻孙进程必须已经写不动了
+      const gpid = Number(readFileSync(pidFile, "utf8").trim());
+      const atDrop = { alive: alive(gpid), lines: markerLines(marker) };
+      // 真实进程与信号，没有可控时钟可替代：观察 2 秒确认没有迟到写入
+      await Bun.sleep(2000);
+
+      expect(result.ok).toBe(false);
+      if (kind === "cancel") expect(result.error).toBe("任务已取消");
+      else expect(result.error).toMatch(/^执行超时/);
+      expect(atDrop.alive).toBe(false);
+      expect(markerLines(marker)).toBe(atDrop.lines);
+      expect(() => process.kill(gpid, 0)).toThrow(/ESRCH/);
+    }, 15_000);
+  }
 });

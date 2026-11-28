@@ -55,6 +55,39 @@ export function readViolations(file: string): CapabilityViolation[] {
   return out;
 }
 
+/** 只有 POSIX 能靠负 pid 给整个进程组发信号；Windows 退回直接子进程 */
+const POSIX = process.platform !== "win32";
+
+/**
+ * 向整个进程组发信号。Bun.spawn 的 detached 让子进程成为组长（pgid = pid），
+ * agent 派生的孙进程留在同一组里；只 kill 直接子进程会把它们漏掉。
+ */
+function signalGroup(pid: number, signal: NodeJS.Signals): void {
+  if (POSIX) {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      /* 组已空：继续尝试直接子进程 */
+    }
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    /* 进程已退出 */
+  }
+}
+
+/** 组里还有任一组员（包括孙进程）就返回 true */
+function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface WorkerRunner {
   run(
     task: Task,
@@ -105,6 +138,8 @@ export class Worker implements WorkerRunner {
       cwd: workdir,
       stdout: "pipe",
       stderr: "pipe",
+      // 独立进程组：取消/超时时按组清理，agent 派生的孙进程不会留在工作副本里继续写
+      detached: POSIX,
       // 只继承能力清单里的变量；清单本身与适配器注入的 PISA_* 始终放行
       env: {
         ...workerEnv(capabilities.envAllow, process.env),
@@ -117,11 +152,15 @@ export class Worker implements WorkerRunner {
     let idleTimedOut = false;
     let cancelled = false;
     let lastActivity = Date.now();
+    let killFallback: Timer | null = null;
+    const terminate = (graceMs: number) => {
+      signalGroup(proc.pid, "SIGTERM");
+      killFallback = setTimeout(() => signalGroup(proc.pid, "SIGKILL"), graceMs);
+    };
     const idleMs = Math.max(60, this.cfg.idleTimeoutSec ?? 900) * 1000;
     const killTimer = setTimeout(() => {
       timedOut = true;
-      proc.kill("SIGTERM");
-      setTimeout(() => proc.kill("SIGKILL"), 10_000);
+      terminate(10_000);
     }, Math.max(1, this.cfg.timeoutSec) * 1000);
 
     // 卡死检测：进度文件与输出都长时间没变化就杀掉，避免任务永久 running
@@ -134,8 +173,7 @@ export class Worker implements WorkerRunner {
       }
       if (Date.now() - lastActivity > idleMs) {
         idleTimedOut = true;
-        proc.kill("SIGTERM");
-        setTimeout(() => proc.kill("SIGKILL"), 10_000);
+        terminate(10_000);
         clearInterval(idleTimer);
       }
     }, 30_000);
@@ -143,8 +181,7 @@ export class Worker implements WorkerRunner {
     const cancelPoll = setInterval(() => {
       if (isCancelled() && !cancelled) {
         cancelled = true;
-        proc.kill("SIGTERM");
-        setTimeout(() => proc.kill("SIGKILL"), 5_000);
+        terminate(5_000);
       }
     }, 2000);
 
@@ -188,6 +225,15 @@ export class Worker implements WorkerRunner {
     clearTimeout(killTimer);
     clearInterval(idleTimer);
     clearInterval(cancelPoll);
+    clearTimeout(killFallback ?? undefined);
+
+    // 直接子进程退出不代表任务不再动机器：孙进程可能还在写。
+    // 在返回给 Router（随后删工作副本、宣布终态）之前，把整组清掉并等到确实没人。
+    if (POSIX && groupAlive(proc.pid)) {
+      signalGroup(proc.pid, "SIGKILL");
+      const deadline = Date.now() + 2000;
+      while (groupAlive(proc.pid) && Date.now() < deadline) await Bun.sleep(20);
+    }
 
     // guard 把拒绝写进进度文件；不论成败都把越界记录带回给 Router 落库
     const violations = readViolations(input.progressFile);
