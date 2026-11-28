@@ -24,6 +24,7 @@
 
 ### 修复
 
+- 同一 `stateDir` 只允许一个守护进程：启动时先获取 `<stateDir>/pisa.lock`，锁文件先写临时文件再 `link` 到目标路径，目标路径不会出现空文件窗口，第二个实例读到存活 pid 后打印占用者并以 1 退出；陈旧锁（持有者已退出，或空/坏内容超过 5 秒宽限期）用 `rename` 原子摘走、核对内容后接管，两个实例同时接管也只有一个能成功；正常退出（含 SIGINT/SIGTERM）与 `process.exit` 都只删自己那把锁（按随机 nonce 判定），不会误删接管者的锁，崩溃留下的锁由下一个实例按 pid 清理（`src/instance-lock.ts`、`src/index.ts`、`tests/instance-lock.test.ts`）
 - 趋势页耗时堆叠柱不再根根撑满到顶：堆叠段原用 `.bar` 的 `flex: 1`，在列方向上 `flex-basis: 0` 会盖掉按 P50/P95 算出的分段高度，每格都被均分成两半、看起来和百分比堆叠一样；堆叠段改用独立的 `.seg`（不参与 flex 增长，段间不留缝），柱高回到按各桶/各仓库自身 P50 与 `P95−P50` 相对窗口峰值缩放（`src/web-ui.ts`、`tests/web-ui.test.ts`）
 - 浏览器地址栏不再留 token：`?token=` 降级为一次性交换，`GET /ui?token=` 与 `GET /?token=` 校验通过后下发 `HttpOnly` cookie 并 302 到 `/ui`，token 不再进入历史、书签或被记录的 URL；`?token=` 不再是 API 凭证（`/api/*`、`/state`、`/settings` 等只认 `Authorization: Bearer`、`x-pisa-token` 与 cookie），页面也不再往请求里拼 `?token=`（`src/web.ts`、`src/web-ui.ts`、`tests/web.test.ts`、`docs/specs/015-web-console/`）
 - guard 按路径拦凭据目录：bash 参数与 `read`/`write` 等文件工具的路径先展开 `~`、`$HOME`、`${HOME}` 并按 workdir 解析，命中 `~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.docker/config.json`、`~/.config/gh`、`~/.netrc`、`~/.npmrc`、`~/.git-credentials`、`/etc/shadow` 即拒绝，堵住「`cat ~/.ssh/id_rsa`、`cp ~/.netrc .` 把本机凭据写进工作副本再随分支与 PR 交付」；逃生门只有 `readDirs`/`writeDirs`，配置里的 `~`/`$HOME` 同样展开（`extensions/guard.ts`、`src/capabilities.ts`、`tests/guard.test.ts`、`tests/capabilities.test.ts`、`docs/specs/014-worker-guard/`、`docs/specs/025-runtime-capabilities/`）

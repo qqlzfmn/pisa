@@ -17,11 +17,26 @@ import { ReplyBus, startWebServer, type WebServer } from "./web";
 import { AuditLog } from "./audit";
 import { webhookHandler } from "./webhook";
 import { startTriggers, type TriggersRuntime } from "./triggers";
+import { InstanceLock, InstanceLockError } from "./instance-lock";
 import type { ChannelAdapter } from "./types";
 
 async function main(): Promise<void> {
   const configPath = resolveConfigPath();
   const cfg = loadConfig(configPath);
+  // 同一 stateDir 只允许一个守护进程：先抢实例锁，再碰数据库与通道
+  const instanceLock = new InstanceLock(cfg.stateDir);
+  try {
+    instanceLock.acquire();
+  } catch (err) {
+    if (err instanceof InstanceLockError) {
+      console.error(`[pisa] ${err.message}`);
+      process.exit(1);
+    }
+    throw err;
+  }
+  // 正常关停与意外退出都释放；被 SIGKILL 时留下陈旧锁，由下一个实例按 pid 接管
+  process.on("exit", () => instanceLock.release());
+  console.log(`[pisa] 实例锁 · ${instanceLock.file} · pid ${process.pid}`);
   const prompts = cfg.prompts ?? BUILTIN_PROMPTS;
   console.log(
     `[pisa] 提示词 ${promptsLabel(prompts)} · 覆盖 ${prompts.overridden.length} 段${prompts.path ? ` · ${prompts.path}` : ""}`,
