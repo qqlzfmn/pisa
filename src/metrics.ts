@@ -52,7 +52,7 @@ export function computeWindowMetrics(tasks: readonly Task[]): WindowMetrics {
   };
 }
 
-/** 看板、CLI 与 /health 共用同一口径：查库 + 聚合 */
+/** 看板、CLI 与 /api/health 共用同一口径：查库 + 聚合 */
 export function windowMetrics(store: Store, now = Date.now()): WindowMetrics {
   return computeWindowMetrics(store.finishedBetween(now - METRICS_WINDOW_MS, now));
 }
