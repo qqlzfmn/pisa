@@ -22,10 +22,10 @@ function cfg(over: Partial<Config> = {}): Config {
 /** 本地时间，避免时区影响 */
 const at = (y: number, m: number, d: number, h: number, min: number): Date => new Date(y, m - 1, d, h, min, 0);
 
-function makeScheduler(jobs: ScheduleJob[], over: Partial<Config> = {}) {
+function makeScheduler(jobs: ScheduleJob[], over: Partial<Config> = {}, now?: () => number) {
   const got: IncomingMessage[] = [];
   const store = new Store(":memory:");
-  const s = new Scheduler({ cfg: cfg({ schedules: jobs, ...over }), store, enqueue: (m) => void got.push(m) });
+  const s = new Scheduler({ cfg: cfg({ schedules: jobs, ...over }), store, enqueue: (m) => void got.push(m), now });
   return { got, store, s };
 }
 
@@ -129,6 +129,84 @@ describe("定时任务调度", () => {
     s.stop();
     await s.tick(at(2026, 1, 5, 9, 0));
     expect(got.length).toBe(0);
+    store.close();
+  });
+
+  test("投递失败释放占位，下一次 tick 用同一 eventId 重投且只投一次", async () => {
+    const store = new Store(":memory:");
+    const got: IncomingMessage[] = [];
+    let fail = true;
+    const s = new Scheduler({
+      cfg: cfg({ schedules: [{ id: "flaky", cron: "* * * * *", prompt: "巡检" }] }),
+      store,
+      enqueue: (m) => {
+        if (fail) throw new Error("boom");
+        got.push(m);
+      },
+    });
+    await s.tick(at(2026, 1, 5, 9, 0));
+    expect(got.length).toBe(0);
+    fail = false;
+    await s.tick(new Date(2026, 0, 5, 9, 0, 30));
+    await s.tick(new Date(2026, 0, 5, 9, 0, 45));
+    expect(got.map((m) => m.eventId)).toEqual(["cron:flaky:2026-01-05T09:00"]);
+    store.close();
+  });
+
+  test("misfire 默认 skip：停机跨过两个触发点不补跑", async () => {
+    // 周三 9:05 启动，周一、周二 9:00 都已错过
+    const now = at(2026, 1, 7, 9, 5);
+    const { got, store, s } = makeScheduler(
+      [{ id: "daily", cron: "0 9 * * 1-5", prompt: "巡检" }],
+      {},
+      () => now.getTime(),
+    );
+    await s.catchUp();
+    expect(got.length).toBe(0);
+    store.close();
+  });
+
+  test("misfire latest：启动补跑最近一次错过的触发，重复补跑只投一次", async () => {
+    const now = at(2026, 1, 7, 9, 5);
+    const jobs: ScheduleJob[] = [
+      { id: "daily", cron: "0 9 * * 1-5", prompt: "巡检" },
+      { id: "off", cron: "0 9 * * *", prompt: "停用", enabled: false },
+    ];
+    const store = new Store(":memory:");
+    const got: IncomingMessage[] = [];
+    const make = () =>
+      new Scheduler({
+        cfg: cfg({ schedules: jobs, scheduler: { chatId: "c1", userId: "u1", misfire: "latest" } }),
+        store,
+        enqueue: (m) => void got.push(m),
+        now: () => now.getTime(),
+      });
+
+    await make().catchUp();
+    // 停机从周一跨到今天（周三）9:05，最近一次错过的是今天 9:00，用原分钟键
+    expect(got.map((m) => m.eventId)).toEqual(["cron:daily:2026-01-07T09:00"]);
+
+    await make().catchUp();
+    expect(got.length).toBe(1);
+    store.close();
+  });
+
+  test("latest 模式下 start 触发一次补跑", () => {
+    const now = at(2026, 1, 7, 9, 5);
+    const { store, s } = makeScheduler(
+      [{ id: "daily", cron: "0 9 * * 1-5", prompt: "巡检" }],
+      { scheduler: { chatId: "c1", userId: "u1", misfire: "latest" } },
+      () => now.getTime(),
+    );
+    let calls = 0;
+    const catchUp = s.catchUp.bind(s);
+    s.catchUp = (d) => {
+      calls += 1;
+      return catchUp(d);
+    };
+    s.start();
+    s.stop();
+    expect(calls).toBe(1);
     store.close();
   });
 });

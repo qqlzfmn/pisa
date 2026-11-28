@@ -97,9 +97,24 @@ export interface SchedulerDeps {
   now?: () => number;
 }
 
+/** 补跑回看窗口：一年内都没触发过的表达式不认为存在「最近一次」 */
+const MISFIRE_LOOKBACK_MIN = 366 * 24 * 60;
+
+/** 从 before（含）往回找最近一次命中的分钟；找不到返回 null。本地时区，跨夏令时按日历分钟前进 */
+function lastTriggerAt(match: CronMatcher, before: Date): Date | null {
+  const t = new Date(before);
+  t.setSeconds(0, 0);
+  for (let i = 0; i < MISFIRE_LOOKBACK_MIN; i += 1) {
+    if (match(t)) return t;
+    t.setMinutes(t.getMinutes() - 1);
+  }
+  return null;
+}
+
 /**
  * 定时任务：每 30 秒 tick，命中 cron 的 job 投递一条消息，走 Router 的正常链路。
- * 同一分钟的重复触发靠 store.claimEvent 持久化占位挡住，进程重启也不会重投。
+ * 同一分钟的重复触发靠 store.claimEvent 持久化占位挡住，进程重启也不会重投；
+ * 投递失败会释放占位以便重投，`scheduler.misfire: "latest"` 时启动补跑最近一次错过的触发。
  */
 export class Scheduler {
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -127,6 +142,10 @@ export class Scheduler {
       }
       this.jobs.push({ job, match });
     }
+    const misfire: unknown = this.deps.cfg.scheduler?.misfire;
+    if (misfire !== undefined && misfire !== "skip" && misfire !== "latest") {
+      console.warn(`[pisa] scheduler.misfire 取值非法：${String(misfire)}，按 skip 处理`);
+    }
   }
 
   start(): void {
@@ -136,11 +155,13 @@ export class Scheduler {
       console.warn("[pisa] 配置了 schedules 但缺少 scheduler.chatId/userId，定时任务未启用");
       return;
     }
-    void this.tick().catch((e) => console.warn(`[pisa] 定时任务 tick 失败：${String(e).slice(0, 300)}`));
-    this.timer = setInterval(
-      () => void this.tick().catch((e) => console.warn(`[pisa] 定时任务 tick 失败：${String(e).slice(0, 300)}`)),
-      TICK_MS,
-    );
+    const tick = (): void =>
+      void this.tick().catch((e) => console.warn(`[pisa] 定时任务 tick 失败：${String(e).slice(0, 300)}`));
+    // misfire: "latest" 时先把停机期间错过的最近一次触发补上，再进入正常 tick
+    void this.catchUp()
+      .catch((e) => console.warn(`[pisa] 定时任务补跑失败：${String(e).slice(0, 300)}`))
+      .then(tick);
+    this.timer = setInterval(tick, TICK_MS);
   }
 
   stop(): void {
@@ -150,26 +171,51 @@ export class Scheduler {
 
   /** 检查当前分钟并投递；测试直接调用 */
   async tick(at = new Date(this.now())): Promise<void> {
-    const sched = this.deps.cfg.scheduler;
-    if (!sched) return;
-    const stamp = minuteKey(at);
+    if (!this.deps.cfg.scheduler) return;
     for (const { job, match } of this.jobs) {
       if (job.enabled === false || !match(at)) continue;
-      // 占位 key 与消息 eventId 分开：eventId 会被 Router 再占位一次
-      if (!this.deps.store.claimEvent(`cron-claim:${job.id}:${stamp}`, `cron:${job.id}`)) continue;
-      try {
-        await this.deps.enqueue({
-          eventId: `cron:${job.id}:${stamp}`,
-          channel: "cron",
-          chatId: sched.chatId,
-          userId: sched.userId,
-          text: job.prompt,
-          repo: job.repo,
-          isDirect: true,
-        });
-      } catch (e) {
-        console.warn(`[pisa] 定时任务 ${job.id} 投递失败：${String(e).slice(0, 300)}`);
-      }
+      await this.deliver(job, at);
+    }
+  }
+
+  /**
+   * 补跑最近一次错过的触发（`scheduler.misfire: "latest"`）。只补最近一次，
+   * 分钟键与原触发一致，并与正常触发、重复启动共享同一个幂等占位。
+   * start() 启动时调用；测试直接调用。
+   */
+  async catchUp(at = new Date(this.now())): Promise<void> {
+    if (this.deps.cfg.scheduler?.misfire !== "latest") return;
+    const before = new Date(at.getTime() - 60_000);
+    for (const { job, match } of this.jobs) {
+      if (job.enabled === false) continue;
+      const missed = lastTriggerAt(match, before);
+      if (missed) await this.deliver(job, missed);
+    }
+  }
+
+  /**
+   * 先占位再投递；投递失败立即释放占位，下一次 tick（或下次启动补跑）
+   * 用同一个 eventId 重投，Router 自己的幂等占位保证最终只建一个任务。
+   */
+  private async deliver(job: ScheduleJob, at: Date): Promise<void> {
+    const sched = this.deps.cfg.scheduler!;
+    const stamp = minuteKey(at);
+    // 占位 key 与消息 eventId 分开：eventId 会被 Router 再占位一次
+    const claim = `cron-claim:${job.id}:${stamp}`;
+    if (!this.deps.store.claimEvent(claim, `cron:${job.id}`)) return;
+    try {
+      await this.deps.enqueue({
+        eventId: `cron:${job.id}:${stamp}`,
+        channel: "cron",
+        chatId: sched.chatId,
+        userId: sched.userId,
+        text: job.prompt,
+        repo: job.repo,
+        isDirect: true,
+      });
+    } catch (e) {
+      this.deps.store.releaseEvent(claim);
+      console.warn(`[pisa] 定时任务 ${job.id} 投递失败，下次检查重试：${String(e).slice(0, 300)}`);
     }
   }
 }

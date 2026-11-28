@@ -6,6 +6,7 @@
 
 ### 新增
 
+- 定时任务补跑：`scheduler.misfire: "latest"` 时启动先补跑每个启用 job 最近一次错过的触发（默认 `skip` 不补，保持原行为），回看最多 366 天；补跑事件用原分钟键，与正常触发、重复启动共享同一个幂等占位，取值非法时启动告警按 `skip` 处理（`src/scheduler.ts`、`src/config.ts`、`tests/scheduler.test.ts`、`docs/specs/009-scheduler/spec.md`、`docs/operations.md`）
 - 管理页面配置中心：控制台直接编辑 `trigger`、`whitelist`、`repos`（新增/删除/启用）、`worker`（含 `verifyTimeoutSec`/`envAllow`）、`delivery`、`channels`、`web`、`webhook`、`github`、`scheduler`、`schedules`、`proactive`、`retentionDays`，页面显示当前迭代仓库；保存前按段校验未知键、别名唯一、路径必须是 git 仓库、端口/并发/超时/保留天数范围、白名单与仓库引用、定时任务需要 `scheduler` 身份；写入使用临时文件 + rename，原文件保留为 `.bak`，失败不覆盖；`POST /api/restart`（管理 API `/restart`）在看护模式（`PISA_SUPERVISED=1`）下退出 75 交给看护重启；凭据只显示环境变量名（`src/config-edit.ts`、`src/config.ts`、`src/web.ts`、`src/web-ui.ts`、`src/web-ui-config.ts`、`src/index.ts`、`tests/config-edit.test.ts`、`tests/web.test.ts`、`docs/specs/027-config-center/`）
 - 管理 API 与可脚本化 CLI：本机 Web 服务新增 `GET /state`、`GET /tickets/:id`、`POST /tickets/:id/retry|stop|merge`、`GET/POST /tickets/:id/rewind`、`POST /executor/pause|resume`、`GET/POST /settings`，与 Web 共用 `127.0.0.1` 与 token 请求头鉴权；CLI 新增 `run`/`stop`/`merge`/`rewind`/`settings`，`status`/`logs` 支持 `--json`，管理命令使用 0 正常 / 1 需重启 / 2 部件错误 / 3 待配置四档退出码，旧命令保持 0–5 不变；执行器暂停落 `meta`，暂停期间不再领取新任务（`src/executor.ts`、`src/router.ts`、`src/web.ts`、`src/cli.ts`、`tests/mgmt.test.ts`、`docs/specs/026-mgmt-api/`）
 - Runtime 能力清单：`worker.capabilities.default` 与 `worker.capabilities.repos.<别名>` 按仓库声明可读/可写目录、可用环境变量（密钥）、可访问域名、GUI 开关与额外禁止命令，缺省一律拒绝；任务开工前解析成一份清单，落到任务记录 `tasks.capabilities`，通过 `PISA_CAPABILITIES` 交给 guard 并写进提示词；越界调用被拒绝且逐条写入 `task_violations`，回执提示次数；启动日志逐个仓库打印生效清单（`src/capabilities.ts`、`extensions/guard.ts`、`src/store.ts`、`tests/capabilities.test.ts`、`docs/specs/025-runtime-capabilities/`）
@@ -23,6 +24,7 @@
 
 ### 修复
 
+- 定时任务投递失败不再永久丢掉那一分钟：`enqueue` 抛错时立即删除本分钟的 `cron-claim` 占位，后续 tick 用同一 `eventId` 重投，Router 的幂等占位保证最终只建一个任务；此前占位留在 `events` 表，该 job 这一分钟再也不会重投（`src/store.ts`、`src/scheduler.ts`、`tests/scheduler.test.ts`）
 - 取消/超时不再只杀直接子进程：Worker 以独立进程组启动，取消、超时、卡死与正常退出后都对整组补 `SIGKILL`，`Worker.run` 等到组内进程全部退出才返回，之后 Router 才删工作副本、写终态；agent 派生的孙进程不会在已删除的目录里继续写，也不会再持有 stdout/stderr 让 `run()` 挂住（`src/worker.ts`、`tests/worker.test.ts`、`docs/specs/001-router-worker/spec.md`）
 - 会话 id 不再依赖过程消息开关落库：`notifications.progress` 默认关闭时 Router 仍轮询进度文件写入 `session_id`，Worker 结束时再补读一次最后一行；默认配置下崩溃的中断任务现在能判为 `paused` 并用 `/pisa resume` 续跑，开关只控制转发（`src/router.ts`、`tests/router.test.ts`、`docs/specs/005-crash-resume/`）
 - 恢复前重校验：`/pisa resume` 按任务记录的来源与原发起人用当前策略重判，并重跑白名单与仓库检查；降权、名单外或来源关闭时拒绝恢复并回 `旧版本 → 当前版本`（此前被降权的用户仍能拉起中断任务）

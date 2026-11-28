@@ -608,6 +608,11 @@ export class Store {
     return res.changes > 0;
   }
 
+  /** 释放幂等占位：投递失败时调用，下一次 tick 可用同一 eventId 重投 */
+  releaseEvent(eventId: string): void {
+    this.db.run("DELETE FROM events WHERE event_id = ?", [eventId]);
+  }
+
   /** 终态且结束时间早于 cutoff 的任务；保留策略据此删 progress 文件 */
   finishedTaskIdsBefore(cutoff: number): string[] {
     const rows = this.db

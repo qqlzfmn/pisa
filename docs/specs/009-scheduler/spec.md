@@ -37,13 +37,21 @@
 
 作为维护者，我发 `/pisa schedules`（私聊 `/schedules`），看到每个 job 的 id、cron、仓库和启用状态；没配置时看到怎么配。
 
+### US-6 停机不错过整轮
+
+作为维护者，机器工作日 9:00 前在升级，9:05 才起来。配了 `misfire: "latest"` 时补跑最近一次错过的 9:00 巡检并给出回执，不必等第二天；没配（默认 `skip`）时保持现状，行为可预期。
+
+### US-7 投递失败可重试
+
+作为维护者，某一分钟投递报错（例如临时写库失败），pisa 释放该分钟的占位并在后续检查里重投同一个事件，最终仍只建一个任务；不会把「占位成功」当成「已经执行」而静默丢失。
+
 ## 4. 需求
 
 配置（`pisa.config.json`）：
 
 ```json
 {
-  "scheduler": { "chatId": "<chat id>", "userId": "<user id>" },
+  "scheduler": { "chatId": "<chat id>", "userId": "<user id>", "misfire": "latest" },
   "schedules": [
     { "id": "morning", "cron": "0 9 * * 1-5", "prompt": "检查 CI 失败并修复", "repo": "pisa", "enabled": true }
   ]
@@ -63,6 +71,9 @@
 | FR-009 | `/pisa schedules`（中文别名 `定时`，私聊 `/schedules`）列出每个 job 的 id、cron、仓库（未配置显示「默认仓库」）、启用状态；`schedules` 为空时说明配置方式并给出示例 |
 | FR-010 | 帮助文本包含 `schedules` 一行 |
 | FR-011 | 定时任务纳入 shutdown：进程退出时停止 tick |
+| FR-012 | 投递失败（`enqueue` 抛错）时在同一 tick 内用 `store.releaseEvent` 删除该分钟的占位行，下一次 tick 用同一个 `eventId` 重投；Router 对 `eventId` 的占位保证最终只建一个任务。成功投递不释放占位 |
+| FR-013 | `Config.scheduler.misfire?: "skip" \| "latest"`，默认 `skip`（不补跑，保持原行为）。`latest` 时 `start()` 在进入正常 tick 前补跑每个启用 job 最近一次错过的触发：从当前分钟前一分钟往回找（窗口 366 天），命中分钟即补投，`eventId` 与 `cron-claim` 用该分钟原键，因此与正常触发、重复启动共享同一个幂等占位 |
+| FR-014 | `misfire` 取值不是 `skip`/`latest` 时启动告警并按 `skip` 处理 |
 
 ## 5. 验收
 
@@ -74,12 +85,14 @@
 6. `repo` 透传到投递消息
 7. 一个 job cron 非法时，另一个合法 job 仍然投递
 8. `id` 重复时只投递一次（第一个生效）
-9. `bun test` 与 `tsc --noEmit` 通过
+9. `enqueue` 首次抛错后占位被释放：同一分钟内下一次 tick 用同一 `eventId` 重投，之后同分钟再 tick 不再投，最终恰好一条
+10. 注入时钟跨过两个触发点后启动：`misfire` 缺省/skip 建 0 个任务；`latest` 只补最近一次，建 1 个，`eventId` 用该分钟原键；重复启动不再投
+11. `bun test` 与 `tsc --noEmit` 通过
 
 ## 6. 非目标
 
 - 秒级 cron、`@daily` 之类的别名、`L`/`W`/`#` 等扩展语法
-- 错过的分钟补偿（进程停机期间不补跑）
+- 逐次补跑所有错过的触发（`misfire: "latest"` 只补最近一次）；超过 366 天未触发的表达式视为无历史触发
 - 单个 job 的时区配置，统一用进程本地时区
 - 通过 IM 增删改定时任务（只读展示）
 - 定时任务与探针、webhook 共享配置结构
