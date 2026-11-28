@@ -1,4 +1,5 @@
 import type { Config } from "../config";
+import type { Capabilities } from "../capabilities";
 import type { Prompts } from "../prompts";
 import type { Task } from "../types";
 
@@ -8,6 +9,8 @@ export interface AdapterInput {
   extensionPath: string;
   progressFile: string;
   cfg: Config["worker"];
+  /** 本次执行的运行能力清单；提示词与 guard 共用这一份 */
+  capabilities?: Capabilities;
   /** 启动时加载的提示词；缺省用内置段落 */
   prompts?: Prompts;
   /** 是否恢复中断任务；决定提示词是否带核对段落，与会话 id 是否存在无关 */

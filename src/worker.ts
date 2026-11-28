@@ -1,7 +1,13 @@
 import { join, resolve } from "node:path";
-import { mkdirSync, statSync } from "node:fs";
-import { DEFAULT_ENV_ALLOW, type Config } from "./config";
+import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { type Config } from "./config";
 import type { Task, WorkerResult } from "./types";
+import {
+  capabilityEnv,
+  resolveCapabilities,
+  type Capabilities,
+  type CapabilityViolation,
+} from "./capabilities";
 import { redact } from "./log";
 import { BUILTIN_PROMPTS, type Prompts } from "./prompts";
 import { getAdapter, type WorkerAdapter } from "./adapters";
@@ -18,6 +24,33 @@ export function workerEnv(
   for (const key of allow) {
     const value = src[key];
     if (value !== undefined) out[key] = value;
+  }
+  return out;
+}
+
+/** 从进度文件里取 guard 写下的越界记录；坏行跳过，不因为一条坏数据丢掉审计 */
+export function readViolations(file: string): CapabilityViolation[] {
+  let text = "";
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return [];
+  }
+  const out: CapabilityViolation[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.includes('"blocked"')) continue;
+    try {
+      const raw = JSON.parse(line) as Record<string, unknown>;
+      if (raw.type !== "blocked") continue;
+      out.push({
+        ts: typeof raw.ts === "number" ? raw.ts : 0,
+        tool: String(raw.tool ?? ""),
+        detail: String(raw.detail ?? ""),
+        reason: String(raw.reason ?? ""),
+      });
+    } catch {
+      continue;
+    }
   }
   return out;
 }
@@ -55,6 +88,8 @@ export class Worker implements WorkerRunner {
     const progressDir = resolve(this.stateDir, "progress");
     mkdirSync(progressDir, { recursive: true });
 
+    // Router 在开工前解析并落库；直接调用 Worker 时按当前配置现算，两者同一个纯函数
+    const capabilities = task.capabilities ?? resolveCapabilities(this.cfg, workdir, task.repo);
     const input = {
       task,
       workdir,
@@ -64,14 +99,16 @@ export class Worker implements WorkerRunner {
       prompts: this.prompts,
       resume,
       resumeSessionId: resume ? task.sessionId : null,
+      capabilities,
     };
     const proc = Bun.spawn(this.adapter.buildArgs(input), {
       cwd: workdir,
       stdout: "pipe",
       stderr: "pipe",
-      // 只继承白名单里的变量；适配器注入的 PISA_* 始终放行
+      // 只继承能力清单里的变量；清单本身与适配器注入的 PISA_* 始终放行
       env: {
-        ...workerEnv(this.cfg.envAllow ?? DEFAULT_ENV_ALLOW, process.env),
+        ...workerEnv(capabilities.envAllow, process.env),
+        ...capabilityEnv(capabilities),
         ...this.adapter.buildEnv(input),
       },
     });
@@ -152,18 +189,30 @@ export class Worker implements WorkerRunner {
     clearInterval(idleTimer);
     clearInterval(cancelPoll);
 
-    if (cancelled) return { ok: false, summary: "", error: "任务已取消", exitCode };
+    // guard 把拒绝写进进度文件；不论成败都把越界记录带回给 Router 落库
+    const violations = readViolations(input.progressFile);
+
+    if (cancelled) return { ok: false, summary: "", error: "任务已取消", exitCode, violations, capabilities };
     if (idleTimedOut) {
-      return { ok: false, summary: "", error: `卡死：超过 ${Math.round(idleMs / 1000)} 秒没有任何输出或进度`, exitCode };
+      return {
+        ok: false,
+        summary: "",
+        error: `卡死：超过 ${Math.round(idleMs / 1000)} 秒没有任何输出或进度`,
+        exitCode,
+        violations,
+        capabilities,
+      };
     }
-    if (timedOut) return { ok: false, summary: "", error: `执行超时（${this.cfg.timeoutSec}s）`, exitCode };
+    if (timedOut) {
+      return { ok: false, summary: "", error: `执行超时（${this.cfg.timeoutSec}s）`, exitCode, violations, capabilities };
+    }
 
     const summary = redact((texts.join("\n\n") || rawTail.slice(-40).join("\n")).trim()).slice(0, 4000);
     if (exitCode !== 0) {
       const err = rawTail.slice(-20).join("\n") || `Worker 退出码 ${exitCode}`;
-      return { ok: false, summary, error: redact(err).slice(0, 2000), exitCode };
+      return { ok: false, summary, error: redact(err).slice(0, 2000), exitCode, violations, capabilities };
     }
-    return { ok: true, summary: summary || "（Worker 未返回文字摘要）", exitCode };
+    return { ok: true, summary: summary || "（Worker 未返回文字摘要）", exitCode, violations, capabilities };
   }
 }
 

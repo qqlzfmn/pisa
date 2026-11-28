@@ -1,3 +1,5 @@
+import type { Capabilities, CapabilityViolation } from "./capabilities";
+
 export type TaskStatus = "queued" | "running" | "paused" | "succeeded" | "failed" | "cancelled" | "rewound";
 
 /** 任务对外产生的副作用种类：rewind 的依据 */
@@ -110,6 +112,8 @@ export interface Task {
   mandate?: TaskMandate | null;
   /** 派活时的策略版本；恢复前与当前版本比对后重校验 */
   policyVersion?: string | null;
+  /** 执行时解析出的运行能力清单；老任务没有快照 */
+  capabilities?: Capabilities | null;
   summary: string | null;
   error: string | null;
   createdAt: number;
@@ -123,6 +127,10 @@ export interface WorkerResult {
   summary: string;
   error?: string;
   exitCode: number;
+  /** 本次执行被 guard 拦下的越界调用；由 Router 写进任务记录 */
+  violations?: CapabilityViolation[];
+  /** 本次执行实际使用的能力清单 */
+  capabilities?: Capabilities;
 }
 
 /** 发送回执：拿到消息 id 才能把「回复」绑定回任务 */

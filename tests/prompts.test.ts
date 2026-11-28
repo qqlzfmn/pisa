@@ -299,7 +299,7 @@ describe("Router 提示词命令", () => {
   test("/pisa prompts 查看版本，/pisa prompts diff 查看差异", async () => {
     const router = build(promptsWith(OVERRIDE.segments));
     await router.handle({ eventId: "e1", channel: "cli", chatId: "c1", userId: "u1", text: "/pisa prompts" });
-    expect(channel.sent[0]).toContain("覆盖 2/7 段");
+    expect(channel.sent[0]).toContain(`覆盖 2/${PROMPT_KEYS.length} 段`);
     expect(channel.sent[0]).toContain("worker.base · 覆盖");
 
     await router.handle({ eventId: "e2", channel: "cli", chatId: "c1", userId: "u1", text: "/pisa prompts diff" });

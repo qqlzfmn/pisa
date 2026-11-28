@@ -114,3 +114,59 @@ describe("Worker.run", () => {
     }
   });
 });
+
+describe("Worker.run · 能力清单", () => {
+  test("声明的密钥进子进程，清单随环境变量交给 guard", async () => {
+    const dir = tempDir();
+    const printEnv = join(dir, "printenv.sh");
+    writeFileSync(printEnv, "#!/bin/sh\nexec env\n");
+    chmodSync(printEnv, 0o755);
+
+    const saved = { extra: process.env.PISA_EXTRA_TOKEN, gh: process.env.GH_TOKEN };
+    process.env.PISA_EXTRA_TOKEN = "ALLOWED_SECRET";
+    process.env.GH_TOKEN = "DENIED_SECRET";
+    try {
+      const read = async (envAllow: string[]) => {
+        const lines: string[] = [];
+        const worker = new Worker(
+          {
+            adapter: "omp",
+            command: printEnv,
+            timeoutSec: 30,
+            extraArgs: [],
+            concurrency: 1,
+            capabilities: {
+              default: { envAllow, domains: ["github.com"], writeDirs: [join(dir, "cache")] },
+            },
+          },
+          join(dir, `state-${envAllow.join("-") || "plain"}`),
+        );
+        const result = await worker.run(
+          { ...task, id: `t_cap_${envAllow.join("_") || "plain"}` },
+          dir,
+          (line) => lines.push(line),
+          () => false,
+        );
+        return { out: lines.join("\n"), result };
+      };
+
+      const declared = await read(["PISA_EXTRA_TOKEN"]);
+      expect(declared.result.ok).toBe(true);
+      expect(declared.out).toMatch(/^PISA_EXTRA_TOKEN=ALLOWED_SECRET$/m);
+      expect(declared.out).not.toMatch(/^GH_TOKEN=/m);
+      expect(declared.out).toMatch(/^PATH=/m);
+      expect(declared.out).toMatch(/^PISA_CAPABILITIES=/m);
+      expect(declared.result.capabilities?.envAllow).toContain("PISA_EXTRA_TOKEN");
+      expect(declared.result.capabilities?.domains).toEqual(["github.com"]);
+
+      const plain = await read([]);
+      expect(plain.out).not.toMatch(/^PISA_EXTRA_TOKEN=/m);
+      expect(plain.out).not.toMatch(/^GH_TOKEN=/m);
+    } finally {
+      if (saved.extra === undefined) delete process.env.PISA_EXTRA_TOKEN;
+      else process.env.PISA_EXTRA_TOKEN = saved.extra;
+      if (saved.gh === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = saved.gh;
+    }
+  });
+});

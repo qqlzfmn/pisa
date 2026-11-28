@@ -124,7 +124,7 @@ Telegram 启动时用 `setMyCommands` 注册命令菜单（私聊可直接点选
 
 ## 提示词分层
 
-Worker 与评审的提示词分成七段：内置正文在代码里，团队覆盖放在配置文件同级的 `prompts/prompts.json`：
+Worker 与评审的提示词分成八段：内置正文在代码里，团队覆盖放在配置文件同级的 `prompts/prompts.json`：
 
 ```json
 {
@@ -136,12 +136,12 @@ Worker 与评审的提示词分成七段：内置正文在代码里，团队覆�
 }
 ```
 
-- 段落键：`worker.base`（抬头）、`worker.resume`（恢复执行）、`worker.context`（上一轮上下文）、`worker.task`（任务正文）、`worker.constraints`（约束）、`review.base`（评审抬头）、`review.rules`（评审标准）
+- 段落键：`worker.base`（抬头）、`worker.resume`（恢复执行）、`worker.context`（上一轮上下文）、`worker.task`（任务正文）、`worker.capabilities`（运行能力，正文由任务清单生成）、`worker.constraints`（约束）、`review.base`（评审抬头）、`review.rules`（评审标准）
 - 只写要覆盖的键，其余回退内置正文；`version` 必填，生效版本显示为 `version@摘要`，改版本号或任一段正文都会换摘要
-- 占位符：`{taskId}`、`{task}`、`{context}`、`{repo}`、`{number}`、`{title}`、`{base}`、`{head}`、`{headSha}`、`{url}`；不认识的占位符原样保留
+- 占位符：`{taskId}`、`{task}`、`{context}`、`{capabilities}`、`{repo}`、`{number}`、`{title}`、`{base}`、`{head}`、`{headSha}`、`{url}`；不认识的占位符原样保留
 - 未知键、空正文、缺版本号、JSON 损坏都会在启动时报错；改完要重启
 - `/pisa prompts` 看版本、覆盖段数与每段来源（私聊可用 `/prompts`）；`/pisa prompts diff [键]` 看覆盖与内置的行级差异
-- 组合顺序固定：Worker 是 抬头 → 恢复 → 上下文 → 任务 → 约束，评审是 抬头 → 标准 → Diff；覆盖只换正文，不改顺序
+- 组合顺序固定：Worker 是 抬头 → 恢复 → 上下文 → 任务 → 运行能力 → 约束，评审是 抬头 → 标准 → Diff；覆盖只换正文，不改顺序
 
 ## 撤销与账本
 

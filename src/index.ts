@@ -1,17 +1,10 @@
 import { join } from "node:path";
-import {
-  BOT_COMMANDS,
-  DEFAULT_ENV_ALLOW,
-  DEFAULT_WEB,
-  githubRepos,
-  loadConfig,
-  resolveConfigPath,
-  type WebConfig,
-} from "./config";
+import { BOT_COMMANDS, DEFAULT_WEB, githubRepos, loadConfig, resolveConfigPath, type WebConfig } from "./config";
+import { describeCapabilities } from "./capabilities";
 import { Store } from "./store";
 import { BUILTIN_PROMPTS, promptsLabel } from "./prompts";
 import { Router } from "./router";
-import { Worker, workerEnv } from "./worker";
+import { Worker } from "./worker";
 import { GitDeliverer } from "./deliver";
 import { Proactive } from "./proactive";
 import { GithubWatcher } from "./github-watcher";
@@ -32,6 +25,8 @@ async function main(): Promise<void> {
   console.log(
     `[pisa] 提示词 ${promptsLabel(prompts)} · 覆盖 ${prompts.overridden.length} 段${prompts.path ? ` · ${prompts.path}` : ""}`,
   );
+  // 运行能力：默认 + 每个仓库各一行，启动时就能核对每个任务能碰什么
+  for (const line of describeCapabilities(cfg)) console.log(line);
   const wantCli = process.argv.includes("--channel") && process.argv[process.argv.indexOf("--channel") + 1] === "cli";
   // `--web` 强制开启控制台；没有可用通道时回落到 CLI 通道，只当服务宿主
   const web: WebConfig = { ...(cfg.web ?? DEFAULT_WEB), enabled: cfg.web?.enabled === true || process.argv.includes("--web") };
@@ -144,9 +139,6 @@ async function main(): Promise<void> {
       console.log(`[pisa] webhook listening on 127.0.0.1:${cfg.webhook.port}`);
     }
   }
-  const allowedEnv = Object.keys(workerEnv(cfg.worker.envAllow ?? DEFAULT_ENV_ALLOW, process.env));
-  console.log(`[pisa] Worker 环境白名单 · ${allowedEnv.join(",") || "(空)"}`);
-
   // 通用触发适配层：GitHub Actions、飞书、企业微信、文件监听，全部归一成同一条消息流
   let triggers: TriggersRuntime | null = null;
   try {

@@ -1,7 +1,8 @@
 // Worker 边界判定：纯函数，不执行 git、不读文件系统、不注册扩展。
 // pisa-worker.ts 只负责事件接线；测试直接 import 本模块。
 
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 
 /** path 解析后落在 workdir 之外时返回原因，否则 null */
 export function outsideWorkdir(p: string, workdir: string): string | null {
@@ -12,6 +13,106 @@ export function outsideWorkdir(p: string, workdir: string): string | null {
   if (rel === "" || rel === ".") return null;
   if (isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
     return `路径在工作目录之外：${p}`;
+  }
+  return null;
+}
+
+/**
+ * 能力清单：任务开始执行时由 core 解析后通过 PISA_CAPABILITIES 交过来。
+ * 缺失或损坏时按最紧的清单处理（默认拒绝），不因为读不到配置而放宽。
+ */
+export interface GuardPolicy {
+  /** 工作副本之外额外可读的目录 */
+  readDirs: string[];
+  /** 工作副本之外额外可写的目录；平台临时目录始终在内 */
+  writeDirs: string[];
+  /** 允许出现的域名；`*` 不限制，空数组全部拒绝 */
+  domains: string[];
+  /** 是否允许 GUI/浏览器类工具 */
+  gui: boolean;
+  /** 在基础 denylist 之上额外禁止的命令名 */
+  blockedCommands: string[];
+}
+
+export interface GuardContext {
+  workdir: string;
+  policy: GuardPolicy;
+}
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => item.trim());
+}
+
+export const DEFAULT_GUARD_POLICY: GuardPolicy = {
+  readDirs: [],
+  writeDirs: [],
+  domains: [],
+  gui: false,
+  blockedCommands: [],
+};
+
+/** 平台临时目录始终可写：编译与测试都要用，不算额外能力 */
+function withTemp(dirs: readonly string[]): string[] {
+  const temp = resolve(tmpdir());
+  return dirs.includes(temp) ? [...dirs] : [...dirs, temp];
+}
+
+export function parseGuardPolicy(raw?: string | null): GuardPolicy {
+  if (!raw) return { ...DEFAULT_GUARD_POLICY, writeDirs: withTemp([]) };
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      readDirs: stringList(obj.readDirs),
+      writeDirs: withTemp(stringList(obj.writeDirs)),
+      domains: stringList(obj.domains),
+      gui: obj.gui === true,
+      blockedCommands: stringList(obj.blockedCommands),
+    };
+  } catch {
+    return { ...DEFAULT_GUARD_POLICY, writeDirs: withTemp([]) };
+  }
+}
+
+/** 落在 workdir 或任一额外目录内放行；否则返回原因（沿用 outsideWorkdir 的说法） */
+export function outsideAllowed(p: string, workdir: string, extraDirs: readonly string[]): string | null {
+  const base = outsideWorkdir(p, workdir);
+  if (!base) return null;
+  if (!workdir) return base;
+  const abs = isAbsolute(p) ? resolve(p) : resolve(resolve(workdir), p);
+  for (const dir of extraDirs) {
+    const rel = relative(resolve(dir), abs);
+    if (rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`))) return null;
+  }
+  return base;
+}
+
+/** MCP 工具名可能带 server 前缀；只看最后一段 */
+function toolBase(name: string): string {
+  return name.split("__").pop() ?? name;
+}
+
+const GUI_TOOL = /(^|_)(browser|chrome|chromium|playwright|puppeteer|selenium|computer)(_|$)/i;
+const WRITE_TOOL = /(^|_)(write|edit|ast_edit|apply_patch|multi_edit|patch|delete|remove|move|rename|mkdir|touch|create)$/i;
+const PATH_KEYS = ["path", "file_path", "filePath", "target"];
+
+export function isGuiTool(name: string): boolean {
+  return GUI_TOOL.test(toolBase(name));
+}
+
+/**
+ * 工具调用的能力判定：GUI 开关 + 路径是否落在可读/可写清单内。
+ * 写类工具按名字判定，未知工具按读处理（默认更紧）。
+ */
+export function blockToolCall(name: string, input: Record<string, unknown>, ctx: GuardContext): string | null {
+  if (!ctx.policy.gui && isGuiTool(name)) return `GUI 能力未开启：${name}`;
+  const write = WRITE_TOOL.test(toolBase(name));
+  const dirs = write ? ctx.policy.writeDirs : [...ctx.policy.readDirs, ...ctx.policy.writeDirs];
+  for (const key of PATH_KEYS) {
+    const value = input[key];
+    if (typeof value !== "string" || value === "") continue;
+    const reason = outsideAllowed(value, ctx.workdir, dirs);
+    if (reason) return reason;
   }
   return null;
 }
@@ -165,7 +266,88 @@ const WRAPPERS: Record<string, true> = {
   time: true,
 };
 
-function checkSegment(tokens: string[], workdir: string, depth: number): string | null {
+/** 这些命令的参数是写入目标；`cp`/`mv` 只看最后一个参数 */
+const WRITE_PATH_HEADS: Record<string, true> = {
+  rm: true,
+  rmdir: true,
+  mkdir: true,
+  touch: true,
+  truncate: true,
+  tee: true,
+  chmod: true,
+  chown: true,
+  ln: true,
+};
+const DEST_ONLY_HEADS: Record<string, true> = { cp: true, mv: true, install: true };
+
+const URL_HOST = /\b(?:https?|wss?|ftp):\/\/([^\s/'"<>`?#]+)/gi;
+const SCP_HOST = /\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,}):/g;
+
+function normalizeHost(raw: string): string {
+  const afterUser = raw.includes("@") ? raw.slice(raw.lastIndexOf("@") + 1) : raw;
+  return afterUser.replace(/:\d+$/, "").toLowerCase().replace(/\.$/, "");
+}
+
+function normalizeDomain(entry: string): string {
+  return entry
+    .trim()
+    .toLowerCase()
+    .replace(/^[a-z]+:\/\//, "")
+    .replace(/^[^@/]*@/, "")
+    .replace(/^\.?\*\.?/, "")
+    .split("/")[0]!
+    .split(":")[0]!
+    .replace(/\.$/, "");
+}
+
+function hostAllowed(host: string, domains: readonly string[]): boolean {
+  if (domains.includes("*")) return true;
+  return domains.some((entry) => {
+    const domain = normalizeDomain(entry);
+    return domain !== "" && (host === domain || host.endsWith(`.${domain}`));
+  });
+}
+
+/** 命令词里出现的 URL / `git@host:` 都算访问；未列出的域名拒绝 */
+function domainReason(token: string, domains: readonly string[]): string | null {
+  if (domains.includes("*")) return null;
+  const hosts = new Set<string>();
+  for (const match of token.matchAll(URL_HOST)) hosts.add(normalizeHost(match[1]!));
+  for (const match of token.matchAll(SCP_HOST)) hosts.add(normalizeHost(match[1]!));
+  for (const host of hosts) {
+    if (host && !hostAllowed(host, domains)) return `访问域名不在能力清单内：${host}`;
+  }
+  return null;
+}
+
+/** `> /x`、`2>>x`、`x>/y` 都取重定向目标 */
+function redirectTargets(tokens: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token.includes("://")) continue;
+    if (/^(?:&|\d)?>>?\|?$/.test(token) || token === "<>") {
+      const next = tokens[i + 1];
+      if (next) out.push(next);
+      continue;
+    }
+    const glued = /^[^>]*>>?(.+)$/.exec(token);
+    if (glued) out.push(glued[1]!);
+  }
+  return out;
+}
+
+/** 绝对路径与 `~` 路径才校验；相对路径仍视为工作副本内的写入 */
+function writeTargetReason(token: string, workdir: string, policy: GuardPolicy): string | null {
+  const raw = token.replace(/^['"]|['"]$/g, "");
+  if (!raw || raw.startsWith("&") || raw.startsWith("/dev/")) return null;
+  const path = raw === "~" || raw.startsWith("~/") ? resolve(homedir(), raw.slice(2)) : raw;
+  if (!isAbsolute(path)) return null;
+  const reason = outsideAllowed(path, workdir, policy.writeDirs);
+  return reason ? `写入目录不在能力清单内：${raw}` : null;
+}
+
+function checkSegment(tokens: string[], workdir: string, depth: number, policy?: GuardPolicy): string | null {
   let at = 0;
   while (
     at < tokens.length &&
@@ -192,26 +374,50 @@ function checkSegment(tokens: string[], workdir: string, depth: number): string 
     if (hit) return hit;
   }
 
+  if (policy) {
+    const blocked = policy.blockedCommands;
+    if (blocked.length > 0 && (blocked.includes(head) || blocked.includes(basename(head)))) {
+      return `命令 ${head} 不在能力清单内`;
+    }
+    for (const token of tokens) {
+      const reason = domainReason(token, policy.domains);
+      if (reason) return reason;
+    }
+    for (const target of redirectTargets(tokens)) {
+      const reason = writeTargetReason(target, workdir, policy);
+      if (reason) return reason;
+    }
+    if (WRITE_PATH_HEADS[head]) {
+      for (const arg of args) {
+        const reason = writeTargetReason(arg, workdir, policy);
+        if (reason) return reason;
+      }
+    } else if (DEST_ONLY_HEADS[head] && args.length >= 2) {
+      const reason = writeTargetReason(args[args.length - 1]!, workdir, policy);
+      if (reason) return reason;
+    }
+  }
+
   // `bash -c "git push"`、`$(...)`、反引号：含空格的词当命令再判一次
   if (depth < 2) {
     for (const tok of tokens) {
       if (!/\s/.test(tok)) continue;
-      const hit = scan(tok, workdir, depth + 1);
+      const hit = scan(tok, workdir, depth + 1, policy);
       if (hit) return hit;
     }
   }
   return null;
 }
 
-function scan(cmd: string, workdir: string, depth: number): string | null {
+function scan(cmd: string, workdir: string, depth: number, policy?: GuardPolicy): string | null {
   for (const seg of segments(cmd)) {
-    const hit = checkSegment(seg, workdir, depth);
+    const hit = checkSegment(seg, workdir, depth, policy);
     if (hit) return hit;
   }
   return null;
 }
 
-/** 命中返回原因，放行返回 null。workdir 用于判定 `-C` / `--work-tree` / `--git-dir` 越界 */
-export function blockBash(cmd: string, workdir: string): string | null {
-  return scan(cmd, workdir, 0);
+/** 命中返回原因，放行返回 null。workdir 用于判定 `-C` / `--work-tree` / `--git-dir` 越界；policy 缺失时不做能力判定 */
+export function blockBash(cmd: string, workdir: string, policy?: GuardPolicy): string | null {
+  return scan(cmd, workdir, 0, policy);
 }

@@ -149,6 +149,31 @@ export const DEFAULT_RETENTION_DAYS = 30;
 /** `/pisa merge` 验证副本跑测试的默认超时 */
 export const DEFAULT_VERIFY_TIMEOUT_SEC = 600;
 
+/**
+ * 一个能力清单：任务开始执行时解析成绝对路径并落到任务记录。
+ * 未写的能力一律不可用（默认拒绝），写进配置才放行。
+ */
+export interface CapabilityProfile {
+  /** 工作副本之外额外可读的目录；相对路径以任务工作副本为基准 */
+  readDirs?: string[];
+  /** 工作副本之外额外可写的目录；同上 */
+  writeDirs?: string[];
+  /** 在 worker.envAllow 基础上额外放行的环境变量名（密钥就是环境变量） */
+  envAllow?: string[];
+  /** 命令里允许出现的域名；`github.com` 同时匹配子域，`*` 关闭校验 */
+  domains?: string[];
+  /** 是否允许 GUI/浏览器类工具 */
+  gui?: boolean;
+  /** 在基础 denylist 之上额外禁止的命令名 */
+  blockedCommands?: string[];
+}
+
+/** 能力配置：default 对所有任务生效，repos 按仓库别名覆盖 */
+export interface CapabilitiesConfig {
+  default?: CapabilityProfile;
+  repos?: Record<string, CapabilityProfile>;
+}
+
 export interface Config {
   trigger: string;
   /** 私聊里不带触发词也当成任务 */
@@ -167,6 +192,8 @@ export interface Config {
     idleTimeoutSec?: number;
     /** `/pisa merge` 在验证副本跑测试的超时，默认 600 秒 */
     verifyTimeoutSec?: number;
+    /** 按仓库声明运行能力；未配置时用最紧的默认清单 */
+    capabilities?: CapabilitiesConfig;
   };
   delivery: { push: boolean; pr: boolean; commitName: string; commitEmail: string };
   /** 通知详细程度；progress=false 时只发接单/执行/完成等生命周期消息 */

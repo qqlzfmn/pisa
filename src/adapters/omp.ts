@@ -1,4 +1,5 @@
 import { BUILTIN_PROMPTS, composeWorkerPrompt, type Prompts } from "../prompts";
+import { formatCapabilityBrief, type Capabilities } from "../capabilities";
 import type { AdapterInput, ParsedLine, WorkerAdapter } from "./types";
 import type { Task } from "../types";
 
@@ -27,12 +28,16 @@ function assistantText(obj: JsonEvent): string {
     .trim();
 }
 
-export function buildPrompt(task: Task, opts: { resume?: boolean; prompts?: Prompts } = {}): string {
+export function buildPrompt(
+  task: Task,
+  opts: { resume?: boolean; prompts?: Prompts; capabilities?: Capabilities } = {},
+): string {
   return composeWorkerPrompt(opts.prompts ?? BUILTIN_PROMPTS, {
     taskId: task.id,
     prompt: task.prompt,
     context: task.context,
     resume: opts.resume,
+    capabilities: opts.capabilities ? formatCapabilityBrief(opts.capabilities) : null,
   });
 }
 
@@ -49,7 +54,11 @@ export class OmpAdapter implements WorkerAdapter {
       ...(input.resumeSessionId ? ["-r", input.resumeSessionId] : []),
       "--mode=json",
       "-p",
-      buildPrompt(input.task, { resume: Boolean(input.resume), prompts: input.prompts }),
+      buildPrompt(input.task, {
+        resume: Boolean(input.resume),
+        prompts: input.prompts,
+        capabilities: input.capabilities,
+      }),
       "--cwd",
       input.workdir,
     ];

@@ -14,6 +14,7 @@ import {
 import type { ChannelAdapter, IncomingMessage, Task, TaskPriority, WorkerResult } from "./types";
 import type { EffectRow, Store } from "./store";
 import { workerEnv, type WorkerRunner } from "./worker";
+import { resolveCapabilities } from "./capabilities";
 import type { Deliverer } from "./deliver";
 import { EffectQueue, type CommentPayload, type PrPayload, type PushPayload } from "./effects";
 import { createWorktree, currentBranch, deleteBranch, isGitRepo, listWorktrees, localBranches, remoteBranches, remoteUrl, removeWorktree, sh } from "./git";
@@ -1369,6 +1370,10 @@ export class Router {
     store.effect(task.id, "worktree", workdir);
     store.effect(task.id, "branch", branch, branch === `pisa/${task.id}` ? null : "shared");
 
+    // 能力清单：开工前解析并落库；guard、提示词与任务记录共用这一份快照
+    task.capabilities = resolveCapabilities(cfg.worker, workdir, task.repo);
+    store.setCapabilities(task.id, task.capabilities);
+
     await this.reply(task.chatId, `开始执行 · ${task.id}\n分支 ${branch}`, task.id);
 
     const stopWatch = this.progressOn
@@ -1388,6 +1393,9 @@ export class Router {
     } finally {
       stopWatch();
     }
+
+    // 越界调用无论成败都写进任务记录；进度文件是累计的，store 里整体替换
+    if (result.violations?.length) store.recordViolations(task.id, result.violations);
 
     // 关停中：不写终态、不删工作副本与分支，任务留在 running 等下次启动分流为 paused
     if (this.stopping) {
@@ -1446,6 +1454,7 @@ export class Router {
     if (delivery.files.length) lines.push(`改动 ${delivery.files.length} 个文件：${delivery.files.slice(0, 8).join(", ")}`);
     else lines.push("没有代码改动。");
     if (delivery.blocked.length) lines.push(`⚠️ 未提交的敏感路径：${delivery.blocked.slice(0, 8).join(", ")}`);
+    if (result.violations?.length) lines.push(`⛔ 能力越界 ${result.violations.length} 次（已写进任务记录）`);
     if (delivery.branch) lines.push(`分支：${delivery.branch}`);
     if (delivery.prUrl) lines.push(`链接：${delivery.prUrl}`);
     if (fresh?.sessionId) lines.push(`会话：${fresh.sessionId.slice(0, 8)}`);

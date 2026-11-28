@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { blockBash, outsideWorkdir } from "../extensions/guard";
+import { blockBash, blockToolCall, outsideWorkdir, type GuardPolicy } from "../extensions/guard";
 
 const WORKDIR = "/work/repo";
 
@@ -127,5 +127,97 @@ describe("outsideWorkdir", () => {
 
   test("workdir 为空时拒绝并说明原因", () => {
     expect(outsideWorkdir("a.ts", "")).toContain("工作目录");
+  });
+});
+
+describe("blockBash · 能力清单", () => {
+  const policy = (patch: Partial<GuardPolicy> = {}): GuardPolicy => ({
+    readDirs: [],
+    writeDirs: [],
+    domains: [],
+    gui: false,
+    blockedCommands: [],
+    ...patch,
+  });
+  const withPolicy = (cmd: string, patch: Partial<GuardPolicy> = {}) => blockBash(cmd, WORKDIR, policy(patch));
+
+  test("重定向写到工作副本或临时目录之外拦截", () => {
+    expect(withPolicy("echo x > /etc/passwd")).toContain("写入目录");
+    expect(withPolicy("echo x >> /var/log/a")).toContain("写入目录");
+    expect(withPolicy("echo x 2>/work/other/e")).toContain("写入目录");
+    expect(withPolicy("echo x > out.txt")).toBeNull();
+    expect(withPolicy("echo x > /dev/null")).toBeNull();
+    expect(withPolicy("echo x > /work/repo/out.txt")).toBeNull();
+  });
+
+  test("writeDirs 放行，其他绝对路径仍拦截", () => {
+    expect(withPolicy("echo x > /var/cache/pisa/a", { writeDirs: ["/var/cache/pisa"] })).toBeNull();
+    expect(withPolicy("echo x > /var/cache/other/a", { writeDirs: ["/var/cache/pisa"] })).toContain("写入目录");
+  });
+
+  test("写类命令的绝对路径参数同样校验", () => {
+    expect(withPolicy("rm -rf /var/data")).toContain("写入目录");
+    expect(withPolicy("rm -rf node_modules")).toBeNull();
+    expect(withPolicy("touch /opt/x")).toContain("写入目录");
+    expect(withPolicy("cp a.ts /opt/x")).toContain("写入目录");
+    expect(withPolicy("cp /opt/src a.ts")).toBeNull();
+  });
+
+  test("域名默认全部拒绝，清单内与子域放行", () => {
+    expect(withPolicy("curl https://evil.example/x")).toContain("访问域名");
+    expect(withPolicy("curl https://api.github.com/repos", { domains: ["github.com"] })).toBeNull();
+    expect(withPolicy("git clone git@github.com:o/r.git", { domains: ["github.com"] })).toBeNull();
+    expect(withPolicy("curl https://evil.example/x", { domains: ["*"] })).toBeNull();
+    expect(withPolicy("curl https://other.example/x", { domains: ["github.com"] })).toContain("访问域名");
+  });
+
+  test("额外禁止的命令不能通过包装或复合命令绕过", () => {
+    expect(withPolicy("ssh host", { blockedCommands: ["ssh"] })).toContain("ssh");
+    expect(withPolicy("env A=1 ssh host", { blockedCommands: ["ssh"] })).toContain("ssh");
+    expect(withPolicy("/usr/bin/ssh host", { blockedCommands: ["ssh"] })).toContain("ssh");
+    expect(withPolicy("cd sub && ssh host", { blockedCommands: ["ssh"] })).toContain("ssh");
+    expect(withPolicy('bash -c "ssh host"', { blockedCommands: ["ssh"] })).toContain("ssh");
+    expect(withPolicy("curl https://x.example", { blockedCommands: ["ssh"], domains: ["x.example"] })).toBeNull();
+  });
+
+  test("不带 policy 时保持旧行为", () => {
+    expect(blockBash("echo x > /etc/passwd", WORKDIR)).toBeNull();
+    expect(blockBash("curl https://evil.example", WORKDIR)).toBeNull();
+  });
+});
+
+describe("blockToolCall", () => {
+  const policy = (patch: Partial<GuardPolicy> = {}): GuardPolicy => ({
+    readDirs: [],
+    writeDirs: [],
+    domains: [],
+    gui: false,
+    blockedCommands: [],
+    ...patch,
+  });
+  const call = (name: string, input: Record<string, unknown>, patch: Partial<GuardPolicy> = {}) =>
+    blockToolCall(name, input, { workdir: WORKDIR, policy: policy(patch) });
+
+  test("GUI 工具默认拒绝，gui=true 放行", () => {
+    expect(call("browser", { url: "https://x" })).toContain("GUI");
+    expect(call("mcp__magpie_browser_browser", {})).toContain("GUI");
+    expect(call("chrome_devtools_click", {})).toContain("GUI");
+    expect(call("playwright_browser_click", {})).toContain("GUI");
+    expect(call("browser", {}, { gui: true })).toBeNull();
+    expect(call("bash", {})).toBeNull();
+  });
+
+  test("读类工具只能落在可读目录", () => {
+    expect(call("read", { path: "/etc/passwd" })).toContain("工作目录");
+    expect(call("read", { path: "/w/docs/a.md" }, { readDirs: ["/w/docs"] })).toBeNull();
+    expect(call("read", { path: "/w/cache/a.log" }, { writeDirs: ["/w/cache"] })).toBeNull();
+    expect(call("read", { path: "src/a.ts" })).toBeNull();
+  });
+
+  test("写类工具只能落在可写目录", () => {
+    expect(call("write", { path: "/w/docs/a.md" }, { readDirs: ["/w/docs"] })).toContain("工作目录");
+    expect(call("write", { path: "/w/cache/a.log" }, { writeDirs: ["/w/cache"] })).toBeNull();
+    expect(call("write", { path: "src/a.ts" })).toBeNull();
+    expect(call("edit", { file_path: "/etc/hosts" })).toContain("工作目录");
   });
 });

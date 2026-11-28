@@ -14,6 +14,7 @@ export const PROMPT_KEYS = [
   "worker.resume",
   "worker.context",
   "worker.task",
+  "worker.capabilities",
   "worker.constraints",
   "review.base",
   "review.rules",
@@ -56,11 +57,15 @@ const SEGMENTS: Record<PromptKey, SegmentDefinition> = {
     label: "任务正文",
     body: ["## 任务", "{task}"].join("\n"),
   },
+  "worker.capabilities": {
+    label: "运行能力",
+    body: ["## 运行能力（由 pisa 强制，越界调用会被拒绝）", "{capabilities}"].join("\n"),
+  },
   "worker.constraints": {
     label: "约束",
     body: [
       "## 约束（以下由 pisa guard 强制，越界调用会被拒绝）",
-      "- 文件读写、编辑只能落在工作目录内；git 的 -C / --work-tree / --git-dir 也只能指向工作目录",
+      "- 文件读写、编辑只能落在工作目录、临时目录与运行能力清单列出的目录内；git 的 -C / --work-tree / --git-dir 只能指向工作目录",
       "- 禁止 git push（任意形态）、reset --hard、clean -f、切换分支、worktree remove/prune、branch -D、rebase、commit --amend",
       "- 禁止 sudo、删除根目录、改动 /etc 权限",
       "- 提交与推送由 pisa 在任务结束后完成，不需要你操作",
@@ -203,10 +208,12 @@ export interface WorkerPromptInput {
   context?: string | null;
   /** 恢复中断任务：插入恢复段落 */
   resume?: boolean;
+  /** 已解析的运行能力摘要；缺省不插入该段落 */
+  capabilities?: string | null;
 }
 
 /**
- * Worker 提示词组合顺序：抬头 → 恢复（可选）→ 上一轮上下文（可选）→ 任务 → 约束。
+ * Worker 提示词组合顺序：抬头 → 恢复（可选）→ 上一轮上下文（可选）→ 任务 → 运行能力（可选）→ 约束。
  * 段落之间空一行；覆盖只替换对应段落，顺序由代码固定。
  */
 export function composeWorkerPrompt(prompts: Prompts, input: WorkerPromptInput): string {
@@ -214,6 +221,7 @@ export function composeWorkerPrompt(prompts: Prompts, input: WorkerPromptInput):
   if (input.resume) blocks.push(renderPrompt(prompts, "worker.resume"));
   if (input.context) blocks.push(renderPrompt(prompts, "worker.context", { context: input.context }));
   blocks.push(renderPrompt(prompts, "worker.task", { task: input.prompt }));
+  if (input.capabilities) blocks.push(renderPrompt(prompts, "worker.capabilities", { capabilities: input.capabilities }));
   blocks.push(renderPrompt(prompts, "worker.constraints"));
   return blocks.join("\n\n");
 }

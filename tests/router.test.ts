@@ -379,6 +379,31 @@ describe("Router", () => {
     expect(channel.sent.some((s) => s.text.includes("完成"))).toBe(true);
   });
 
+  test("能力快照与越界记录写进任务记录", async () => {
+    const violatingWorker: WorkerRunner = {
+      async run(): Promise<WorkerResult> {
+        return {
+          ok: false,
+          summary: "",
+          error: "越界后失败",
+          exitCode: 1,
+          violations: [{ ts: 1, tool: "bash", detail: "curl x", reason: "访问域名不在能力清单内：x" }],
+        };
+      },
+    };
+    cfg = { ...cfg, worker: { ...cfg.worker, capabilities: { default: { domains: ["github.com"], gui: true } } } };
+    const router = build(violatingWorker);
+    await router.handle(msg("/pisa 做点事"));
+    await router.drainOnce();
+
+    const task = store.recentTasks()[0]!;
+    expect(task.capabilities?.domains).toEqual(["github.com"]);
+    expect(task.capabilities?.gui).toBe(true);
+    expect(store.violations(task.id)).toEqual([
+      { ts: 1, tool: "bash", detail: "curl x", reason: "访问域名不在能力清单内：x" },
+    ]);
+  });
+
   test("续跑任务失败不删除共享分支", async () => {
     const failWorker: WorkerRunner = {
       async run(): Promise<WorkerResult> {

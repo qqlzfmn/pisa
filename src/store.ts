@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { prNumberFromIssueUrl } from "./github";
 import { makeTrigger, type Trigger, type TriggerRecord } from "./trigger";
+import type { Capabilities, CapabilityViolation } from "./capabilities";
 import type { Effect, EffectKind, Task, TaskPriority, TaskStatus } from "./types";
 import { canTransition } from "./types";
 
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   priority         TEXT NOT NULL DEFAULT 'normal',
   mandate          TEXT,
   policy_version   TEXT,
+  capabilities     TEXT,
   summary          TEXT,
   error            TEXT,
   created_at       INTEGER NOT NULL,
@@ -39,6 +41,16 @@ CREATE TABLE IF NOT EXISTS tasks (
   cancel_requested INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
+
+-- 越界调用：任务执行期间 guard 拦下的调用，按任务查询
+CREATE TABLE IF NOT EXISTS task_violations (
+  task_id TEXT NOT NULL,
+  ts      INTEGER NOT NULL,
+  tool    TEXT NOT NULL,
+  detail  TEXT NOT NULL,
+  reason  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_violations_task ON task_violations(task_id, ts);
 
 CREATE TABLE IF NOT EXISTS task_messages (
   chat_id    TEXT NOT NULL,
@@ -169,6 +181,7 @@ interface Row {
   priority: string | null;
   mandate: string | null;
   policy_version: string | null;
+  capabilities: string | null;
   summary: string | null;
   error: string | null;
   created_at: number;
@@ -225,6 +238,16 @@ function parseMandate(raw: string | null): Task["mandate"] {
   }
 }
 
+/** 能力快照同样是自由 JSON；坏数据当没有 */
+function parseCapabilities(raw: string | null): Task["capabilities"] {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as Task["capabilities"];
+  } catch {
+    return null;
+  }
+}
+
 function toTask(r: Row): Task {
   return {
     id: r.id,
@@ -247,6 +270,7 @@ function toTask(r: Row): Task {
     priority: r.priority === "human" ? "human" : "normal",
     mandate: parseMandate(r.mandate),
     policyVersion: r.policy_version,
+    capabilities: parseCapabilities(r.capabilities),
     summary: r.summary,
     error: r.error,
     createdAt: r.created_at,
@@ -301,6 +325,9 @@ export class Store {
     if (!cols.some((c) => c.name === "policy_version")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN policy_version TEXT");
     }
+    if (!cols.some((c) => c.name === "capabilities")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN capabilities TEXT");
+    }
     this.backfillTriggers();
   }
 
@@ -351,6 +378,33 @@ export class Store {
 
   setSessionId(id: string, sessionId: string): void {
     this.db.run("UPDATE tasks SET session_id = ? WHERE id = ?", [sessionId, id]);
+  }
+
+  /** 执行前落一份能力快照：事后能回答「这个任务当时能碰什么」 */
+  setCapabilities(id: string, caps: Capabilities): void {
+    this.db.run("UPDATE tasks SET capabilities = ? WHERE id = ?", [JSON.stringify(caps), id]);
+  }
+
+  /** 越界记录整体替换：进度文件本身是累计的，续跑时不会重复累加 */
+  recordViolations(taskId: string, violations: readonly CapabilityViolation[]): void {
+    this.db.transaction(() => {
+      this.db.run("DELETE FROM task_violations WHERE task_id = ?", [taskId]);
+      for (const v of violations) {
+        this.db.run("INSERT INTO task_violations(task_id, ts, tool, detail, reason) VALUES (?, ?, ?, ?, ?)", [
+          taskId,
+          v.ts,
+          v.tool,
+          v.detail,
+          v.reason,
+        ]);
+      }
+    })();
+  }
+
+  violations(taskId: string): CapabilityViolation[] {
+    return this.db
+      .query("SELECT ts, tool, detail, reason FROM task_violations WHERE task_id = ? ORDER BY ts, tool")
+      .all(taskId) as CapabilityViolation[];
   }
 
   /** 后台重试的 PR effect 完成后回填链接 */

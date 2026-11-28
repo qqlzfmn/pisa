@@ -33,7 +33,18 @@
       "USER"
     ],
     "idleTimeoutSec": 900,
-    "verifyTimeoutSec": 600
+    "verifyTimeoutSec": 600,
+    "capabilities": {
+      "default": {
+        "envAllow": [],
+        "readDirs": [],
+        "writeDirs": [],
+        "domains": [],
+        "gui": false,
+        "blockedCommands": []
+      },
+      "repos": {}
+    }
   },
   "delivery": {
     "push": false,
