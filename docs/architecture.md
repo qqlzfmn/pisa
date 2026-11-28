@@ -105,7 +105,7 @@ cancelled ─┘
 | `running` | `paused` | 重启时工作副本与 agent 会话都在 | `recoverInterrupted`（`src/router.ts`） |
 | `running` | `succeeded` | 交付完成 | `runTask`（`src/router.ts`） |
 | `running` | `failed` | Worker 非零退出、超时、异常、交付抛错、启动失败 | `runTask`（`src/router.ts`） |
-| `running` | `cancelled` | 请求者 `cancel`，Worker 退出后或交付阶段落地；或重启时 `cancel_requested` 已置位 | `handleCancel`、`runTask` 与 `recoverInterrupted`（`src/router.ts`） |
+| `running` | `cancelled` | 请求者 `cancel`，Worker 退出后或交付阶段落地；或重启时落库意图为 `cancel` | `handleCancel`、`runTask` 与 `recoverInterrupted`（`src/router.ts`） |
 | `paused` | `running` | 请求者 `resume`（人工，不自动） | `handleResume`（`src/router.ts`） |
 | `paused` | `cancelled` | 请求者 `cancel` | `handleCancel`（`src/router.ts`） |
 | `succeeded`/`failed`/`cancelled` | `rewound` | 请求者 `rewind --yes`，执行完且合并状态可确认 | `handleRewind`（`src/router.ts`） |
@@ -123,7 +123,8 @@ cancelled ─┘
 
 | 场景 | 判定依据 | 归宿 | 依据 |
 | --- | --- | --- | --- |
-| 进程在任务执行中退出，且已请求取消 | 重启时 `status='running'` 且 `cancel_requested=1` | `cancelled`，工作副本保留 | 取消是写操作的否决票，重启不得把它改成可 `resume` 的 `paused`（`recoverInterrupted`） |
+| 进程在任务执行中退出，且已请求放回队列 | 重启时 `status='running'` 且 `cancel_intent='requeue'` | `queued`，工作副本、分支、会话与上下文保留 | 回队意图先落库再请求停止，重启按同一意图入队（`recoverInterrupted`） |
+| 进程在任务执行中退出，且已请求取消 | 重启时 `status='running'` 且 `cancel_intent='cancel'` | `cancelled`，工作副本保留 | 取消是写操作的否决票，重启不得把它改成可 `resume` 的 `paused`（`recoverInterrupted`） |
 | 进程在任务执行中退出 | 重启时 `status='running'` | agent 会话 id 与 `.pisa/worktrees/<id>` 都存在 → `paused` | `recoverInterrupted`（`src/router.ts`） |
 | 同上，缺一样 | — | `failed`，error=`进程重启，任务中断` | 会话或工作副本已无法续跑 |
 | 主动关停（SIGINT/SIGTERM） | `stopping` 标志 | 任务保持 `running`，不落 failed/succeeded，不删 worktree 与分支 | `router.stop()` 最多等 3 秒；`src/index.ts` 退出码 75 交给 supervisor |

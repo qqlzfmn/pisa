@@ -129,8 +129,6 @@ export class Router {
   private deniedAt = new Map<string, number>();
   /** 交付失败提醒：同一任务只提醒一次，重试后重新允许 */
   private readonly deliveryWarned = new Set<string>();
-  /** 用户把运行中的任务拖回排队：Worker 退出后保留工作副本/分支/会话，状态回到 queued */
-  private readonly pendingRequeue = new Set<string>();
   /** 被拦下的单英文词任务：键 `${chatId}:${userId}`，每人只保留一条 */
   private pending = new Map<string, PendingTask>();
   /** 外部动作的 outbox：推送、建 PR、回帖都先落库再执行 */
@@ -264,14 +262,19 @@ export class Router {
   }
 
   /**
-   * 进程重启后的分流：已请求取消的 running 任务转 cancelled（取消是对写操作的否决，
-   * 不得因重启变成可 resume 的 paused）；工作副本仍在且有会话 id 的转 paused；
-   * 其余标 failed。工作副本一律保留。
+   * 进程重启后的分流：先看落库的中断意图——「放回队列」回 queued（工作副本、分支、
+   * 会话与上下文全部保留），「取消」转 cancelled（取消是对写操作的否决，
+   * 不得因重启变成可 resume 的 paused）；没有意图的按工作副本与会话分流，
+   * 可恢复的转 paused，其余标 failed。工作副本一律保留。
    */
-  recoverInterrupted(): { paused: number; failed: number; cancelled: number } {
+  recoverInterrupted(): { paused: number; failed: number; cancelled: number; requeued: number } {
     const { cfg, store } = this.deps;
-    const result = { paused: 0, failed: 0, cancelled: 0 };
+    const result = { paused: 0, failed: 0, cancelled: 0, requeued: 0 };
     for (const task of store.runningTasks()) {
+      if (task.cancelIntent === "requeue") {
+        if (store.requeue(task.id)) result.requeued += 1;
+        continue;
+      }
       if (task.cancelRequested) {
         if (store.transition(task.id, "cancelled", { endedAt: this.now() })) {
           this.effects.cancelTask(task.id);
@@ -292,7 +295,7 @@ export class Router {
 
   /**
    * 运行期兜底：DB 里是 running 但本进程没有执行器的行（上一次进程崩溃/被 kill 的遗留），
-   * 按 worktree + sessionId 分流为 paused / failed，避免永久卡在 running。
+   * 有回队意图的直接入队，其余按 worktree + sessionId 分流为 paused / failed，避免永久卡在 running。
    * 只处理启动超过 30 秒的任务，避开 claimQueued 到 launch 之间的瞬间。
    */
   reconcileOrphans(): number {
@@ -302,6 +305,10 @@ export class Router {
     for (const task of store.runningTasks()) {
       if (this.active.has(task.id)) continue;
       if (task.startedAt !== null && task.startedAt > cutoff) continue;
+      if (task.cancelIntent === "requeue") {
+        if (store.requeue(task.id)) n += 1;
+        continue;
+      }
       const workdir = resolve(cfg.stateDir, "worktrees", task.id);
       if (task.sessionId && existsSync(workdir)) {
         if (store.transition(task.id, "paused", { error: "执行器丢失，任务暂停" })) n += 1;
@@ -364,8 +371,9 @@ export class Router {
   }
 
   /**
-   * 放回队列：queued 原样；paused/cancelled 直接入队；running 请求停止，
-   * Worker 在下一个检查点退出后保留工作副本、分支、会话与上下文回到 queued。
+   * 放回队列：queued 原样；paused/cancelled 直接入队；running 先落库回队意图再请求停止，
+   * Worker 在下一个检查点退出后保留工作副本、分支、会话与上下文回到 queued；
+   * 进程在 Worker 退出前重启时，recoverInterrupted 按同一条意图入队，不会退化成取消。
    * 终态 succeeded/failed/rewound 不允许，避免把完成结果改写成未完成。
    */
   async requeueTask(
@@ -389,9 +397,8 @@ export class Router {
       new TaskLogger(this.deps.cfg.stateDir, id).write("requeue", "无可执行器，直接放回队列");
       return { ok: true, status: "queued", message: `已放回队列 · ${id}` };
     }
-    this.pendingRequeue.add(id);
-    store.requestCancel(id);
-    new TaskLogger(this.deps.cfg.stateDir, id).write("requeue", "请求停止，Worker 退出后回到队列");
+    store.requestRequeue(id);
+    new TaskLogger(this.deps.cfg.stateDir, id).write("requeue", "意图已落库，请求停止，Worker 退出后回到队列");
     return {
       ok: true,
       status: "running",
@@ -1280,8 +1287,6 @@ export class Router {
   /** 取消核心：IM 与管理 API 共用，返回回执文本而不直接发送 */
   private async cancelTask(msg: IncomingMessage, id: string): Promise<{ text: string; cancelled?: boolean }> {
     const { store } = this.deps;
-    // 显式停止覆盖「回队列」意图：不能停完又被自动放回队列
-    this.pendingRequeue.delete(id);
     const task = store.get(id);
     if (!task) return { text: `找不到任务 ${id}` };
     if (!msg.admin && task.requester !== msg.userId) return { text: "只有原请求者可以取消。" };
@@ -1297,6 +1302,7 @@ export class Router {
       store.transition(id, "cancelled", { endedAt: this.now() });
       return { text: `已取消（无活跃执行器）· ${id}`, cancelled: true };
     }
+    // 显式停止覆盖「回队列」意图：同一列改写成 cancel，停完不会再被放回队列
     store.requestCancel(id);
     return { text: `取消中 · ${id}` };
   }
@@ -1564,6 +1570,11 @@ export class Router {
 
     if (store.isCancelRequested(task.id) || result.error === "任务已取消") {
       cleanup();
+      // 回队意图同样对评审任务有效：临时目录已清理，下次领取重新评审
+      if (store.cancelIntent(task.id) === "requeue" && store.requeue(task.id)) {
+        await this.lifecycle(task.id, task.chatId, "accepted", `已停止并放回队列 · ${task.id}`);
+        return;
+      }
       this.effects.cancelTask(task.id);
       store.transition(task.id, "cancelled", { endedAt: this.now() });
       await this.lifecycle(task.id, task.chatId, "cancelled", `已取消 · ${task.id}`);
@@ -1655,24 +1666,20 @@ export class Router {
     // 越界调用无论成败都写进任务记录；进度文件是累计的，store 里整体替换
     if (result.violations?.length) store.recordViolations(task.id, result.violations);
 
-    // 关停中：不写终态、不删工作副本与分支，任务留在 running 等下次启动分流为 paused
+    // 关停中：不写终态、不删工作副本与分支，任务留在 running，落库的中断意图留给下次启动分流
     if (this.stopping) {
-      this.pendingRequeue.delete(task.id);
       log.write("stopping", "进程关停，任务保持 running");
       return;
     }
 
     // 回队列意图只在「确实被取消」时兑现；任务如果先成功/失败，按正常结果收尾
-    const requeueRequested = this.pendingRequeue.delete(task.id);
+    const requeueRequested = store.cancelIntent(task.id) === "requeue";
     if (store.isCancelRequested(task.id) || result.error === "任务已取消") {
-      if (requeueRequested) {
-        // 保留工作副本、分支、会话与上下文：只把任务放回队列，供下次领取继续
-        store.transition(task.id, "cancelled", { endedAt: this.now() });
-        if (store.requeue(task.id)) {
-          log.write("requeue", "按用户要求回到队列，保留工作副本与分支");
-          await this.lifecycle(task.id, task.chatId, "accepted", `已停止并放回队列 · ${task.id}`);
-          return;
-        }
+      // 保留工作副本、分支、会话与上下文：只把任务放回队列，供下次领取继续
+      if (requeueRequested && store.requeue(task.id)) {
+        log.write("requeue", "按用户要求回到队列，保留工作副本与分支");
+        await this.lifecycle(task.id, task.chatId, "accepted", `已停止并放回队列 · ${task.id}`);
+        return;
       }
       this.dropWorktree(repo.path, task, workdir);
       this.cleanupBranch(repo.path, task, branch);

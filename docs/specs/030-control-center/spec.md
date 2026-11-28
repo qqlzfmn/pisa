@@ -76,7 +76,7 @@ curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" "http://127.0.0.1:8787/api/history?st
 | FR-005 | 任务新增队列优先级 `high/normal/low` 与手动顺序 `queueRank`；排队按优先级降序、`queueRank` 升序、创建时间升序取队首 |
 | FR-006 | `POST /api/tasks/:id/priority` 设置优先级；所有状态可改，只影响之后领取顺序 |
 | FR-007 | `POST /api/queue` 支持：排队任务拖到运行区=提升为 high 并立即补槽位；排队任务拖到另一个排队任务之前=同步该任务的优先级并写入 `queueRank`；运行中任务拖回排队=请求停止，结束后保留分支/工作副本/会话/上下文回到 `queued` |
-| FR-008 | `POST /api/tasks/:id/requeue` 是 FR-007 拖回排队的显式入口：queued 原样返回；paused/cancelled 直接入队；running 记录待回队标记并请求取消，Worker 结束后回到 `queued`；终态（succeeded/failed/rewound）返回 409 |
+| FR-008 | `POST /api/tasks/:id/requeue` 是 FR-007 拖回排队的显式入口：queued 原样返回；paused/cancelled 直接入队；running 先落库回队意图（`cancel_intent='requeue'`）再请求停止，Worker 结束后回到 `queued`，进程在 Worker 退出前重启也按该意图回队，不会变成 `cancelled`；终态（succeeded/failed/rewound）返回 409 |
 | FR-009 | `POST /api/tasks/:id/start`：queued 提升为 high 并补槽位；paused 复用 `retry`；其它状态 409 |
 | FR-010 | 改进循环状态落在 `meta.improve.state`：`state`（running/paused/stopped）、`direction`、`intervalSec`、`rounds`、`lastRunAt`、`lastTaskId`、`lastError`；默认 stopped |
 | FR-011 | `GET /api/improve` 返回循环状态与 `nextRunAt`；`POST /api/improve/start|pause|stop` 与 `POST /api/improve/direction` 要求 `confirm: true`；start 可同时给方向与间隔（60–86400 秒） |

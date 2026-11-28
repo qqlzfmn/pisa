@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { prNumberFromIssueUrl } from "./github";
 import { makeTrigger, type Trigger, type TriggerRecord } from "./trigger";
 import type { Capabilities, CapabilityViolation } from "./capabilities";
-import type { Effect, EffectKind, Task, TaskPriority, TaskQueuePriority, TaskStatus } from "./types";
+import type { CancelIntent, Effect, EffectKind, Task, TaskPriority, TaskQueuePriority, TaskStatus } from "./types";
 import { canTransition } from "./types";
 import { percentile, type WindowMetrics } from "./metrics";
 
@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_at       INTEGER NOT NULL,
   started_at       INTEGER,
   ended_at         INTEGER,
-  cancel_requested INTEGER NOT NULL DEFAULT 0
+  cancel_intent    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
 
@@ -194,7 +194,7 @@ interface Row {
   created_at: number;
   started_at: number | null;
   ended_at: number | null;
-  cancel_requested: number;
+  cancel_intent: string | null;
 }
 
 /** 一次触发落库的结果 */
@@ -259,6 +259,11 @@ function toQueuePriority(raw: string | null): TaskQueuePriority {
   return raw === "high" || raw === "low" ? raw : "normal";
 }
 
+/** 中断意图只有两个合法取值；坏数据一律当没有意图，任务按普通中断分流 */
+function toCancelIntent(raw: string | null): CancelIntent | null {
+  return raw === "cancel" || raw === "requeue" ? raw : null;
+}
+
 function toTask(r: Row): Task {
   return {
     id: r.id,
@@ -290,7 +295,8 @@ function toTask(r: Row): Task {
     createdAt: r.created_at,
     startedAt: r.started_at,
     endedAt: r.ended_at,
-    cancelRequested: r.cancel_requested === 1,
+    cancelRequested: r.cancel_intent !== null,
+    cancelIntent: toCancelIntent(r.cancel_intent),
   };
 }
 
@@ -350,6 +356,14 @@ export class Store {
     }
     if (!cols.some((c) => c.name === "queue_rank")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN queue_rank REAL NOT NULL DEFAULT 0");
+    }
+    // 中断意图取代布尔列：旧库只有「是/否请求取消」，一律按 cancel 迁过来
+    if (!cols.some((c) => c.name === "cancel_intent")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN cancel_intent TEXT");
+    }
+    if (cols.some((c) => c.name === "cancel_requested")) {
+      this.db.run("UPDATE tasks SET cancel_intent = 'cancel' WHERE cancel_requested = 1");
+      this.db.exec("ALTER TABLE tasks DROP COLUMN cancel_requested");
     }
     this.backfillTriggers();
   }
@@ -689,7 +703,7 @@ export class Store {
 
   insertTask(t: Task): void {
     this.db.run(
-      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, session_id, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, queue_priority, queue_rank, mandate, policy_version, started_at, ended_at, cancel_requested)
+      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, session_id, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, queue_priority, queue_rank, mandate, policy_version, started_at, ended_at, cancel_intent)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         t.id,
@@ -717,7 +731,7 @@ export class Store {
         t.policyVersion ?? null,
         t.startedAt,
         t.endedAt,
-        t.cancelRequested ? 1 : 0,
+        t.cancelIntent ?? (t.cancelRequested ? "cancel" : null),
       ],
     );
   }
@@ -835,13 +849,14 @@ export class Store {
   }
 
   /**
-   * 回到队列：保留分支、工作副本、会话与上下文，只把状态改回 queued。
+   * 回到队列：保留分支、工作副本、会话与上下文，只把状态改回 queued，
+   * 并清掉中断意图（取消或回队都已完成）。
    * 只接受 paused / cancelled（以及没有活跃执行器的 running，由 Router 判定）；
    * 不经过 transition()，因为终态默认不可重开，这是显式的「放回队列」动作。
    */
   requeue(id: string): boolean {
     const res = this.db.run(
-      `UPDATE tasks SET status = 'queued', cancel_requested = 0, started_at = NULL, ended_at = NULL,
+      `UPDATE tasks SET status = 'queued', cancel_intent = NULL, started_at = NULL, ended_at = NULL,
          error = NULL, summary = NULL
        WHERE id = ? AND status IN ('paused','cancelled','running')`,
       [id],
@@ -925,14 +940,28 @@ export class Store {
     return { tasks: rows.map(toTask), total: totalRow.n, counts, summary };
   }
 
+  /** 请求取消：意图落库，Worker 轮询与重启分流都按它走 */
   requestCancel(id: string): boolean {
-    const res = this.db.run("UPDATE tasks SET cancel_requested = 1 WHERE id = ? AND status IN ('queued','running')", [id]);
+    const res = this.db.run("UPDATE tasks SET cancel_intent = 'cancel' WHERE id = ? AND status IN ('queued','running')", [id]);
     return res.changes > 0;
   }
 
+  /** 请求放回队列：与取消同样先落库，Worker 停下或进程重启后回到 queued */
+  requestRequeue(id: string): boolean {
+    const res = this.db.run("UPDATE tasks SET cancel_intent = 'requeue' WHERE id = ? AND status = 'running'", [id]);
+    return res.changes > 0;
+  }
+
+  /** 是否已请求 Worker 停下（取消与回队都算） */
   isCancelRequested(id: string): boolean {
-    const row = this.db.query("SELECT cancel_requested FROM tasks WHERE id = ?").get(id) as { cancel_requested: number } | null;
-    return row?.cancel_requested === 1;
+    const row = this.db.query("SELECT cancel_intent FROM tasks WHERE id = ?").get(id) as { cancel_intent: string | null } | null;
+    return row !== null && row.cancel_intent !== null;
+  }
+
+  /** 中断意图：取消还是回队列；没有请求时为 null */
+  cancelIntent(id: string): CancelIntent | null {
+    const row = this.db.query("SELECT cancel_intent FROM tasks WHERE id = ?").get(id) as { cancel_intent: string | null } | null;
+    return toCancelIntent(row?.cancel_intent ?? null);
   }
 
   /** 执行中任务；启动恢复（分流为 paused / failed）与看板共用 */

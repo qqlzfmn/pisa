@@ -75,6 +75,12 @@ export type TaskPriority = "normal" | "human";
 /** 用户可设的队列优先级：排队领取顺序按 high → normal → low */
 export type TaskQueuePriority = "high" | "normal" | "low";
 
+/**
+ * 运行中任务的中断意图：cancel 是取消，requeue 是放回队列。
+ * 两者都要求 Worker 停下，区别在 Worker 退出（或进程重启后分流）时落到哪。
+ */
+export type CancelIntent = "cancel" | "requeue";
+
 /** 派活时的准入凭据：来源、真实发起人、当时怎么判的；策略改版不影响已创建的任务 */
 export interface TaskMandate {
   source: string;
@@ -130,7 +136,10 @@ export interface Task {
   createdAt: number;
   startedAt: number | null;
   endedAt: number | null;
+  /** 是否已请求 Worker 停下；cancel 与 requeue 都算 */
   cancelRequested: boolean;
+  /** 中断意图本身：决定停下后是取消还是回队列；旧任务没有这条记录 */
+  cancelIntent?: CancelIntent | null;
 }
 
 export interface WorkerResult {
