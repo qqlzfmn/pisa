@@ -186,7 +186,7 @@ curl -X POST http://127.0.0.1:8799/event \
 
 ## Agent CLI 与 skill
 
-不想接聊天或 webhook 时，coding agent 可以直接调用一次性 CLI。CLI 只读写 `pisa.config.json` 与同一个 `pisa.db`，执行仍由守护进程负责。
+不想接聊天或 webhook 时，coding agent 可以直接调用一次性 CLI。`task` / `wait` / `show` 等任务命令读写 `pisa.config.json` 与同一个 `pisa.db`；`run` / `retry` / `stop` / `merge` / `rewind` 与 `status --json` / `logs --json` 走本机管理 API，执行仍由守护进程负责。
 
 ```bash
 bun link                 # 把 pisa 命令链到 PATH；也可直接用 bun run src/cli.ts
@@ -194,15 +194,43 @@ pisa task "修 CI：test 失败日志见 ci.log" --repo demo --json
 pisa wait <任务号> --timeout 900 --json
 pisa status --json
 pisa show <任务号>
-pisa logs <任务号> --tail 100
+pisa logs <任务号> --tail 100 --json
 pisa cancel <任务号>
 pisa continue <任务号> "按 PR 评论再改"
+
+# 管理 API（需要 web.enabled=true 与 PISA_WEB_TOKEN）
+pisa run "修 CI" --repo demo --json
+pisa retry <任务号> --json
+pisa stop <任务号> --json
+pisa merge <任务号> --json
+pisa rewind <任务号> --json          # 预览
+pisa rewind <任务号> --yes --json    # 执行
 ```
 
 - `--config` 指定配置文件；缺省读 `PISA_CONFIG`，再缺省从当前目录向上找 `pisa.config.json`
 - 相对 `stateDir` 与仓库路径以配置文件目录为基准，从子目录调用也指向同一份状态
-- 退出码：完整表见 [deployment.md](./deployment.md#5-退出码)。
+- 任务命令退出码：完整表见 [deployment.md](./deployment.md#5-退出码)。
+- 管理命令退出码：0 正常、1 需重启、2 部件错误、3 待配置（Web 未启用或 token 缺失）
 - 提交时若 10 秒内没有守护进程心跳，stderr 会警告；任务仍入队，不会丢
+
+### 管理 API
+
+管理接口挂在 Web 控制台的同一进程上，只监听 `127.0.0.1`，只接受请求头里的 token（`x-pisa-token` 或 `Authorization: Bearer`）；查询参数与 cookie 不适用于管理路由。
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `GET /state` | 守护进程、槽位、计数、任务、24h 指标、执行器暂停状态、`restartRequired` |
+| `GET /tickets/:id` | 任务投影、副作用与日志尾部 |
+| `POST /tickets/:id/retry` | paused 就地恢复；failed/cancelled 按原分支与需求新建任务 |
+| `POST /tickets/:id/stop` | 取消排队/暂停任务，执行中任务登记取消请求 |
+| `POST /executor/pause` | `{"paused":true|false}`；省略时切换。暂停只停新任务调度，运行中的任务继续 |
+
+```bash
+curl -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/state
+curl -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" \
+  -H "content-type: application/json" -d '{"paused":true}' \
+  http://127.0.0.1:8787/executor/pause
+```
 
 给 agent 的可复用说明在 [`skills/pisa/`](../skills/pisa/)：`SKILL.md` 是入口，`references/` 放命令表、brief 模板、失败模式、能力边界与 3 个可复制场景。把整个目录放进 agent 的 skills 目录即可，不依赖 pisa 专有工具。
 

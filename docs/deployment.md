@@ -145,6 +145,17 @@ git pull --ff-only
 
 Worker 进程的退出码不会变成 pisa 的退出码：非零退出只把该任务标成 `failed`，最后 20 行输出进回执。
 
+### 管理命令
+
+`pisa run|retry|stop|merge|rewind` 与 `status --json` / `logs --json` 走本机管理 API，退出码只描述管理接口与操作状态：
+
+| 管理退出码 | 含义 |
+| --- | --- |
+| 0 | 正常完成 |
+| 1 | 需重启：合并成功，或 `/state` 报告 `restartRequired` |
+| 2 | 部件错误：接口不可达、5xx、心跳停止、任务不存在或当前状态不可操作 |
+| 3 | 待配置：缺配置文件、`web.enabled=false`、缺 `${web.tokenEnv}` |
+
 ## 6. 数据目录
 
 `stateDir` 默认是仓库下的 `.pisa`，相对路径以配置文件所在目录为基准：

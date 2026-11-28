@@ -6,6 +6,7 @@
 
 ### 新增
 
+- 管理 API 与可脚本化 CLI：本机 Web 进程新增 `GET /state`、`GET /tickets/:id`、`POST /tickets/:id/retry|stop`、`POST /executor/pause`，只监听 `127.0.0.1` 且管理路由只接受 `x-pisa-token` / Bearer 请求头；`pisa` 新增 `run`、`retry`、`stop`、`merge`、`rewind`，`logs` 支持 `--json`，`status --json` 在 Web 启用时走 `/state`；管理命令退出码固定为 0 正常、1 需重启、2 部件错误、3 待配置（`src/mgmt.ts`、`src/web.ts`、`src/router.ts`、`src/cli.ts`、`tests/mgmt-api.test.ts`、`tests/mgmt-cli.test.ts`、`docs/specs/024-mgmt-api/`）
 - Worker 槽位与人类优先通道：槽位按普通/人类两档显式计数，普通任务仍受 `worker.concurrency` 限制；人类追问（`continue`、回复任务消息、PR 评论续跑、`resume`）可额外占用 1 个保留槽位，普通槽位满时立即穿插，新派活不能占用保留槽位、也不会插队；`/pisa status` 首行显示槽位占用，排队行显示等待原因，CLI JSON 与 Web `/api/tasks` 同步给出 `slots` 与 `queueReason`（`src/slots.ts`、`src/router.ts`、`src/status.ts`、`tests/slots.test.ts`、`docs/specs/023-slot-priority/`）
 - 来源准入与策略版本：`policy.sources.<来源>` 按「名单内/外 × 是否 @」四格与 `accept`（`auto`/`observe`/`off`）决定谁能派活，名单留空沿用不限制；任务落库记下 mandate 与 8 位策略版本，`/pisa policy` 查看规则、版本与未结束任务的版本分布；飞书群消息按 `@_user_N`/`@_all` 判定是否 @（`src/policy.ts`、`tests/policy.test.ts`、`docs/specs/022-policy-admission/`）
 - Web 控制台 Phase 2：页面新增趋势图（成功率、耗时 P50/P95、队列深度与运行数，按小时分桶，`GET /api/metrics?hours=`）、配置编辑（`GET/POST /api/config`，保存前校验别名与 id、并发 1–64、超时 1–86400、cron 与仓库引用，原子写回并提示重启生效，未开放的 `worker.extraArgs`/`envAllow` 原样保留）、撤销预览与执行（`GET/POST /api/tasks/:id/rewind`，复用 `Router.rewindPreview/rewindExecute`）与审计视图（`GET /api/audit`，写操作追加到 `<stateDir>/audit.log`，超 1 MiB 轮转）；派活、取消也要求 `confirm: true`（`src/config-edit.ts`、`src/audit.ts`、`tests/config-edit.test.ts`）

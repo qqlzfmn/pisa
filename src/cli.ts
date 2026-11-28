@@ -14,6 +14,13 @@ import { daemonState, formatDuration, formatStatusBoard, preview, statusSnapshot
 import { queueReason, slotState } from "./slots";
 import { windowMetrics } from "./metrics";
 import { stageText } from "./stage";
+import {
+  managementTarget,
+  mgmtRequest,
+  MgmtComponentError,
+  MgmtUnconfiguredError,
+  type MgmtState,
+} from "./mgmt";
 
 /** 退出码：脚本据此分支，不要在版本间随意改语义 */
 const EXIT = {
@@ -24,6 +31,16 @@ const EXIT = {
   notRunnable: 4,
   timeout: 5,
 } as const;
+
+/** 管理命令的退出码：与任务结果无关，只描述管理接口与操作状态 */
+const MGMT_EXIT = {
+  ok: 0,
+  restart: 1,
+  component: 2,
+  unconfigured: 3,
+} as const;
+
+const MGMT_COMMANDS: Record<string, true> = { run: true, merge: true, rewind: true, retry: true, stop: true };
 
 const STATUSES: readonly TaskStatus[] = ["queued", "running", "paused", "succeeded", "failed", "cancelled", "rewound"];
 const TERMINAL: readonly TaskStatus[] = ["succeeded", "failed", "cancelled", "rewound"];
@@ -45,7 +62,7 @@ interface ParsedArgs {
   flags: Map<string, string | true>;
 }
 
-const BOOL_FLAGS = new Set(["json", "wait", "help"]);
+const BOOL_FLAGS = new Set(["json", "wait", "help", "yes"]);
 const VALUE_FLAGS = new Set([
   "config",
   "repo",
@@ -105,9 +122,110 @@ function json(io: Io, value: unknown): void {
   io.out(JSON.stringify(value, null, 2));
 }
 
-function openState(configPath: string): { cfg: Config; store: Store } {
-  const cfg = loadConfig(configPath);
-  return { cfg, store: new Store(join(cfg.stateDir, "pisa.db")) };
+function ticketIdFrom(body: Record<string, unknown>): string {
+  const ticket = body.ticket;
+  if (ticket && typeof ticket === "object" && !Array.isArray(ticket)) {
+    const id = (ticket as Record<string, unknown>).id;
+    if (typeof id === "string") return id;
+  }
+  return "";
+}
+
+/** 管理状态：正常 0、需重启 1、心跳停止或接口异常 2、未配置 3 */
+async function cliMgmtStatus(io: Io, cfg: Config, args: ParsedArgs): Promise<number> {
+  const target = managementTarget(cfg);
+  const state = (await mgmtRequest(target, "GET", "/state")) as unknown as MgmtState;
+  if (args.flags.get("json")) {
+    json(io, state);
+  } else {
+    const daemon = state.daemon;
+    io.out(`管理接口：${target.baseUrl}`);
+    io.out(
+      `守护进程：${daemon?.alive ? "运行中" : "未运行"}${daemon?.ageMs != null ? `（最后心跳 ${formatDuration(daemon.ageMs)} 前）` : ""}`,
+    );
+    io.out(`执行器：${state.executor?.paused ? "已暂停" : "运行中"}`);
+    io.out(
+      `任务：运行 ${state.counts?.running ?? 0} · 排队 ${state.counts?.queued ?? 0} · 成功 ${state.counts?.succeeded ?? 0} · 失败 ${state.counts?.failed ?? 0}`,
+    );
+    if (state.restartRequired) io.out("配置已保存：重启 pisa 后生效");
+  }
+  if (state.ok === false || state.daemon?.alive === false) return MGMT_EXIT.component;
+  if (state.restartRequired) return MGMT_EXIT.restart;
+  return MGMT_EXIT.ok;
+}
+
+async function cliMgmtLogs(io: Io, cfg: Config, args: ParsedArgs): Promise<number> {
+  const id = args.positional[1];
+  if (!id) throw new UsageError("用法：pisa logs <任务号> [--tail N] [--json]");
+  const target = managementTarget(cfg);
+  const detail = await mgmtRequest(target, "GET", `/tickets/${encodeURIComponent(id)}`);
+  const tail = Array.isArray(detail.logTail) ? detail.logTail.filter((line): line is string => typeof line === "string") : [];
+  const count = Math.max(1, Math.floor(flagNumber(args, "tail") ?? 80));
+  const lines = tail.slice(-count);
+  if (args.flags.get("json")) json(io, { id, lines });
+  else io.out(lines.length > 0 ? lines.join("\n") : "(日志为空)");
+  return MGMT_EXIT.ok;
+}
+
+/** 管理动作：全部走 HTTP，不打开 SQLite */
+async function cliMgmtAction(io: Io, cfg: Config, args: ParsedArgs, command: string): Promise<number> {
+  const target = managementTarget(cfg);
+  const id = args.positional[1];
+
+  if (command === "run") {
+    if (args.flags.get("wait")) throw new UsageError("run 不支持 --wait；需要等待请用 pisa task --wait");
+    const brief = args.positional.slice(1).join(" ").trim();
+    if (!brief) throw new UsageError("run 需要需求正文");
+    const body = await mgmtRequest(target, "POST", "/api/tasks", {
+      prompt: brief,
+      repo: flagString(args, "repo"),
+      confirm: true,
+    });
+    if (args.flags.get("json")) json(io, body);
+    else {
+      io.out(`${String(body.taskId ?? "?")} · 已接单`);
+      if (typeof body.message === "string" && body.message) io.out(body.message);
+    }
+    return body.ok === false ? MGMT_EXIT.component : MGMT_EXIT.ok;
+  }
+
+  if (command === "retry" || command === "stop") {
+    if (!id) throw new UsageError(`用法：pisa ${command} <任务号> [--json]`);
+    const body = await mgmtRequest(target, "POST", `/tickets/${encodeURIComponent(id)}/${command}`);
+    if (args.flags.get("json")) json(io, body);
+    else {
+      if (typeof body.message === "string" && body.message) io.out(body.message);
+      const created = ticketIdFrom(body);
+      if (created) io.out(`新任务：${created}`);
+    }
+    return body.ok === false ? MGMT_EXIT.component : MGMT_EXIT.ok;
+  }
+
+  if (command === "merge") {
+    if (!id) throw new UsageError("用法：pisa merge <任务号> [--json]");
+    const body = await mgmtRequest(target, "POST", `/api/tasks/${encodeURIComponent(id)}/merge`, { confirm: true });
+    if (args.flags.get("json")) json(io, body);
+    else if (typeof body.message === "string" && body.message) io.out(body.message);
+    // 合并完成后需要重启才加载新代码；非看护模式也只是「重启后生效」
+    return body.ok === false ? MGMT_EXIT.component : MGMT_EXIT.restart;
+  }
+
+  if (command === "rewind") {
+    if (!id) throw new UsageError("用法：pisa rewind <任务号> [--yes] [--json]");
+    const execute = args.flags.get("yes") === true;
+    const body = await mgmtRequest(
+      target,
+      execute ? "POST" : "GET",
+      `/api/tasks/${encodeURIComponent(id)}/rewind`,
+      execute ? { confirm: true } : undefined,
+    );
+    if (args.flags.get("json")) json(io, body);
+    else if (typeof body.text === "string") io.out(body.text);
+    else if (typeof body.message === "string" && body.message) io.out(body.message);
+    return body.ok === false ? MGMT_EXIT.component : MGMT_EXIT.ok;
+  }
+
+  throw new UsageError(`未知命令：${command}`);
 }
 
 function repoForTask(cfg: Config, alias: string | undefined) {
@@ -253,16 +371,24 @@ export function helpText(): string {
   pisa status [--json]
   pisa list [--repo 别名] [--status 状态] [--limit N] [--pr 编号] [--json]
   pisa show <任务号> [--json]
-  pisa logs <任务号> [--tail N]
+  pisa logs <任务号> [--tail N] [--json]
   pisa cancel <任务号>
   pisa repos [--json]
+  pisa run <需求> [--repo 别名] [--json]
+  pisa retry <任务号> [--json]
+  pisa stop <任务号> [--json]
+  pisa merge <任务号> [--json]
+  pisa rewind <任务号> [--yes] [--json]
 
 全局选项：
   --config <path>   配置文件；默认 PISA_CONFIG，否则从当前目录向上找 pisa.config.json
 
-退出码：
+任务命令退出码：
   0 成功    1 任务失败或命令被拒    2 用法/配置错误
   3 找不到任务    4 任务不可运行（暂停/取消/撤销）    5 等待超时
+
+管理命令退出码（run/retry/stop/merge/rewind 与 status/logs --json）：
+  0 正常    1 需重启    2 部件错误    3 待配置（web 未启用或缺 token）
 `;
 }
 
@@ -275,10 +401,19 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
   }
 
   const configPath = resolveConfigPath(flagString(args, "config"));
+  const isMgmtCommand = MGMT_COMMANDS[command] === true;
+  const wantsManagement =
+    isMgmtCommand || (args.flags.get("json") === true && (command === "status" || command === "logs"));
   if (!existsSync(configPath)) {
+    if (wantsManagement) throw new MgmtUnconfiguredError(`找不到配置文件：${configPath}；可用 --config 指定`);
     throw new UsageError(`找不到配置文件：${configPath}；可用 --config 指定`);
   }
-  const { cfg, store } = openState(configPath);
+  const cfg = loadConfig(configPath);
+  if (isMgmtCommand) return await cliMgmtAction(io, cfg, args, command);
+  if (wantsManagement && cfg.web?.enabled) {
+    return command === "status" ? await cliMgmtStatus(io, cfg, args) : await cliMgmtLogs(io, cfg, args);
+  }
+  const store = new Store(join(cfg.stateDir, "pisa.db"));
   try {
     switch (command) {
       case "task": {
@@ -385,12 +520,13 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
 
       case "logs": {
         const id = args.positional[1];
-        if (!id) throw new UsageError("用法：pisa logs <任务号> [--tail N]");
+        if (!id) throw new UsageError("用法：pisa logs <任务号> [--tail N] [--json]");
         const path = join(cfg.stateDir, "logs", `${id}.log`);
         if (!existsSync(path)) throw new NotFoundError(`任务 ${id} 还没有日志：${path}`);
         const count = Math.max(1, Math.floor(flagNumber(args, "tail") ?? 80));
         const lines = tailLines(readTail(path), Math.max(1, count));
-        io.out(lines.length > 0 ? lines.join("\n") : "(日志为空)");
+        if (args.flags.get("json")) json(io, { id, lines });
+        else io.out(lines.length > 0 ? lines.join("\n") : "(日志为空)");
         return EXIT.ok;
       }
 
@@ -444,6 +580,14 @@ export async function runCli(argv: string[], io: Partial<Io> = {}): Promise<numb
   try {
     return await dispatch(merged, argv);
   } catch (err) {
+    if (err instanceof MgmtUnconfiguredError) {
+      merged.err(err.message);
+      return MGMT_EXIT.unconfigured;
+    }
+    if (err instanceof MgmtComponentError) {
+      merged.err(err.message);
+      return MGMT_EXIT.component;
+    }
     if (err instanceof NotFoundError) {
       merged.err(err.message);
       return EXIT.notFound;

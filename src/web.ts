@@ -1,25 +1,33 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Server } from "bun";
 import { DEFAULT_WEB, resolveConfigPath, type Config, type WebConfig } from "./config";
 import type { Store } from "./store";
 import type { ChannelAdapter, DeliveryReceipt, IncomingMessage, Task } from "./types";
-import { daemonState, taskJson, type TaskJson } from "./status";
+import { daemonState, statusSnapshot, taskJson, type TaskJson } from "./status";
 import { queueReason, slotState } from "./slots";
-import { computeWindowMetrics, metricHistory, METRICS_WINDOW_MS } from "./metrics";
+import { computeWindowMetrics, metricHistory, windowMetrics, METRICS_WINDOW_MS } from "./metrics";
 import { readTail, redact, tailLines } from "./log";
 import { AuditLog, type AuditEntry } from "./audit";
 import { editableConfig, saveConfigPatch, validateConfigPatch } from "./config-edit";
 import { formatRewindPlan, formatRewindResult, type RewindExecution, type RewindPlan, type RewindPreviewResult } from "./rewind";
 import { WEB_UI } from "./web-ui";
 import { HttpError, readJson, safeEqual } from "./http";
+import {
+  executorPaused,
+  setExecutorPaused,
+  type MgmtTicketDetail,
+} from "./mgmt";
 
 /** cookie 名；页面用 `?token=` 打开后由服务端下发，之后每次请求自动带上 */
 export const WEB_COOKIE = "pisa_web";
 /** 详情面板展示的日志行数 */
 const LOG_TAIL_LINES = 200;
 const TASK_ROUTE = /^\/api\/tasks\/([\w-]+)(?:\/(cancel|merge|rewind))?$/;
+/** 管理 API：任务在对外契约里叫 ticket，内部仍是 Task */
+const TICKET_ROUTE = /^\/tickets\/([\w-]+)(?:\/(retry|stop))?$/;
+const EXECUTOR_PAUSE_ROUTE = "/executor/pause";
 /** 趋势图默认看 24 小时，最多一周 */
 const METRICS_HOURS_MAX = 168;
 
@@ -96,16 +104,19 @@ function cookieValue(header: string | null, name: string): string | null {
   return null;
 }
 
+/** token 来源：查询参数、Bearer、专用头、cookie。管理路由只接受 Bearer 与专用头 */
+type TokenSource = "query" | "bearer" | "header" | "cookie";
+
 /** 请求里携带的 token：查询参数、Bearer、专用头、cookie，任一命中即可 */
-function requestToken(req: Request, url: URL): { token: string; fromQuery: boolean } | null {
+function requestToken(req: Request, url: URL): { token: string; source: TokenSource } | null {
   const query = url.searchParams.get("token");
-  if (query) return { token: query, fromQuery: true };
+  if (query) return { token: query, source: "query" };
   const auth = req.headers.get("authorization");
-  if (auth && /^bearer\s+/i.test(auth)) return { token: auth.replace(/^bearer\s+/i, "").trim(), fromQuery: false };
+  if (auth && /^bearer\s+/i.test(auth)) return { token: auth.replace(/^bearer\s+/i, "").trim(), source: "bearer" };
   const header = req.headers.get("x-pisa-token");
-  if (header) return { token: header, fromQuery: false };
+  if (header) return { token: header, source: "header" };
   const cookie = cookieValue(req.headers.get("cookie"), WEB_COOKIE);
-  if (cookie) return { token: cookie, fromQuery: false };
+  if (cookie) return { token: cookie, source: "cookie" };
   return null;
 }
 
@@ -123,12 +134,11 @@ function tailLog(cfg: Config, id: string): string[] {
   });
 }
 
-/** 把 Web 表单动作翻译成一条 IM 消息，交给 Router；不复制白名单、状态机与合并校验 */
-function webMessage(
+/** 一条 Web 来源的管理消息；text 已带触发词 */
+function webMessageRaw(
   cfg: Config,
   web: WebConfig,
-  kind: "task" | "cancel" | "merge",
-  body: string,
+  text: string,
   repo?: string,
 ): IncomingMessage & { threadKey: string } {
   const eventId = `web:${randomUUID()}`;
@@ -137,7 +147,7 @@ function webMessage(
     channel: "web",
     chatId: web.chatId,
     userId: web.userId,
-    text: `${cfg.trigger} ${kind === "task" ? body : `${kind} ${body}`}`,
+    text,
     repo,
     isDirect: true,
     admin: true,
@@ -145,6 +155,17 @@ function webMessage(
     // 一次表单提交就是一件事：线程与消息都绑在这个提交上
     threadKey: `web:${eventId}`,
   };
+}
+
+/** 把 Web 表单动作翻译成一条 IM 消息，交给 Router；不复制白名单、状态机与合并校验 */
+function webMessage(
+  cfg: Config,
+  web: WebConfig,
+  kind: "task" | "cancel" | "merge",
+  body: string,
+  repo?: string,
+): IncomingMessage & { threadKey: string } {
+  return webMessageRaw(cfg, web, `${cfg.trigger} ${kind === "task" ? body : `${kind} ${body}`}`, repo);
 }
 
 const STATUS_LABEL: Record<string, string> = {
@@ -211,6 +232,131 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     return { taskId: task?.id ?? "", ...result, ok: result.ok && Boolean(task) };
   }
 
+  /** 保存配置后 mtime 会晚于进程启动时间：在那之前重启都算「需重启」 */
+  function restartRequired(): boolean {
+    try {
+      return statSync(configFile).mtimeMs > startedAt;
+    } catch {
+      return false;
+    }
+  }
+
+  function ticketDetail(id: string): Response {
+    const task = store.get(id);
+    if (!task) return json({ ok: false, error: "找不到任务" }, 404);
+    const at = now();
+    const detail: MgmtTicketDetail = {
+      ok: true,
+      ticket: boardTask(task, at),
+      effects: store.effectsOf(task.id).map((e) => ({
+        kind: e.kind,
+        target: e.target,
+        detail: e.detail,
+        createdAt: e.createdAt,
+      })),
+      logTail: tailLog(cfg, task.id),
+    };
+    return json(detail);
+  }
+
+  function stateResponse(): Response {
+    const at = now();
+    const slots = slotState(Math.max(1, cfg.worker.concurrency ?? 1), store.runningTasks());
+    const snapshot = statusSnapshot(store);
+    return json({
+      ok: true,
+      daemon: daemonState(store, at),
+      slots,
+      counts: snapshot.counts,
+      total: snapshot.total,
+      running: snapshot.running.map((t) => boardTask(t, at)),
+      queued: snapshot.queued.map((t) => ({
+        ...boardTask(t, at),
+        queueReason: queueReason(slots, t.priority ?? "normal"),
+      })),
+      finished: snapshot.finished.map((t) => boardTask(t, at)),
+      last24h: windowMetrics(store, at),
+      repos: cfg.repos.map((r) => r.alias),
+      executor: { paused: executorPaused(store) },
+      restartRequired: restartRequired(),
+      uptimeSec: Math.max(0, Math.floor((at - startedAt) / 1000)),
+      configPath: configFile,
+    });
+  }
+
+  /** paused 就地恢复；failed/cancelled 按原分支与需求新建任务；其余状态拒绝 */
+  async function retryTicket(id: string): Promise<Response> {
+    const task = store.get(id);
+    if (!task) return json({ ok: false, error: "找不到任务" }, 404);
+
+    if (task.status === "paused") {
+      const result = await run(webMessageRaw(cfg, web, `${cfg.trigger} resume ${id}`));
+      const after = store.get(id);
+      // resume 是异步启动：可能已经 running 甚至执行完，只要离开 paused 就算重试成功
+      const ok = Boolean(after && after.status !== "paused");
+      record("retry", id, ok, result.message.slice(0, 200));
+      return json(
+        {
+          ok,
+          ticket: after ? boardTask(after, now()) : null,
+          retriedFrom: id,
+          resumed: true,
+          message: result.message,
+        },
+        ok ? 200 : 409,
+      );
+    }
+
+    if (task.status !== "failed" && task.status !== "cancelled") {
+      return json(
+        { ok: false, error: `任务 ${id} 当前为 ${task.status}，只有 paused/failed/cancelled 可以重试` },
+        409,
+      );
+    }
+
+    const text = task.branch ? `${cfg.trigger} continue ${id} ${task.prompt}` : `${cfg.trigger} ${task.prompt}`;
+    const msg = webMessageRaw(cfg, web, text, task.repo);
+    const result = await run(msg);
+    const bound = store.triggerByMessage(msg.threadKey, msg.eventId);
+    const created = bound?.taskId ? store.get(bound.taskId) : null;
+    const ok = Boolean(created);
+    record("retry", id, ok, created ? `新任务 ${created.id}` : result.message.slice(0, 200));
+    return json(
+      {
+        ok,
+        ticket: created ? boardTask(created, now()) : null,
+        retriedFrom: id,
+        resumed: false,
+        message: result.message,
+      },
+      ok ? 200 : 409,
+    );
+  }
+
+  async function stopTicket(id: string): Promise<Response> {
+    if (!store.get(id)) return json({ ok: false, error: "找不到任务" }, 404);
+    const result = await run(webMessageRaw(cfg, web, `${cfg.trigger} cancel ${id}`));
+    const task = store.get(id);
+    const done = Boolean(task && (task.status === "cancelled" || store.isCancelRequested(task.id)));
+    record("cancel", id, result.ok && done, result.message.slice(0, 200));
+    return json(
+      { ok: result.ok && done, status: task?.status ?? null, message: result.message },
+      result.ok && done ? 200 : 409,
+    );
+  }
+
+  async function pauseExecutor(req: Request): Promise<Response> {
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
+    const body = await readJson(req);
+    if (body.paused !== undefined && typeof body.paused !== "boolean") {
+      throw new HttpError(400, "paused 必须是布尔值");
+    }
+    const paused = typeof body.paused === "boolean" ? body.paused : !executorPaused(store);
+    setExecutorPaused(store, paused);
+    record("executor.pause", "executor", true, paused ? "暂停调度" : "恢复调度");
+    return json({ ok: true, executor: { paused } });
+  }
+
   /**
    * 健康快照：只给本机监控用，不上鉴权（不含任务正文），
    * 但要求服务只监听 127.0.0.1；ok 取守护进程心跳，心跳停了即使 HTTP 还能应答也算不健康。
@@ -259,9 +405,36 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     if (!credential || !safeEqual(credential.token, token)) {
       return json({ ok: false, error: "未授权" }, 401, { "www-authenticate": "Bearer" });
     }
-    const setCookie: Record<string, string> = credential.fromQuery
+    const setCookie: Record<string, string> = credential.source === "query"
       ? { "set-cookie": `${WEB_COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/` }
       : {};
+
+    const managementPath =
+      url.pathname === "/state" ||
+      url.pathname.startsWith("/tickets/") ||
+      url.pathname === EXECUTOR_PAUSE_ROUTE;
+    if (managementPath && credential.source !== "header" && credential.source !== "bearer") {
+      return json({ ok: false, error: "管理接口只接受请求头 token" }, 401, { "www-authenticate": "Bearer" });
+    }
+
+    if (url.pathname === "/state") {
+      if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
+      return stateResponse();
+    }
+
+    if (url.pathname === EXECUTOR_PAUSE_ROUTE) return await pauseExecutor(req);
+
+    const ticket = TICKET_ROUTE.exec(url.pathname);
+    if (ticket) {
+      const [, rawId, action] = ticket;
+      const id = rawId as string;
+      if (!action) {
+        if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
+        return ticketDetail(id);
+      }
+      if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
+      return action === "retry" ? await retryTicket(id) : await stopTicket(id);
+    }
 
     if (req.method === "GET" && url.pathname === "/ui") {
       return new Response(WEB_UI, {
@@ -269,7 +442,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       });
     }
     if (req.method === "GET" && url.pathname === "/") {
-      return new Response(null, { status: 302, headers: { location: `/ui${credential.fromQuery ? `?token=${encodeURIComponent(credential.token)}` : ""}` } });
+      return new Response(null, { status: 302, headers: { location: `/ui${credential.source === "query" ? `?token=${encodeURIComponent(credential.token)}` : ""}` } });
     }
 
     if (url.pathname === "/api/metrics") {

@@ -53,6 +53,7 @@ import { newTaskId } from "./ids";
 import { makeTrigger, threadKeyOf } from "./trigger";
 import { continuationContext } from "./task-context";
 import { formatStatusBoard } from "./status";
+import { executorPaused } from "./mgmt";
 import { canLaunch, slotState, type SlotState } from "./slots";
 import { decide, formatPolicy, resolvePolicy, type Policy } from "./policy";
 
@@ -254,10 +255,11 @@ export class Router {
     return normal ?? human;
   }
 
-  /** 按槽位补空缺；不等待任务完成 */
+  /** 按槽位补空缺；执行器暂停时不认领新任务 */
   private async fill(): Promise<void> {
-    if (this.stopping) return;
+    if (this.stopping || executorPaused(this.deps.store)) return;
     while (true) {
+      if (executorPaused(this.deps.store)) break;
       const slots = this.slots();
       if (slots.free <= 0) break;
       const task = this.nextLaunchable(slots);
@@ -1142,7 +1144,7 @@ export class Router {
 
   /** 取一个排队任务执行；返回是否真的执行了 */
   async drainOnce(): Promise<boolean> {
-    if (this.stopping) return false;
+    if (this.stopping || executorPaused(this.deps.store)) return false;
     let started = false;
     while (true) {
       await this.fill();
