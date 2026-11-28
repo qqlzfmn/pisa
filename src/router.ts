@@ -808,7 +808,7 @@ export class Router {
       replyPr: msg.replyPr ?? null,
       replyIssue: msg.replyIssue ?? null,
       replyRepo: msg.replyRepo ?? null,
-      mode: msg.mode,
+      mode: msg.mode ?? "work",
       priority,
       queuePriority: msg.queuePriority ?? "normal",
       mandate: admission.mandate,

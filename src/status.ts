@@ -56,8 +56,8 @@ export function taskJson(t: Task, now = Date.now()): TaskJson {
     status: t.status,
     stage,
     stageLabel: STAGE_LABEL[stage],
-    priority: t.priority ?? "normal",
-    queuePriority: t.queuePriority ?? "normal",
+    priority: t.priority,
+    queuePriority: t.queuePriority,
     repo: t.repo,
     branch: t.branch,
     prUrl: t.prUrl,
@@ -107,7 +107,7 @@ export function formatStatusBoard(store: Store, slots: SlotState, now = Date.now
   lines.push("", `排队（${queued.length}）`);
   if (queued.length === 0) lines.push("(无)");
   for (const t of queued.slice(0, 5)) {
-    const reason = queueReason(slots, t.priority ?? "normal");
+    const reason = queueReason(slots, t.priority);
     lines.push(`${t.id} · ${stageText(t)} · ${t.repo} · ${preview(t.prompt, 40)} · ${reason}`);
   }
 

@@ -450,7 +450,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     if (!id || !zone) return json({ ok: false, error: "需要 id 与 zone（running|queued）" }, 400);
     const task = store.get(id);
     if (!task) return json({ ok: false, error: `找不到任务 ${id}` }, 404);
-    const wanted = body.priority === undefined ? undefined : queuePriority(body.priority, task.queuePriority ?? "normal");
+    const wanted = body.priority === undefined ? undefined : queuePriority(body.priority, task.queuePriority);
 
     if (zone === "running") {
       if (task.status === "running") return json({ ok: true, status: "running", message: `任务 ${id} 已在运行` }, 200);
@@ -480,12 +480,12 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       return json({ ok: false, status: task.status, error: `任务 ${id} 已结束（${task.status}），不能重排` }, 409);
     }
     const beforeId = typeof body.before === "string" && body.before.trim() ? body.before.trim() : null;
-    let priority = wanted ?? task.queuePriority ?? "normal";
+    let priority = wanted ?? task.queuePriority;
     let rank: number;
     if (beforeId) {
       const before = store.get(beforeId);
       if (!before || before.status !== "queued") return json({ ok: false, error: `目标任务不在排队：${beforeId}` }, 400);
-      priority = wanted ?? before.queuePriority ?? "normal";
+      priority = wanted ?? before.queuePriority;
       rank = (before.queueRank ?? 0) - 1;
     } else {
       const { max } = store.queueRankBounds(priority);
@@ -613,7 +613,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         running: snapshot.running.map((t) => boardTask(t, at)),
         queued: snapshot.queued.map((t) => ({
           ...boardTask(t, at),
-          queueReason: queueReason(slots, t.priority ?? "normal"),
+          queueReason: queueReason(slots, t.priority),
         })),
         finished: snapshot.finished.map((t) => boardTask(t, at)),
         last24h: windowMetrics(store, at),
@@ -914,7 +914,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
             running: store.listTasks({ repo, status: "running", limit: 50 }).map((t) => boardTask(t, at)),
             queued: store.queuedTasks(repo).slice(0, 50).map((t) => ({
               ...boardTask(t, at),
-              queueReason: queueReason(slots, t.priority ?? "normal"),
+              queueReason: queueReason(slots, t.priority),
             })),
             finished: store.recentFinished(20, repo).map((t) => boardTask(t, at)),
           },

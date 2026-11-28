@@ -210,6 +210,8 @@ function newCliTask(
   return {
     ...init,
     priority: init.priority ?? "normal",
+    mode: "work",
+    queuePriority: "normal",
     source: "cli",
     channel: "cli",
     chatId: "cli",
@@ -428,7 +430,7 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
             running: snapshot.running.map(taskJson),
             queued: snapshot.queued.map((t) => ({
               ...taskJson(t),
-              queueReason: queueReason(slots, t.priority ?? "normal"),
+              queueReason: queueReason(slots, t.priority),
             })),
             finished: snapshot.finished.map(taskJson),
             last24h: windowMetrics(store),
