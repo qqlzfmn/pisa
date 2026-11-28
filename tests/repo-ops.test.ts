@@ -26,10 +26,16 @@ describe("CI", () => {
     const step = (cmd: string) => new RegExp(`^ +run: ${cmd}$`, "m");
     const install = yml.search(step("bun install --frozen-lockfile"));
     const testRun = yml.search(step("bun test"));
-    const typecheck = yml.search(step("bunx tsc --noEmit"));
+    const typecheck = yml.search(step("bun run typecheck"));
     expect(install).toBeGreaterThanOrEqual(0);
     expect(testRun).toBeGreaterThan(install);
     expect(typecheck).toBeGreaterThan(testRun);
+  });
+
+  test("类型检查用与本地相同的脚本，开未使用检查", () => {
+    // 仓库内自有的 package.json，形状由本测试与 CI 共同约束，按已知形状读取
+    const pkg = JSON.parse(read("package.json")) as { scripts: Record<string, string> };
+    expect(pkg.scripts["typecheck"]).toBe("tsc --noEmit --noUnusedLocals --noUnusedParameters");
   });
 
   test("bun 版本固定，不在运行侧浮动", () => {

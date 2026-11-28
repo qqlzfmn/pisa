@@ -2,12 +2,11 @@ import { describe, expect, test, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as githubModule from "../src/github";
 import {
   formatReply,
   isPullRequest,
   listComments,
-  postComment,
-  postIssueComment,
   postReplyOnce,
   prNumberFromIssueUrl,
   replyMarker,
@@ -174,7 +173,7 @@ describe("formatReply", () => {
   });
 });
 
-describe("listComments / postComment", () => {
+describe("listComments", () => {
   test("拉取的参数与逐行解析", () => {
     const { runner, calls } = scripted(
       apiReply([
@@ -206,24 +205,6 @@ describe("listComments / postComment", () => {
     const broken = listComments(scripted(reply(0, "{not json")).runner, "o/r", "2026-11-17T00:00:00.000Z");
     expect(broken.ok).toBe(false);
     if (!broken.ok) expect(broken.error).toContain("评论解析失败");
-  });
-
-  test("回帖参数", () => {
-    const { runner, calls } = scripted(reply(0));
-    expect(postComment(runner, "o/r", 12, "正文")).toEqual({ ok: true, value: undefined });
-    expect(calls[0]).toEqual(["gh", "pr", "comment", "12", "--repo", "o/r", "--body", "正文"]);
-
-    const failed = postComment(scripted(reply(1, "", "no token")).runner, "o/r", 12, "正文");
-    expect(failed).toEqual({ ok: false, error: "no token" });
-  });
-
-  test("Issue 回帖参数", () => {
-    const { runner, calls } = scripted(reply(0));
-    expect(postIssueComment(runner, "o/r", 20, "正文")).toEqual({ ok: true, value: undefined });
-    expect(calls[0]).toEqual(["gh", "issue", "comment", "20", "--repo", "o/r", "--body", "正文"]);
-
-    const failed = postIssueComment(scripted(reply(1, "", "no token")).runner, "o/r", 20, "正文");
-    expect(failed).toEqual({ ok: false, error: "no token" });
   });
 });
 
@@ -291,6 +272,16 @@ describe("postReplyOnce", () => {
       error: "讨论串检查失败：gh: boom",
     });
     expect(calls).toEqual([listArgs]);
+  });
+
+  test("发帖命令失败返回错误，不抛出", () => {
+    const { runner } = scripted(threadBodies(["普通聊天"]), reply(1, "", "no token"));
+    expect(postReplyOnce(runner, "o/r", 12, "pr", "t_4", "改好了")).toEqual({ ok: false, error: "no token" });
+  });
+
+  test("模块不导出直接发帖入口：回帖只能走 postReplyOnce", () => {
+    expect("postComment" in githubModule).toBe(false);
+    expect("postIssueComment" in githubModule).toBe(false);
   });
 
   test("标记含任务号与用途", () => {
@@ -1288,7 +1279,7 @@ describe("GitDeliverer 更新既有 PR", () => {
   });
 
   test("建 PR 失败时退回 compare 链接，重试成功后回填 pr_url", async () => {
-    const workdir = setup();
+    setup();
     let clock = 1_000_000;
     let createFails = true;
     let created = 0;
