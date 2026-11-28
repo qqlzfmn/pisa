@@ -1,7 +1,10 @@
 import type { EffectRow, Store } from "./store";
 
 /** 需要「先落库再执行」的外部动作 */
-export type OutboxKind = "push" | "pr" | "comment";
+export type OutboxKind = "push" | "pr" | "comment" | "notify";
+
+/** 必须送达的四类生命周期回执；同一任务内按 accepted → failed/done/cancelled 的顺序发 */
+export type NotifyMilestone = "accepted" | "failed" | "done" | "cancelled";
 
 export interface PushPayload {
   taskId: string;
@@ -29,17 +32,29 @@ export interface CommentPayload {
   body: string;
 }
 
+export interface NotifyPayload {
+  taskId: string;
+  chatId: string;
+  milestone: NotifyMilestone;
+  text: string;
+  /** 旧实现把任务号传给通道，收到消息后回复它即可续跑；回执沿用同一行为 */
+  link: boolean;
+}
+
 export interface OutboxPayloads {
   push: PushPayload;
   pr: PrPayload;
   comment: CommentPayload;
+  notify: NotifyPayload;
 }
 
-/** 各类动作返回什么：push 无结果，pr 返回链接，comment 返回是否真的发出 */
+/** 各类动作返回什么：push 无结果，pr 返回链接，comment 返回是否真的发出，notify 是否当场送出 */
 export interface OutboxResults {
   push: null;
   pr: { url: string | null };
   comment: "posted" | "skipped";
+  /** queued：同一任务前一条回执还没送出，留给后台按入队顺序补发 */
+  notify: "sent" | "queued";
 }
 
 export type EffectHandler<K extends OutboxKind> = (payload: OutboxPayloads[K]) => Promise<OutboxResults[K]>;
@@ -70,6 +85,8 @@ export interface EffectQueueDeps {
  */
 export class EffectQueue {
   private readonly handlers = new Map<OutboxKind, (payload: unknown) => Promise<unknown>>();
+  /** 必须按入队顺序执行的 kind：同一任务前一条未完成时，后一条等它 */
+  private readonly serial = new Set<OutboxKind>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private flushing = false;
   /** 正在执行的行：exec 与 flush 撞上同一行时共用一个结果，不重复动作 */
@@ -84,14 +101,16 @@ export class EffectQueue {
     return this.deps.now ? this.deps.now() : Date.now();
   }
 
-  register<K extends OutboxKind>(kind: K, handler: EffectHandler<K>): this {
+  register<K extends OutboxKind>(kind: K, handler: EffectHandler<K>, opts: { ordered?: boolean } = {}): this {
     this.handlers.set(kind, handler as (payload: unknown) => Promise<unknown>);
+    if (opts.ordered) this.serial.add(kind);
     return this;
   }
 
   /**
    * 确保一次外部动作最终发生：先落库，已完成直接返回上次结果，否则立刻执行一次。
    * 执行失败会抛出（调用方据此保留现有分支行为），行留在库里等后台重试。
+   * 有序 kind 的前一条还在排队时，本条只入队，等后台按顺序补发。
    */
   async exec<K extends OutboxKind>(
     kind: K,
@@ -102,6 +121,8 @@ export class EffectQueue {
     const row = this.store.enqueueEffect({ kind, key, taskId, payload: JSON.stringify(payload), at: this.now() });
     if (row.status === "done") return (row.result === null ? null : JSON.parse(row.result)) as OutboxResults[K];
     if (row.status === "failed") throw new Error(`effect ${kind}:${key} 已终止：${row.lastError ?? ""}`);
+    // 有序 kind（回执）被前一条挡住：本条已入队，后台 flush 会按顺序补发
+    if (this.isBlocked(row)) return "queued" as OutboxResults[K];
     return (await this.dispatch(kind, row)) as OutboxResults[K];
   }
 
@@ -155,6 +176,15 @@ export class EffectQueue {
     const task = this.run(kind, row).finally(() => this.inFlight.delete(id));
     this.inFlight.set(id, task);
     return task;
+  }
+
+  /** 有序 kind 的行前面还有同任务未完成的行时，本条留给后台按入队顺序补发 */
+  private isBlocked(row: EffectRow): boolean {
+    return (
+      this.serial.has(row.kind as OutboxKind) &&
+      row.taskId !== null &&
+      this.store.earlierPendingEffect(row.kind, row.taskId, row.key)
+    );
   }
 
   private async run(kind: OutboxKind, row: EffectRow): Promise<unknown> {

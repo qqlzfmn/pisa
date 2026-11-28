@@ -101,6 +101,7 @@ Worker 在独立 git worktree 里跑 agent。扩展按任务的运行能力清�
 
 - `/pisa verbose on` 打开过程消息，`/pisa verbose off` 关闭
 - 启动默认值在 `pisa.config.json` 的 `notifications.progress`（默认 `false`）
+- 接单、完成/失败、取消这四类回执进 outbox：发送失败按 2s→60s 退避补发，重启后补发没送达的那条，同一个里程碑只送一次
 
 ## 任务卡住了怎么办
 

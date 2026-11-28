@@ -130,6 +130,15 @@ export interface EffectRow {
   updatedAt: number;
 }
 
+/** 入队一条外部动作的输入；与状态同一次提交时，事务内的调用方直接复用这份数据 */
+export interface EffectEnqueue {
+  kind: string;
+  key: string;
+  taskId: string | null;
+  payload: string;
+  at: number;
+}
+
 interface EffectDbRow {
   kind: string;
   key: string;
@@ -433,14 +442,19 @@ export class Store {
   }
 
   /** 入队一条外部动作；键已存在时原样返回已有行，由调用方决定是否执行 */
-  enqueueEffect(input: { kind: string; key: string; taskId: string | null; payload: string; at: number }): EffectRow {
+  enqueueEffect(input: EffectEnqueue): EffectRow {
+    this.insertEffect(input);
+    const row = this.effectRow(input.kind, input.key);
+    if (!row) throw new Error(`effect 入队失败：${input.kind}:${input.key}`);
+    return row;
+  }
+
+  /** 只写行；与状态同一次提交的调用方在自己的事务里调用 */
+  private insertEffect(input: EffectEnqueue): void {
     this.db.run(
       "INSERT OR IGNORE INTO effects(kind, key, task_id, payload, status, next_at, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)",
       [input.kind, input.key, input.taskId, input.payload, input.at, input.at, input.at],
     );
-    const row = this.effectRow(input.kind, input.key);
-    if (!row) throw new Error(`effect 入队失败：${input.kind}:${input.key}`);
-    return row;
   }
 
   effectRow(kind: string, key: string): EffectRow | null {
@@ -448,13 +462,41 @@ export class Store {
     return row ? toEffect(row) : null;
   }
 
-  /** 到期且未完成的 outbox 行，按到期时间排序 */
+  /**
+   * 同一任务、同一 kind 里更早入队且仍未完成的行。
+   * 生命周期回执据此按入队顺序送达：前一条还在重试时，后一条不能插队。
+   */
+  earlierPendingEffect(kind: string, taskId: string, key: string): boolean {
+    const row = this.db
+      .query(
+        `SELECT 1 FROM effects AS prior, effects AS target
+          WHERE target.kind = ? AND target.key = ?
+            AND prior.kind = target.kind AND prior.task_id = target.task_id
+            AND prior.status = 'pending' AND prior.rowid < target.rowid
+          LIMIT 1`,
+      )
+      .get(kind, key);
+    return row !== null;
+  }
+
+  /**
+   * 到期且未完成的 outbox 行，按到期时间排序；同一毫秒入队的按 rowid 保持入队顺序。
+   * 同一任务、同一 kind 里还有更早入队的 pending 行时，这一行这轮不取：
+   * 按入队顺序执行由选取条件保证，不会因为退避时间不同而插队占满一批。
+   */
   dueEffects(at: number, kinds: string[], limit = 20): EffectRow[] {
     if (kinds.length === 0) return [];
     const marks = kinds.map(() => "?").join(", ");
     const rows = this.db
       .query(
-        `SELECT * FROM effects WHERE status = 'pending' AND next_at <= ? AND kind IN (${marks}) ORDER BY next_at, created_at LIMIT ?`,
+        `SELECT * FROM effects AS cur
+          WHERE cur.status = 'pending' AND cur.next_at <= ? AND cur.kind IN (${marks})
+            AND NOT EXISTS (
+              SELECT 1 FROM effects AS prior
+               WHERE prior.kind = cur.kind AND prior.task_id = cur.task_id
+                 AND prior.status = 'pending' AND prior.rowid < cur.rowid
+            )
+          ORDER BY cur.next_at, cur.rowid LIMIT ?`,
       )
       .all(at, ...kinds, limit) as EffectDbRow[];
     return rows.map(toEffect);
@@ -483,9 +525,9 @@ export class Store {
     return this.effectRow(kind, key);
   }
 
-  /** 任务终止：它未完成的外部动作不再重试 */
+  /** 任务终止：它未完成的外部动作不再重试；生命周期回执不删，任务结束反而必须送达 */
   dropPendingEffects(taskId: string): number {
-    return this.db.run("DELETE FROM effects WHERE task_id = ? AND status = 'pending'", [taskId]).changes;
+    return this.db.run("DELETE FROM effects WHERE task_id = ? AND status = 'pending' AND kind <> 'notify'", [taskId]).changes;
   }
 
   /** 跨重启的单值状态（心跳、轮询游标）；调用方自己约定 key */
@@ -522,8 +564,9 @@ export class Store {
    * 触发器的唯一落库口：新触发建任务；同一条消息的新版本挂到原任务上。
    *
    * 整个判断在一个事务里，所以重复投递和并发投递都只会有一个任务。
+   * notice 与任务同一次提交：接单回执不会因「任务已落库、消息未发出」而丢。
    */
-  createTaskFromTrigger(trigger: Trigger, task: Task): TriggerClaim {
+  createTaskFromTrigger(trigger: Trigger, task: Task, notice?: EffectEnqueue): TriggerClaim {
     const claim: TriggerClaim = { taskId: task.id, created: false, edited: false, promptUpdated: false };
     this.db.transaction(() => {
       const prior = this.triggerByMessage(trigger.threadKey, trigger.messageKey);
@@ -537,6 +580,7 @@ export class Store {
       }
       this.insertTrigger(trigger, "task", task.id);
       this.insertTask(task);
+      if (notice) this.insertEffect(notice);
       claim.created = true;
       claim.taskId = task.id;
     })();
@@ -728,6 +772,27 @@ export class Store {
 
   /** 唯一的状态写入入口；非法跃迁返回 false */
   transition(id: string, to: TaskStatus, patch: Partial<Omit<Task, "id" | "status">> = {}): boolean {
+    return this.writeTransition(id, to, patch);
+  }
+
+  /**
+   * 状态与生命周期回执同一次提交：落库成功即保证回执已入队，
+   * 进程在发送前被杀，重启后的 flush 仍会补发。
+   */
+  transitionAndNotice(
+    id: string,
+    to: TaskStatus,
+    patch: Partial<Omit<Task, "id" | "status">>,
+    notice: EffectEnqueue,
+  ): boolean {
+    return this.db.transaction(() => {
+      if (!this.writeTransition(id, to, patch)) return false;
+      this.insertEffect(notice);
+      return true;
+    })();
+  }
+
+  private writeTransition(id: string, to: TaskStatus, patch: Partial<Omit<Task, "id" | "status">>): boolean {
     const cur = this.get(id);
     if (!cur) return false;
     if (!canTransition(cur.status, to)) return false;

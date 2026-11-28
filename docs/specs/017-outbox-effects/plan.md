@@ -64,7 +64,19 @@ CREATE INDEX IF NOT EXISTS idx_effects_due ON effects(status, next_at);
 
 ## D6 测试
 
-- `tests/effects.test.ts`：键去重、退避序列、终止阈值、重启重放、`cancelTask`、`start/stop`
+- `tests/effects.test.ts`：键去重、退避序列、终止阈值、重启重放、`cancelTask`、`start/stop`、有序 kind 不插队
 - `tests/github-comments.test.ts`：既有回帖测试改用队列后仍只发一次；新增 gh 失败 → 任务 succeeded + 队列 pending → 恢复后 flush 补发并写账本
+- `tests/router.test.ts`：生命周期回执三类验收（429 后恰好一条、重启补发且同键不重复、过程消息不入队）
+- `tests/telegram.test.ts`：429 冷却期抛错而不是静默返回
 - 6 处直接调 `deliverer.deliver` 的测试补一个队列参数（`new EffectQueue(new Store(":memory:"))` + 注册 handler）
 - `docs/architecture.md` 更新模块表、交付/收尾步骤、落盘表
+
+## D7 生命周期回执也走 outbox（kind `notify`）
+
+「接单 / 失败 / 完成 / 取消」是必须说的四类消息，丢了人只能自己刷状态，也分不清「没完成」和「完成了没通知」。它们与推送、回帖共用 outbox，但语义有三处不同：
+
+- **键**：`<taskId>:<milestone>`。同一里程碑只送一次；重复投递与重启重放都命中同一行。
+- **落库时机**：回执行与任务行/状态同一次提交。接单走 `createTaskFromTrigger(trigger, task, notice)` 的事务；终态走 `transitionAndNotice(id, to, patch, notice)`。否则「状态已落库、消息未发出」的窗口里进程被杀就永久丢消息。
+- **顺序与保留**：`register("notify", handler, { ordered: true })`，同一任务前一条还在退避时后一条只入队不插队；`cancelTask` 的 DELETE 排除 `notify`，任务终止时回执反而必须送出。
+
+通道侧配套：`TelegramChannel.send` 在 429 冷却期抛错（此前返回空回执，调用方以为已送达）。过程消息仍走 `reply` 直发，不进队列。

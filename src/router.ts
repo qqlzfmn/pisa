@@ -13,11 +13,18 @@ import {
 } from "./config";
 import type { ChannelAdapter, IncomingMessage, Task, TaskPriority, TaskStatus, WorkerResult } from "./types";
 import { executorState as readExecutorState, setExecutorPaused as writeExecutorPaused, type ExecutorState } from "./executor";
-import type { EffectRow, Store } from "./store";
+import type { EffectEnqueue, EffectRow, Store } from "./store";
 import { workerEnv, type WorkerRunner } from "./worker";
 import { resolveCapabilities } from "./capabilities";
 import type { Deliverer } from "./deliver";
-import { EffectQueue, type CommentPayload, type PrPayload, type PushPayload } from "./effects";
+import {
+  EffectQueue,
+  type CommentPayload,
+  type NotifyMilestone,
+  type NotifyPayload,
+  type PrPayload,
+  type PushPayload,
+} from "./effects";
 import { createWorktree, currentBranch, deleteBranch, isGitRepo, listWorktrees, localBranches, remoteBranches, remoteUrl, removeWorktree, sh } from "./git";
 import {
   defaultRunner,
@@ -153,7 +160,37 @@ export class Router {
         this.bookPr(p.taskId, p.repo, res.url);
         return res;
       })
-      .register("comment", (p) => this.commentEffect(p));
+      .register("comment", (p) => this.commentEffect(p))
+      .register("notify", (p) => this.notifyEffect(p), { ordered: true });
+  }
+
+  /** 生命周期回执：通道确认收下才算完成；429/网络错误留行退避重试 */
+  private async notifyEffect(p: NotifyPayload): Promise<"sent"> {
+    const receipt = await this.deps.channel.send(p.chatId, p.text);
+    if (p.link && receipt && "messageId" in receipt && receipt.messageId) {
+      this.deps.store.linkMessage(p.chatId, receipt.messageId, p.taskId);
+    }
+    return "sent";
+  }
+
+  /** 四类必须送达的回执：键固定为 `<任务号>:<里程碑>`，同一任务同一里程碑只送一次 */
+  private notice(chatId: string, taskId: string, milestone: NotifyMilestone, text: string, link = false): EffectEnqueue {
+    return {
+      kind: "notify",
+      key: `${taskId}:${milestone}`,
+      taskId,
+      payload: JSON.stringify({ taskId, chatId, milestone, text, link } satisfies NotifyPayload),
+      at: this.now(),
+    };
+  }
+
+  /** 落库后立即尝试送出一次；没送到只记日志，行留在 outbox 由后台按顺序重试 */
+  private async deliverNotice(n: EffectEnqueue): Promise<void> {
+    try {
+      await this.effects.exec("notify", n.key, n.taskId, JSON.parse(n.payload) as NotifyPayload);
+    } catch (err) {
+      console.error(`[pisa] 回执 ${n.key} 未送达，已入队重试：${(err as Error).message.slice(0, 200)}`);
+    }
   }
 
   /** 交付拿到 PR 链接：账本记 PR 并回填 pr_url；effect 与无改动时认领的路径共用 */
@@ -677,13 +714,15 @@ export class Router {
     // 事件账本：占位排在鉴权与正文校验之后、任务落库之前，被拒的投递不能占住 eventId。
     // 去重由 triggers 决定，这里不按返回值拦截：同一 eventId 的编辑要能继续进入触发器路径。
     store.claimEvent(msg.eventId, task.id);
-    const claim = store.createTaskFromTrigger(trigger, task);
+    // 接单回执与任务同一次提交：进程在发送前被杀，重启后由 outbox 补发
+    const accepted = this.notice(msg.chatId, task.id, "accepted", `已接单 · ${task.id}\n仓库：${repo.alias}\n排队中。`);
+    const claim = store.createTaskFromTrigger(trigger, task, accepted);
     if (!claim.created) {
       if (claim.promptUpdated) await this.reply(msg.chatId, `任务 ${claim.taskId} 还没开跑，已按最新版本更新需求。`);
       else if (claim.edited) await this.reply(msg.chatId, `任务 ${claim.taskId} 已在执行，这次修改只做了留痕。`);
       return;
     }
-    await this.reply(msg.chatId, `已接单 · ${task.id}\n仓库：${repo.alias}\n排队中。`);
+    await this.deliverNotice(accepted);
   }
 
   /** 待确认任务按人与会话隔离，避免群里互相确认别人的任务 */
@@ -1399,8 +1438,9 @@ export class Router {
     if (store.isCancelRequested(task.id) || result.error === "任务已取消") {
       cleanup();
       this.effects.cancelTask(task.id);
-      store.transition(task.id, "cancelled", { endedAt: this.now() });
-      await this.reply(task.chatId, `已取消 · ${task.id}`);
+      const notice = this.notice(task.chatId, task.id, "cancelled", `已取消 · ${task.id}`);
+      store.transitionAndNotice(task.id, "cancelled", { endedAt: this.now() }, notice);
+      await this.deliverNotice(notice);
       return;
     }
 
@@ -1408,16 +1448,25 @@ export class Router {
       log.write("failed", result.error ?? "");
       cleanup();
       this.effects.cancelTask(task.id);
-      store.transition(task.id, "failed", { error: result.error ?? "未知错误", endedAt: this.now() });
-      await this.reply(task.chatId, `失败 · ${task.id}\n${(result.error ?? "").slice(0, 800)}`, task.id);
+      const error = result.error ?? "未知错误";
+      const notice = this.notice(task.chatId, task.id, "failed", `失败 · ${task.id}\n${error.slice(0, 800)}`, true);
+      store.transitionAndNotice(task.id, "failed", { error, endedAt: this.now() }, notice);
+      await this.deliverNotice(notice);
       return;
     }
 
-    store.transition(task.id, "succeeded", { summary: result.summary, endedAt: this.now() });
+    const done = this.notice(
+      task.chatId,
+      task.id,
+      "done",
+      `✅ ${task.id} 评审完成\n\n${result.summary.slice(0, 1200)}`,
+      true,
+    );
+    store.transitionAndNotice(task.id, "succeeded", { summary: result.summary, endedAt: this.now() }, done);
     cleanup();
     log.write("done", "review");
     await this.replyToSource(task, result.summary, log);
-    await this.reply(task.chatId, `✅ ${task.id} 评审完成\n\n${result.summary.slice(0, 1200)}`, task.id);
+    await this.deliverNotice(done);
   }
 
   private async runTask(task: Task): Promise<void> {
@@ -1429,8 +1478,10 @@ export class Router {
     const branch = task.branch ?? `pisa/${task.id}`;
     const repo = repoByAlias(cfg, task.repo);
     if (!repo) {
-      store.transition(task.id, "failed", { error: `仓库未配置：${task.repo}`, endedAt: this.now() });
-      await this.reply(task.chatId, `失败 · ${task.id}：仓库未配置`);
+      const error = `仓库未配置：${task.repo}`;
+      const notice = this.notice(task.chatId, task.id, "failed", `失败 · ${task.id}：仓库未配置`);
+      store.transitionAndNotice(task.id, "failed", { error, endedAt: this.now() }, notice);
+      await this.deliverNotice(notice);
       return;
     }
 
@@ -1452,8 +1503,9 @@ export class Router {
         const reason = occupied ? `分支 ${branch} 已被其它工作副本占用` : `创建工作副本失败（分支 ${branch}）`;
         const error = `${reason}：${wt.err || wt.out}`;
         log.write("worktree", error);
-        store.transition(task.id, "failed", { error, endedAt: this.now() });
-        await this.reply(task.chatId, `失败 · ${task.id}\n${error.slice(0, 800)}`);
+        const notice = this.notice(task.chatId, task.id, "failed", `失败 · ${task.id}\n${error.slice(0, 800)}`);
+        store.transitionAndNotice(task.id, "failed", { error, endedAt: this.now() }, notice);
+        await this.deliverNotice(notice);
         return;
       }
     }
@@ -1499,8 +1551,9 @@ export class Router {
       this.dropWorktree(repo.path, task, workdir);
       this.cleanupBranch(repo.path, task, branch);
       this.effects.cancelTask(task.id);
-      store.transition(task.id, "cancelled", { endedAt: this.now() });
-      await this.reply(task.chatId, `已取消 · ${task.id}`);
+      const notice = this.notice(task.chatId, task.id, "cancelled", `已取消 · ${task.id}`);
+      store.transitionAndNotice(task.id, "cancelled", { endedAt: this.now() }, notice);
+      await this.deliverNotice(notice);
       return;
     }
 
@@ -1509,8 +1562,10 @@ export class Router {
       this.dropWorktree(repo.path, task, workdir);
       this.cleanupBranch(repo.path, task, branch);
       this.effects.cancelTask(task.id);
-      store.transition(task.id, "failed", { error: result.error ?? "未知错误", endedAt: this.now() });
-      await this.reply(task.chatId, `失败 · ${task.id}\n${(result.error ?? "").slice(0, 800)}`, task.id);
+      const error = result.error ?? "未知错误";
+      const notice = this.notice(task.chatId, task.id, "failed", `失败 · ${task.id}\n${error.slice(0, 800)}`, true);
+      store.transitionAndNotice(task.id, "failed", { error, endedAt: this.now() }, notice);
+      await this.deliverNotice(notice);
       return;
     }
 
@@ -1522,8 +1577,10 @@ export class Router {
       this.dropWorktree(repo.path, task, workdir);
       this.cleanupBranch(repo.path, task, branch);
       this.effects.cancelTask(task.id);
-      store.transition(task.id, "failed", { error: (err as Error).message, endedAt: this.now() });
-      await this.reply(task.chatId, `失败 · ${task.id}\n${(err as Error).message.slice(0, 800)}`);
+      const message = (err as Error).message;
+      const notice = this.notice(task.chatId, task.id, "failed", `失败 · ${task.id}\n${message.slice(0, 800)}`);
+      store.transitionAndNotice(task.id, "failed", { error: message, endedAt: this.now() }, notice);
+      await this.deliverNotice(notice);
       return;
     }
 
@@ -1531,16 +1588,7 @@ export class Router {
     // 无改动时按分支认领到的 PR 不经过 effect，这里补记
     if (!task.prUrl) this.bookPr(task.id, repo.alias, delivery.prUrl ?? null);
 
-    store.transition(task.id, "succeeded", {
-      summary: result.summary,
-      branch: delivery.branch ?? branch,
-      prUrl: delivery.prUrl ?? null,
-      endedAt: this.now(),
-    });
-    this.dropWorktree(repo.path, task, workdir);
-    log.write("done", `files=${delivery.files.length} pushed=${delivery.pushed}`);
-    await this.replyToSource(task, result.summary, log);
-
+    // 完成回执与状态同一次提交：进程在送达前被杀，重启后仍会补发
     const fresh = store.get(task.id);
     const lines = [`✅ ${task.id} 完成`, result.summary.slice(0, 1200)];
     if (delivery.files.length) lines.push(`改动 ${delivery.files.length} 个文件：${delivery.files.slice(0, 8).join(", ")}`);
@@ -1550,6 +1598,21 @@ export class Router {
     if (delivery.branch) lines.push(`分支：${delivery.branch}`);
     if (delivery.prUrl) lines.push(`链接：${delivery.prUrl}`);
     if (fresh?.sessionId) lines.push(`会话：${fresh.sessionId.slice(0, 8)}`);
-    await this.reply(task.chatId, lines.join("\n\n"), task.id);
+    const done = this.notice(task.chatId, task.id, "done", lines.join("\n\n"), true);
+    store.transitionAndNotice(
+      task.id,
+      "succeeded",
+      {
+        summary: result.summary,
+        branch: delivery.branch ?? branch,
+        prUrl: delivery.prUrl ?? null,
+        endedAt: this.now(),
+      },
+      done,
+    );
+    this.dropWorktree(repo.path, task, workdir);
+    log.write("done", `files=${delivery.files.length} pushed=${delivery.pushed}`);
+    await this.replyToSource(task, result.summary, log);
+    await this.deliverNotice(done);
   }
 }

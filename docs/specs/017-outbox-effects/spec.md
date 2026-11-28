@@ -52,6 +52,11 @@
 | FR-010 | 任务失败或取消时丢弃它未完成的 effect，避免对已删除工作副本重试 |
 | FR-011 | 回帖失败不改变任务终态：任务按现状成功，effect 留在队列，日志注明入队重试 |
 | FR-012 | 建 PR 失败回退 `compare` 链接的既有行为不变：任务成功，effect 继续重试；成功后回填 `pr_url` |
+| FR-013 | 新增 `notify` kind 承载四类生命周期回执：`accepted`/`failed`/`done`/`cancelled`；`key = <taskId>:<milestone>`，`payload` 含 `chatId`、`milestone`、`text`、`link` |
+| FR-014 | 回执行与任务落库同一次提交：接单走 `createTaskFromTrigger` 的事务，终态走 `transitionAndNotice`；进程在发送前被杀，重启后由 `flush` 补发 |
+| FR-015 | 同一 `(kind, key)` 至多送达一次；`notify` 是唯一按入队顺序执行的 kind，前一条未完成时后一条只入队不插队。`cancelTask` 不删 `notify` 行：任务终止时回执反而必须送达 |
+| FR-016 | 通道在 429 冷却期必须抛错而不是返回成功：没送达等于没送到，交给 outbox 退避重试（`TelegramChannel.send`） |
+| FR-017 | 过程消息（`notifications.progress`）不经 outbox，消息条数与改动前一致；只有四类回执入队 |
 
 ## 5. 非目标
 
@@ -65,5 +70,8 @@
 2. 处理器失败后行仍在，`attempts=1`、`next_at = now+2000`；后续退避为 2/4/8/16/32/60/60…
 3. 新建 `EffectQueue`（模拟重启）、同一数据库，`flush` 能继续执行 pending 行
 4. gh 故障时任务仍然 `succeeded`，effect 留在队列；恢复后 `flush` 补发回帖并写账本
-5. 任务失败或取消后，它的未完成 effect 不再被执行
-6. `bun test` 与 `bunx tsc --noEmit` 通过
+5. 任务失败或取消后，它的未完成 effect 不再被执行（回执行除外）
+6. 回执首轮 429、次轮成功：最终恰好一条消息，`notify` 行 `done`
+7. 状态落库后、发送前杀进程：重启后补发一次，同一 key 挡住重复投递
+8. `notifications.progress=true` 时过程消息不进队列，总消息条数与改动前相同
+9. `bun test` 与 `bunx tsc --noEmit` 通过

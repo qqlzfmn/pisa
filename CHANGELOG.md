@@ -23,6 +23,7 @@
 
 ### 修复
 
+- 生命周期回执不再丢失：「接单 / 失败 / 完成 / 取消」四类消息进 outbox（kind `notify`，key `<taskId>:<milestone>`），与任务落库同一次提交，发送失败按退避补发、重启后补发未送达的那条，同一里程碑只送一次且同一任务按入队顺序送达；过程消息（`notifications.progress`）不入队，消息条数不变。Telegram 适配器在 429 冷却期不再静默返回空回执，而是抛错交给队列重试（`src/effects.ts`、`src/store.ts`、`src/router.ts`、`src/channels/telegram.ts`、`tests/router.test.ts`、`tests/telegram.test.ts`、`tests/effects.test.ts`、`docs/specs/017-outbox-effects/`）
 - 会话 id 不再依赖过程消息开关落库：`notifications.progress` 默认关闭时 Router 仍轮询进度文件写入 `session_id`，Worker 结束时再补读一次最后一行；默认配置下崩溃的中断任务现在能判为 `paused` 并用 `/pisa resume` 续跑，开关只控制转发（`src/router.ts`、`tests/router.test.ts`、`docs/specs/005-crash-resume/`）
 - 恢复前重校验：`/pisa resume` 按任务记录的来源与原发起人用当前策略重判，并重跑白名单与仓库检查；降权、名单外或来源关闭时拒绝恢复并回 `旧版本 → 当前版本`（此前被降权的用户仍能拉起中断任务）
 - 探针告警跨重启幂等：失败签名与触发时间写入 `meta` 的 `probe:<jobId>`，`eventId` 由签名与冷却窗口推导；崩溃循环重启不再为同一故障重复开单、重复提 PR

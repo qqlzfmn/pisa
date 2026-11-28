@@ -143,6 +143,39 @@ describe("EffectQueue", () => {
     }
   });
 
+  test("有序 kind 按入队顺序执行：前一条未送出时后一条等它", async () => {
+    const store = new Store(":memory:");
+    let clock = 1_000;
+    const queue = new EffectQueue(store, { now: () => clock, onError: () => {} });
+    const sent: string[] = [];
+    let failNext = true;
+    queue.register(
+      "notify",
+      async (p) => {
+        if (failNext) {
+          failNext = false;
+          throw new Error("429");
+        }
+        sent.push(p.milestone);
+        return "sent";
+      },
+      { ordered: true },
+    );
+    const note = (milestone: "accepted" | "done") => ({ taskId: "t1", chatId: "c", milestone, text: milestone, link: false });
+
+    await expect(queue.exec("notify", "t1:accepted", "t1", note("accepted"))).rejects.toThrow("429");
+    // 前一条还在退避：后一条只入队，不插队
+    expect(await queue.exec("notify", "t1:done", "t1", note("done"))).toBe("queued");
+    expect(sent).toEqual([]);
+
+    clock += 2000;
+    await queue.flush();
+    expect(sent).toEqual(["accepted"]);
+    await queue.flush();
+    expect(sent).toEqual(["accepted", "done"]);
+    store.close();
+  });
+
   test("cancelTask 丢弃未完成的行，已完成的行保留", async () => {
     const store = new Store(":memory:");
     const queue = new EffectQueue(store, { now: () => 1_000 });

@@ -6,6 +6,7 @@ import { Store } from "../src/store";
 import { Router, formatDuration } from "../src/router";
 import { formatStatusBoard } from "../src/status";
 import { GitDeliverer } from "../src/deliver";
+import { EffectQueue } from "../src/effects";
 import { parseCommand, taskGuard, type Config } from "../src/config";
 import type { ChannelAdapter, IncomingMessage, Task, WorkerResult } from "../src/types";
 import type { WorkerRunner } from "../src/worker";
@@ -14,9 +15,15 @@ import { sh, changedFiles, createWorktree } from "../src/git";
 class FakeChannel implements ChannelAdapter {
   name = "fake";
   sent: Array<{ chatId: string; text: string }> = [];
+  /** 还能失败几次：模拟 Telegram 429/断网，失败的那次不算送达 */
+  failures = 0;
   async start(): Promise<void> {}
   private seq = 0;
   async send(chatId: string, text: string): Promise<{ messageId: string }> {
+    if (this.failures > 0) {
+      this.failures -= 1;
+      throw new Error("Telegram sendMessage: Too Many Requests: retry after 5");
+    }
     this.sent.push({ chatId, text });
     this.seq += 1;
     return { messageId: String(this.seq) };
@@ -144,8 +151,8 @@ describe("Router", () => {
     rmSync(stateDir, { recursive: true, force: true });
   });
 
-  function build(worker: WorkerRunner, now?: () => number) {
-    return new Router({ cfg, store, worker, deliverer: new GitDeliverer(cfg), channel, now });
+  function build(worker: WorkerRunner, now?: () => number, effects?: EffectQueue) {
+    return new Router({ cfg, store, worker, deliverer: new GitDeliverer(cfg), channel, now, effects });
   }
 
   /** 直接落一条任务，用于构造续跑/占用场景 */
@@ -1131,6 +1138,111 @@ describe("Router", () => {
     expect(await router.drainOnce()).toBe(false);
     expect(store.get(task.id)?.status).toBe("queued");
     expect(existsSync(join(stateDir, "worktrees", task.id))).toBe(false);
+  });
+
+  describe("生命周期回执", () => {
+    test("① 首轮 429、次轮成功：恰好一条消息，effects 行 done", async () => {
+      let now = 1_000_000;
+      const effects = new EffectQueue(store, { now: () => now, onError: () => {} });
+      const router = build(okWorker, () => now, effects);
+      channel.failures = 1;
+
+      await router.handle(msg("/pisa 修复登录超时"));
+      const task = store.recentTasks()[0]!;
+
+      // 首轮没送到：消息没进通道，行留在库里等退避
+      expect(channel.sent.some((s) => s.text.includes("已接单"))).toBe(false);
+      expect(store.effectRow("notify", `${task.id}:accepted`)).toMatchObject({ status: "pending", attempts: 1 });
+
+      now += 2000;
+      await effects.flush();
+      await effects.flush();
+
+      expect(channel.sent.filter((s) => s.text.includes("已接单"))).toHaveLength(1);
+      expect(store.effectRow("notify", `${task.id}:accepted`)?.status).toBe("done");
+    });
+
+    test("② 状态落库后回执未送达：重启补发一次，同键挡住重复投递", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "pisa-notify-"));
+      const dbPath = join(dir, "pisa.db");
+      let now = 1_000_000;
+      try {
+        // 第一个进程：任务与接单回执同一次提交，发送时进程没了（消息没出去）
+        const beforeDb = new Store(dbPath);
+        const beforeQueue = new EffectQueue(beforeDb, { now: () => now, onError: () => {} });
+        const before = new Router({
+          cfg,
+          store: beforeDb,
+          worker: okWorker,
+          deliverer: new GitDeliverer(cfg),
+          channel,
+          effects: beforeQueue,
+          now: () => now,
+        });
+        channel.failures = 1;
+        await before.handle(msg("/pisa 进程被杀"));
+        const id = beforeDb.recentTasks()[0]!.id;
+        expect(beforeDb.effectRow("notify", `${id}:accepted`)?.status).toBe("pending");
+        beforeDb.close();
+
+        // 第二个进程：同一份库，未送出的回执由启动后的 flush 补发
+        now += 2000;
+        const afterDb = new Store(dbPath);
+        const afterQueue = new EffectQueue(afterDb, { now: () => now, onError: () => {} });
+        // 第二个进程按同一份库重建 Router，handler 注册进 afterQueue
+        new Router({
+          cfg,
+          store: afterDb,
+          worker: okWorker,
+          deliverer: new GitDeliverer(cfg),
+          channel,
+          effects: afterQueue,
+          now: () => now,
+        });
+        await afterQueue.flush();
+        await afterQueue.flush();
+
+        expect(channel.sent.filter((s) => s.text.includes("已接单"))).toHaveLength(1);
+        expect(afterDb.effectRow("notify", `${id}:accepted`)?.status).toBe("done");
+        // 同一 key 的重复投递不再发一次，直接拿到首次结果
+        await afterQueue.exec("notify", `${id}:accepted`, id, {
+          taskId: id,
+          chatId: "c1",
+          milestone: "accepted",
+          text: "已接单 · 重复投递",
+          link: false,
+        });
+        expect(channel.sent.filter((s) => s.text.includes("已接单"))).toHaveLength(1);
+        afterDb.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test("③ 过程消息不进队列，消息条数与不开时相同", async () => {
+      const off = build(okWorker);
+      await off.handle(msg("/pisa 第一件事"));
+      const offId = store.recentTasks()[0]!.id;
+      await off.drainOnce();
+
+      cfg = { ...cfg, notifications: { progress: true } };
+      const on = build(okWorker);
+      await on.handle(msg("/pisa 第二件事"));
+      const onId = store.recentTasks()[0]!.id;
+      await on.drainOnce();
+
+      const count = (id: string) => channel.sent.filter((s) => s.text.includes(id)).length;
+      const keys = (id: string) =>
+        (
+          store.db.query("SELECT key FROM effects WHERE kind = 'notify' AND task_id = ? ORDER BY rowid").all(id) as Array<{
+            key: string;
+          }>
+        ).map((r) => r.key);
+
+      expect(count(onId)).toBe(count(offId));
+      expect(keys(offId)).toEqual([`${offId}:accepted`, `${offId}:done`]);
+      expect(keys(onId)).toEqual([`${onId}:accepted`, `${onId}:done`]);
+    });
   });
 
   describe("命令误触防护", () => {
