@@ -188,13 +188,13 @@ function listThreadBodies(runner: Runner, repo: string, n: number): GhResult<str
   return { ok: true, value: bodies };
 }
 
-export function postComment(runner: Runner, repo: string, pr: number, body: string): GhResult {
+function postComment(runner: Runner, repo: string, pr: number, body: string): GhResult {
   const res = runner(["gh", "pr", "comment", String(pr), "--repo", repo, "--body", body]);
   if (res.code !== 0) return { ok: false, error: res.err || res.out || `gh 退出码 ${res.code}` };
   return { ok: true, value: undefined };
 }
 
-export function postIssueComment(runner: Runner, repo: string, issue: number, body: string): GhResult {
+function postIssueComment(runner: Runner, repo: string, issue: number, body: string): GhResult {
   const res = runner(["gh", "issue", "comment", String(issue), "--repo", repo, "--body", body]);
   if (res.code !== 0) return { ok: false, error: res.err || res.out || `gh 退出码 ${res.code}` };
   return { ok: true, value: undefined };

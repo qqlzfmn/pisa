@@ -13,6 +13,7 @@ export class CliChannel implements ChannelAdapter {
     process.stdin.setEncoding("utf8");
     let buf = "";
     process.stdin.on("data", (chunk: string) => {
+      if (this.stopped) return;
       buf += chunk;
       const lines = buf.split("\n");
       buf = lines.pop() ?? "";
