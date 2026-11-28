@@ -5,6 +5,7 @@ type Handler = (m: IncomingMessage) => Promise<void> | void;
 /** 本地通道：stdin 一行一条消息，stdout 打回执 */
 export class CliChannel implements ChannelAdapter {
   name = "cli";
+  /** stop() 之后不再投递；同一块数据里排在停止之后的行同样丢弃 */
   private stopped = false;
 
   constructor(private userId = process.env.USER ?? "local") {}
@@ -17,6 +18,7 @@ export class CliChannel implements ChannelAdapter {
       const lines = buf.split("\n");
       buf = lines.pop() ?? "";
       for (const line of lines) {
+        if (this.stopped) break;
         const text = line.trim();
         if (!text) continue;
         void onMessage({
@@ -42,5 +44,6 @@ export class CliChannel implements ChannelAdapter {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    process.stdin.pause();
   }
 }

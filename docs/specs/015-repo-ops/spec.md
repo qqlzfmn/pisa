@@ -84,7 +84,7 @@
 
 ## 5. 验收
 
-1. `.github/workflows/ci.yml` 存在，触发条件含 push 与 pull_request，步骤含 `bun install --frozen-lockfile`、`bun test`、`bunx tsc --noEmit`
+1. `.github/workflows/ci.yml` 存在，触发条件含 push 与 pull_request，步骤含 `bun install --frozen-lockfile`、`bun test`、`bun run typecheck`（与本地同一份脚本，含 `noUnusedLocals`/`noUnusedParameters`）
 2. `.github/ISSUE_TEMPLATE/` 下有 bug、feature 两个表单与 `config.yml`（关闭空白 Issue）
 3. `.github/pull_request_template.md` 同时出现「回滚」与两条验证命令
 4. `CONTRIBUTING.md` 出现 `bun test`、`bunx tsc --noEmit`、规格流程与 Conventional Commits

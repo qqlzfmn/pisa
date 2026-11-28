@@ -115,10 +115,6 @@ function confirmed(): RequestInit {
   return { method: "POST", body: JSON.stringify({ confirm: true }) };
 }
 
-function boolField(body: Record<string, unknown>, key: string): boolean {
-  return body[key] === true;
-}
-
 interface ParsedArgs {
   positional: string[];
   flags: Map<string, string | true>;

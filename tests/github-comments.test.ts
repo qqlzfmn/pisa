@@ -1288,7 +1288,7 @@ describe("GitDeliverer 更新既有 PR", () => {
   });
 
   test("建 PR 失败时退回 compare 链接，重试成功后回填 pr_url", async () => {
-    const workdir = setup();
+    setup();
     let clock = 1_000_000;
     let createFails = true;
     let created = 0;
