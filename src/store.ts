@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { prNumberFromIssueUrl } from "./github";
 import { makeTrigger, type Trigger, type TriggerRecord } from "./trigger";
 import type { Effect, EffectKind, Task, TaskStatus } from "./types";
+import type { BlockedCommandEvent, TaskCapability } from "./types";
 import { canTransition } from "./types";
 
 /** 终态状态集合：看板「最近完成」与保留策略共用 */
@@ -30,6 +31,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   mode             TEXT NOT NULL DEFAULT 'work',
   mandate          TEXT,
   policy_version   TEXT,
+  capability       TEXT,
+  blocked          TEXT,
   summary          TEXT,
   error            TEXT,
   created_at       INTEGER NOT NULL,
@@ -167,6 +170,8 @@ interface Row {
   mode: string | null;
   mandate: string | null;
   policy_version: string | null;
+  capability: string | null;
+  blocked: string | null;
   summary: string | null;
   error: string | null;
   created_at: number;
@@ -223,6 +228,43 @@ function parseMandate(raw: string | null): Task["mandate"] {
   }
 }
 
+/** 能力快照：字段缺失或类型不对时回落默认拒绝，不因坏数据放开权限 */
+function parseCapability(raw: string | null): TaskCapability | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as Record<string, unknown>;
+    const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+    return {
+      read: list(value.read),
+      write: list(value.write),
+      secrets: list(value.secrets),
+      domains: list(value.domains),
+      gui: value.gui === true,
+      denied: list(value.denied),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseBlocked(raw: string | null): BlockedCommandEvent[] {
+  if (!raw) return [];
+  try {
+    const value = JSON.parse(raw) as unknown;
+    if (!Array.isArray(value)) return [];
+    return value
+      .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+      .map((item) => ({
+        ts: typeof item.ts === "number" ? item.ts : 0,
+        tool: String(item.tool ?? ""),
+        detail: String(item.detail ?? ""),
+        reason: String(item.reason ?? ""),
+      }));
+  } catch {
+    return [];
+  }
+}
+
 function toTask(r: Row): Task {
   return {
     id: r.id,
@@ -244,6 +286,8 @@ function toTask(r: Row): Task {
     mode: r.mode === "review" ? "review" : "work",
     mandate: parseMandate(r.mandate),
     policyVersion: r.policy_version,
+    capability: parseCapability(r.capability),
+    blocked: parseBlocked(r.blocked),
     summary: r.summary,
     error: r.error,
     createdAt: r.created_at,
@@ -295,6 +339,12 @@ export class Store {
     if (!cols.some((c) => c.name === "policy_version")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN policy_version TEXT");
     }
+    if (!cols.some((c) => c.name === "capability")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN capability TEXT");
+    }
+    if (!cols.some((c) => c.name === "blocked")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN blocked TEXT");
+    }
     this.backfillTriggers();
   }
 
@@ -345,6 +395,15 @@ export class Store {
 
   setSessionId(id: string, sessionId: string): void {
     this.db.run("UPDATE tasks SET session_id = ? WHERE id = ?", [sessionId, id]);
+  }
+
+  /** 追加运行期被 guard 拦下的调用；最多保留 100 条，避免任务记录无界增长 */
+  appendBlocked(id: string, events: BlockedCommandEvent[]): void {
+    if (events.length === 0) return;
+    const row = this.db.query("SELECT blocked FROM tasks WHERE id = ?").get(id) as { blocked: string | null } | null;
+    if (!row) return;
+    const merged = [...parseBlocked(row.blocked), ...events].slice(-100);
+    this.db.run("UPDATE tasks SET blocked = ? WHERE id = ?", [JSON.stringify(merged), id]);
   }
 
   /** 后台重试的 PR effect 完成后回填链接 */
@@ -582,8 +641,8 @@ export class Store {
 
   insertTask(t: Task): void {
     this.db.run(
-      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, mandate, policy_version)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, mandate, policy_version, capability, blocked)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         t.id,
         t.source,
@@ -604,6 +663,8 @@ export class Store {
         t.mode ?? "work",
         t.mandate ? JSON.stringify(t.mandate) : null,
         t.policyVersion ?? null,
+        t.capability ? JSON.stringify(t.capability) : null,
+        t.blocked && t.blocked.length > 0 ? JSON.stringify(t.blocked) : null,
       ],
     );
   }

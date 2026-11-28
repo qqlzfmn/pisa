@@ -225,7 +225,7 @@ curl -X POST http://127.0.0.1:8799/event \
 不会。每任务一个 git worktree 与独立分支。同一分支被别的 worktree 占用时任务直接失败，不会另建同名分支顶替；续跑才会刻意共享父任务的分支。
 
 **Q：密钥会不会被 agent 读走？**
-Worker 只拿到 `worker.envAllow` 列出的环境变量（默认 PATH、HOME、LANG、LC_ALL、TERM、TMPDIR、SHELL、USER），其余变量不进子进程。但 pisa 不是沙箱：进程能读写整台机器，别在不可信仓库上开自动推送。
+Worker 只拿到 `worker.envAllow` 与任务能力清单 `capabilities.*.secrets` 放行的环境变量，其余变量不进子进程；文件访问、网络与 GUI 也按能力清单拒绝，任务记录保留快照与被拒事件。但 pisa 不是沙箱：guard 只做命令文本层面的判定，动态脚本仍可能绕过，别在不可信仓库上开自动推送。
 
 **Q：能跑在 Linux 服务器上吗？**
 代码里没有 macOS 专有依赖；常驻脚本只提供了 macOS launchd 版本（`scripts/install-launchd.sh`），Linux 用 systemd/pm2 之类托管 `bun run src/index.ts` 即可。
@@ -238,7 +238,7 @@ Worker 只拿到 `worker.envAllow` 列出的环境变量（默认 PATH、HOME、
 
 ## 已知限制
 
-- **无沙箱**：Worker 以你的身份运行，能访问整机与网络；只在你信任的仓库上开自动执行
+- **无沙箱**：Worker 以你的身份运行；`capabilities` 按任务限制可读/可写目录、密钥、域名与 GUI，但 guard 只做命令文本判定，动态脚本仍可能绕过；只在你信任的仓库上开自动执行
 - **回滚不完整**：账本只覆盖分支、push、PR；任务期间调用的 API、发的消息、改的数据库不会撤销
 - **单机单进程**：没有分布式调度，并发受本机 CPU 与 agent 进程数限制
 - **没有真正的会话持久化**：续跑靠「上一轮分支 + 上下文注入」，不是恢复 token 流

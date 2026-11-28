@@ -1,8 +1,9 @@
 import { join, resolve } from "node:path";
 import { mkdirSync, statSync } from "node:fs";
 import { DEFAULT_ENV_ALLOW, type Config } from "./config";
-import type { Task, WorkerResult } from "./types";
-import { redact } from "./log";
+import type { BlockedCommandEvent, Task, WorkerResult } from "./types";
+import { capabilityEnv, defaultTaskCapability, runtimeCapability, GUI_ENV_KEYS } from "./capability";
+import { redact, readTail } from "./log";
 import { getAdapter, type WorkerAdapter } from "./adapters";
 
 /**
@@ -30,6 +31,31 @@ export interface WorkerRunner {
     /** 恢复中断任务：接着原会话执行 */
     resume?: boolean,
   ): Promise<WorkerResult>;
+}
+
+/** 读取 Worker 写出的 blocked 事件；尾部可能截断，坏行跳过 */
+function readBlocked(progressFile: string): BlockedCommandEvent[] {
+  try {
+    const out: BlockedCommandEvent[] = [];
+    for (const line of readTail(progressFile, 512 * 1024).split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const o = JSON.parse(line) as Record<string, unknown>;
+        if (o.type !== "blocked") continue;
+        out.push({
+          ts: typeof o.ts === "number" ? o.ts : 0,
+          tool: String(o.tool ?? ""),
+          detail: String(o.detail ?? "").slice(0, 300),
+          reason: String(o.reason ?? "").slice(0, 300),
+        });
+      } catch {
+        continue;
+      }
+    }
+    return out.slice(-100);
+  } catch {
+    return [];
+  }
 }
 
 export class Worker implements WorkerRunner {
@@ -62,15 +88,38 @@ export class Worker implements WorkerRunner {
       resume,
       resumeSessionId: resume ? task.sessionId : null,
     };
+
+    // 能力清单：旧任务没有快照时按默认拒绝；工作目录由这里并入读/写集合
+    const capability = task.capability ?? defaultTaskCapability();
+    const runtime = runtimeCapability(capability, workdir);
+    const allow = [...(this.cfg.envAllow ?? DEFAULT_ENV_ALLOW), ...capability.secrets];
+    const env: Record<string, string> = {
+      ...workerEnv(allow, process.env),
+      ...this.adapter.buildEnv(input),
+      ...capabilityEnv(capability, workdir),
+    };
+    if (capability.gui) {
+      for (const key of GUI_ENV_KEYS) {
+        const value = process.env[key];
+        if (value !== undefined) env[key] = value;
+      }
+    } else {
+      for (const key of GUI_ENV_KEYS) delete env[key];
+    }
+
+    // 启动时生成可核对的能力摘要：只列变量名，不打印值
+    onLog(`[pisa] capability · env=${Object.keys(env).sort().join(",") || "(空)"}`);
+    onLog(`[pisa] capability · read=${runtime.read.join(",") || "(无)"}`);
+    onLog(`[pisa] capability · write=${runtime.write.join(",") || "(无)"}`);
+    onLog(`[pisa] capability · domains=${capability.domains.join(",") || "(无网络)"} · gui=${capability.gui ? "on" : "off"}`);
+    onLog(`[pisa] capability · blocked=${capability.denied.join("; ")}`);
+
     const proc = Bun.spawn(this.adapter.buildArgs(input), {
       cwd: workdir,
       stdout: "pipe",
       stderr: "pipe",
-      // 只继承白名单里的变量；适配器注入的 PISA_* 始终放行
-      env: {
-        ...workerEnv(this.cfg.envAllow ?? DEFAULT_ENV_ALLOW, process.env),
-        ...this.adapter.buildEnv(input),
-      },
+      // 只继承白名单与能力放行的密钥；适配器注入的 PISA_* 与能力描述始终放行
+      env,
     });
 
     let timedOut = false;
@@ -149,18 +198,19 @@ export class Worker implements WorkerRunner {
     clearInterval(idleTimer);
     clearInterval(cancelPoll);
 
-    if (cancelled) return { ok: false, summary: "", error: "任务已取消", exitCode };
+    const blocked = readBlocked(input.progressFile);
+    if (cancelled) return { ok: false, summary: "", error: "任务已取消", exitCode, blocked };
     if (idleTimedOut) {
-      return { ok: false, summary: "", error: `卡死：超过 ${Math.round(idleMs / 1000)} 秒没有任何输出或进度`, exitCode };
+      return { ok: false, summary: "", error: `卡死：超过 ${Math.round(idleMs / 1000)} 秒没有任何输出或进度`, exitCode, blocked };
     }
-    if (timedOut) return { ok: false, summary: "", error: `执行超时（${this.cfg.timeoutSec}s）`, exitCode };
+    if (timedOut) return { ok: false, summary: "", error: `执行超时（${this.cfg.timeoutSec}s）`, exitCode, blocked };
 
     const summary = redact((texts.join("\n\n") || rawTail.slice(-40).join("\n")).trim()).slice(0, 4000);
     if (exitCode !== 0) {
       const err = rawTail.slice(-20).join("\n") || `Worker 退出码 ${exitCode}`;
-      return { ok: false, summary, error: redact(err).slice(0, 2000), exitCode };
+      return { ok: false, summary, error: redact(err).slice(0, 2000), exitCode, blocked };
     }
-    return { ok: true, summary: summary || "（Worker 未返回文字摘要）", exitCode };
+    return { ok: true, summary: summary || "（Worker 未返回文字摘要）", exitCode, blocked };
   }
 }
 

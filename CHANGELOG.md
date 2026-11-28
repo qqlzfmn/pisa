@@ -6,7 +6,8 @@
 
 ### 新增
 
-- 来源准入与策略版本：`policy.sources.<来源>` 按「名单内/外 × 是否 @」四格与 `accept`（`auto`/`observe`/`off`）决定谁能派活，名单留空沿用不限制；任务落库记下 mandate 与 8 位策略版本，`/pisa policy` 查看规则、版本与未结束任务的版本分布；飞书群消息按 `@_user_N`/`@_all` 判定是否 @（`src/policy.ts`、`tests/policy.test.ts`、`docs/specs/022-policy-admission/`）
+- 运行时能力清单：`capabilities.default/repos.<别名>/tasks.<任务号>` 按层声明额外可读/可写目录、可继承密钥、可访问域名与 GUI，默认全部拒绝，数组并集、`gui` 后层覆盖；派活时解析的快照随任务落库，Worker 启动生成子进程环境与 `PISA_CAPABILITY`，guard 拒绝越界路径、未放行域名与 GUI 命令，被拒事件连同原因追加到任务记录，并通过 `TaskJson` 暴露（`src/capability.ts`、`extensions/guard.ts`、`tests/capability.test.ts`、`docs/specs/023-runtime-capabilities/`）
+- 来源准入与策略版本：`policy.sources.<来源>` 按「名单内/外 × 是否 @」四格与 `accept`（`auto`/`observe`/`off`）决定谁能派活，名单留空沿用不限制；任务落库记下 mandate 与 8 位策略版本，`/pisa policy` 查看规则、版本与未结束任务的分布；飞书群消息按 `@_user_N`/`@_all` 判定是否 @（`src/policy.ts`、`tests/policy.test.ts`、`docs/specs/022-policy-admission/`）
 - Web 控制台 Phase 2：页面新增趋势图（成功率、耗时 P50/P95、队列深度与运行数，按小时分桶，`GET /api/metrics?hours=`）、配置编辑（`GET/POST /api/config`，保存前校验别名与 id、并发 1–64、超时 1–86400、cron 与仓库引用，原子写回并提示重启生效，未开放的 `worker.extraArgs`/`envAllow` 原样保留）、撤销预览与执行（`GET/POST /api/tasks/:id/rewind`，复用 `Router.rewindPreview/rewindExecute`）与审计视图（`GET /api/audit`，写操作追加到 `<stateDir>/audit.log`，超 1 MiB 轮转）；派活、取消也要求 `confirm: true`（`src/config-edit.ts`、`src/audit.ts`、`tests/config-edit.test.ts`）
 - PR 自动评审：`github.review.enabled` 打开后，`GithubWatcher` 每轮列出 open PR，对未评审的 head SHA 拉取 diff 并投递只读评审任务（不建分支/worktree、不交付）；结论以评论回帖到 PR，同一 PR 同一 head SHA 只评审一次，新提交重新评审（`src/pr-review.ts`、`tests/github-review.test.ts`）
 - 通用触发适配层：`src/triggers/` 下定义 `TriggerAdapter`（验证、归一化、去重键）与 `dispatch`，新增 GitHub Actions（`X-Hub-Signature-256`）、飞书（`X-Lark-Signature` + 时间窗口）、企业微信（`msg_signature` + AES-256-CBC）三个 HTTP 入口与 `fs.watch` 文件监听，四个入口分别按仓库、群/发送者、发送者、路径白名单过滤；`triggers` 配置项控制启用、端口与密钥环境变量，密钥缺失时入口回 503 而不是退化免签

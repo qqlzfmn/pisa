@@ -35,6 +35,40 @@
     "idleTimeoutSec": 900,
     "verifyTimeoutSec": 600
   },
+  "capabilities": {
+    "default": {
+      "read": [],
+      "write": [],
+      "secrets": [],
+      "domains": [],
+      "gui": false
+    },
+    "repos": {
+      "pisa": {
+        "read": [
+          "../shared-libs"
+        ],
+        "write": [],
+        "secrets": [
+          "GH_TOKEN"
+        ],
+        "domains": [
+          "github.com",
+          "api.github.com",
+          "registry.npmjs.org"
+        ],
+        "gui": false
+      }
+    },
+    "tasks": {
+      "<任务号>": {
+        "write": [
+          "/tmp/pisa-cache"
+        ],
+        "gui": true
+      }
+    }
+  },
   "delivery": {
     "push": false,
     "pr": false,

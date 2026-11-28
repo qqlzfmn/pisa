@@ -1,4 +1,4 @@
-import type { Task, TaskStatus } from "./types";
+import type { BlockedCommandEvent, Task, TaskCapability, TaskStatus } from "./types";
 import type { Store } from "./store";
 import { STAGE_LABEL, stageText, taskStage, type TaskStage } from "./stage";
 import { windowMetrics, type WindowMetrics } from "./metrics";
@@ -33,6 +33,10 @@ export interface TaskJson {
   prompt: string;
   summary: string | null;
   error: string | null;
+  /** 派活时解析的能力快照；旧任务为 null */
+  capability: TaskCapability | null;
+  /** 运行期被 guard 拦下的调用 */
+  blocked: BlockedCommandEvent[];
   createdAt: number;
   startedAt: number | null;
   endedAt: number | null;
@@ -58,6 +62,8 @@ export function taskJson(t: Task, now = Date.now()): TaskJson {
     prompt: t.prompt,
     summary: t.summary,
     error: t.error,
+    capability: t.capability ?? null,
+    blocked: t.blocked ?? [],
     createdAt: t.createdAt,
     startedAt: t.startedAt,
     endedAt: t.endedAt,

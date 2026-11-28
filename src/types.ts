@@ -62,6 +62,30 @@ export interface IncomingMessage {
 /** work：改代码并交付；review：只读评审，不建分支、不交付 */
 export type TaskMode = "work" | "review";
 
+/** 任务运行期能力快照：落库后不随配置变化 */
+export interface TaskCapability {
+  /** 额外可读目录（绝对路径） */
+  read: string[];
+  /** 额外可写目录（绝对路径） */
+  write: string[];
+  /** 允许继承的环境变量名 */
+  secrets: string[];
+  /** 允许访问的域名；空表示不允许网络 */
+  domains: string[];
+  /** 是否允许 GUI */
+  gui: boolean;
+  /** 启动时生成的被禁命令类别，供日志与审计展示 */
+  denied: string[];
+}
+
+/** guard 拦下的一次调用，随 Worker 结果写回任务记录 */
+export interface BlockedCommandEvent {
+  ts: number;
+  tool: string;
+  detail: string;
+  reason: string;
+}
+
 /** 派活时的准入凭据：来源、真实发起人、当时怎么判的；策略改版不影响已创建的任务 */
 export interface TaskMandate {
   source: string;
@@ -98,6 +122,10 @@ export interface Task {
   replyRepo: string | null;
   /** 任务类型：review 只读评审，不建分支、不交付；缺省按 work 处理 */
   mode?: TaskMode;
+  /** 派活时解析的能力快照；旧任务没有这条记录 */
+  capability?: TaskCapability | null;
+  /** 运行期被 guard 拦下的调用；任务记录里的审计证据 */
+  blocked?: BlockedCommandEvent[];
   /** 派活时的准入判定；旧任务没有这条记录 */
   mandate?: TaskMandate | null;
   /** 派活时的策略版本；恢复前与当前版本比对后重校验 */
@@ -115,6 +143,8 @@ export interface WorkerResult {
   summary: string;
   error?: string;
   exitCode: number;
+  /** 运行期被 guard 拦下的调用；Router 追加到任务记录 */
+  blocked?: BlockedCommandEvent[];
 }
 
 /** 发送回执：拿到消息 id 才能把「回复」绑定回任务 */

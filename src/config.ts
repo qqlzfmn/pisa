@@ -142,6 +142,27 @@ export interface PolicyConfig {
   sources?: Record<string, PolicySourceConfig>;
 }
 
+/** 一个任务的能力声明：默认拒绝，显式放行 */
+export interface CapabilitySpec {
+  /** 额外可读目录；相对路径以仓库根为基准 */
+  read?: string[];
+  /** 额外可写目录；相对路径以仓库根为基准 */
+  write?: string[];
+  /** 允许继承的环境变量名（密钥）；只取存在的变量 */
+  secrets?: string[];
+  /** 允许访问的域名；空表示不允许网络。支持 *.example.com */
+  domains?: string[];
+  /** 是否允许 GUI；缺省 false */
+  gui?: boolean;
+}
+
+/** 运行时能力清单：default → 仓库 → 任务 逐层合并 */
+export interface CapabilitiesConfig {
+  default?: CapabilitySpec;
+  repos?: Record<string, CapabilitySpec>;
+  tasks?: Record<string, CapabilitySpec>;
+}
+
 /** events 与 progress 的默认保留天数 */
 export const DEFAULT_RETENTION_DAYS = 30;
 
@@ -178,6 +199,8 @@ export interface Config {
   triggers?: TriggersConfig;
   /** 来源准入策略；缺省沿用各入口现有行为 */
   policy?: PolicyConfig;
+  /** 运行时能力清单；缺省全部拒绝，只保留工作目录与运行时基线 */
+  capabilities?: CapabilitiesConfig;
   /** 评论 → 任务 → 回帖；repo 形如 owner/repo */
   github?: GithubConfig;
   /** 定时任务的发送方身份；缺省时 schedules 不生效 */

@@ -120,6 +120,38 @@ Telegram 启动时用 `setMyCommands` 注册命令菜单（私聊可直接点选
 - `/pisa resume` 会按任务记录的原来源与原发起人、用当前策略重判，并重跑白名单与仓库检查；失败则拒绝并回 `旧版本 → 当前版本`
 - 改完配置要重启才生效；`/pisa policy` 同时列出未结束任务按版本的分布，方便看清哪些单是旧规则开的
 
+## 运行时能力
+
+每个任务在派活时解析一份能力清单，按 `default → 仓库 → 任务` 合并，默认全部拒绝：
+
+```json
+{
+  "capabilities": {
+    "default": { "gui": false },
+    "repos": {
+      "site": {
+        "read": ["../shared"],
+        "write": ["/data/cache"],
+        "secrets": ["NPM_TOKEN"],
+        "domains": ["registry.npmjs.org", "*.githubusercontent.com"],
+        "gui": false
+      }
+    },
+    "tasks": {
+      "t_20261128_ab12": { "gui": true }
+    }
+  }
+}
+```
+
+- `read` / `write`：额外可读、可写目录。相对路径以仓库根为基准；工作目录始终可读写，`/usr`、`/bin`、`/opt/homebrew` 等系统目录与临时目录是运行时基线
+- `secrets`：允许继承的环境变量名，只取实际存在的变量；缺省不额外放行任何密钥（`worker.envAllow` 仍作为基础白名单）
+- `domains`：允许访问的域名；空表示禁止网络。支持 `*.example.com`。`curl`、`wget`、`ssh`、`gh`、`git clone/fetch/pull`、包管理器安装等可识别的网络命令受此限制
+- `gui`：独立开关。关闭时不传 `DISPLAY` / `WAYLAND_DISPLAY` 等图形环境变量，并拒绝 `open`、`xdg-open`、`osascript` 等 GUI 命令
+- 合并规则：数组取并集去重，`gui` 由后层覆盖；任务层用任务号匹配，`continue` 生成的新任务不继承父任务能力
+- 任务记录保存能力快照与运行期被 guard 拦下的调用；`pisa show <任务号> --json`、`/api/tasks` 可查
+- 改配置仍需重启；旧任务没有能力快照时按默认拒绝运行
+
 ## 撤销与账本
 
 - `/pisa rewind <任务号>` 只读预览：将关闭的 PR、将删除的本地/远程分支、是否已合并、哪些动作不可撤销

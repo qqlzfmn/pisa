@@ -113,4 +113,102 @@ describe("Worker.run", () => {
       else process.env.GH_TOKEN = saved.gh;
     }
   });
+
+  test("能力清单生成环境：放行 secrets、注入 PISA_CAPABILITY、GUI 默认关闭", async () => {
+    const dir = tempDir();
+    const printEnv = join(dir, "printenv.sh");
+    writeFileSync(printEnv, "#!/bin/sh\nexec env\n");
+    chmodSync(printEnv, 0o755);
+
+    const saved = {
+      gh: process.env.GH_TOKEN,
+      npm: process.env.NPM_TOKEN,
+      display: process.env.DISPLAY,
+    };
+    process.env.GH_TOKEN = "CAP_GH";
+    process.env.NPM_TOKEN = "CAP_NPM";
+    process.env.DISPLAY = ":99";
+    try {
+      const lines: string[] = [];
+      const worker = new Worker(
+        { adapter: "omp", command: printEnv, timeoutSec: 30, extraArgs: [], concurrency: 1 },
+        join(dir, "state"),
+      );
+      const capTask: Task = {
+        ...task,
+        id: "t_cap",
+        capability: {
+          read: ["/data/shared"],
+          write: ["/data/cache"],
+          secrets: ["GH_TOKEN"],
+          domains: ["example.com"],
+          gui: false,
+          denied: ["网络访问", "GUI"],
+        },
+      };
+      const result = await worker.run(capTask, dir, (line) => lines.push(line), () => false);
+      const out = lines.join("\n");
+
+      expect(result.ok).toBe(true);
+      expect(out).toMatch(/^GH_TOKEN=CAP_GH$/m);
+      expect(out).not.toMatch(/^NPM_TOKEN=/m);
+      expect(out).not.toMatch(/^DISPLAY=/m);
+      expect(out).toMatch(/^PISA_GUI=0$/m);
+      expect(out).toMatch(/^PISA_CAPABILITY=/m);
+      const capabilityLine = out.split("\n").find((line) => line.startsWith("PISA_CAPABILITY="))!;
+      const parsed = JSON.parse(capabilityLine.slice("PISA_CAPABILITY=".length)) as {
+        read: string[];
+        write: string[];
+      };
+      expect(parsed.read).toContain("/data/shared");
+      expect(parsed.write).toContain("/data/cache");
+      expect(out).toContain("[pisa] capability · env=");
+      expect(out).toContain("[pisa] capability · write=");
+      expect(out).toContain("[pisa] capability · blocked=");
+    } finally {
+      if (saved.gh === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = saved.gh;
+      if (saved.npm === undefined) delete process.env.NPM_TOKEN;
+      else process.env.NPM_TOKEN = saved.npm;
+      if (saved.display === undefined) delete process.env.DISPLAY;
+      else process.env.DISPLAY = saved.display;
+    }
+  });
+
+  test("gui=true 透传图形环境变量，PISA_GUI=1", async () => {
+    const dir = tempDir();
+    const printEnv = join(dir, "printenv.sh");
+    writeFileSync(printEnv, "#!/bin/sh\nexec env\n");
+    chmodSync(printEnv, 0o755);
+
+    const saved = process.env.DISPLAY;
+    process.env.DISPLAY = ":98";
+    try {
+      const lines: string[] = [];
+      const worker = new Worker(
+        { adapter: "omp", command: printEnv, timeoutSec: 30, extraArgs: [], concurrency: 1 },
+        join(dir, "state"),
+      );
+      const capTask: Task = {
+        ...task,
+        id: "t_gui",
+        capability: {
+          read: [],
+          write: [],
+          secrets: [],
+          domains: [],
+          gui: true,
+          denied: ["网络访问"],
+        },
+      };
+      const result = await worker.run(capTask, dir, (line) => lines.push(line), () => false);
+      const out = lines.join("\n");
+      expect(result.ok).toBe(true);
+      expect(out).toMatch(/^DISPLAY=:98$/m);
+      expect(out).toMatch(/^PISA_GUI=1$/m);
+    } finally {
+      if (saved === undefined) delete process.env.DISPLAY;
+      else process.env.DISPLAY = saved;
+    }
+  });
 });

@@ -41,7 +41,7 @@ pisa 是常驻的编码任务执行者：你在 IM、PR 评论、webhook 或定�
 
 ### 无沙箱
 
-Worker 在独立 git worktree 里跑 agent，扩展只拦截少数破坏性命令（`git push`、`git reset --hard`、`git clean -f`、`rm -rf /` 除 `/tmp`、`sudo`、改 `/etc` 权限）。其余命令以当前用户权限直接执行，没有容器或虚拟机隔离，也没有网络限制。只在受信仓库和自己有权限的机器上运行。
+Worker 在独立 git worktree 里跑 agent。运行时能力清单按仓库/任务限制可读与可写目录、可继承密钥、可访问域名和 GUI；guard 同时拦截 `git push`、`git reset --hard`、`git clean -f`、`rm -rf /` 除 `/tmp`、`sudo`、改 `/etc` 权限等破坏性命令。能力之外的路径、域名与 GUI 命令会被拒绝并记进任务记录。它仍不是容器或虚拟机，guard 只做命令文本层面的静态判定，动态脚本可以绕过；只在受信仓库和自己有权限的机器上运行。
 
 ### 回滚不完整
 

@@ -54,6 +54,7 @@ import { makeTrigger, threadKeyOf } from "./trigger";
 import { continuationContext } from "./task-context";
 import { formatStatusBoard } from "./status";
 import { decide, formatPolicy, resolvePolicy, type Policy } from "./policy";
+import { resolveCapability } from "./capability";
 
 export { formatDuration } from "./status";
 
@@ -542,8 +543,9 @@ export class Router {
       text: prompt,
       version: msg.version,
     });
+    const taskId = newTaskId(this.now());
     const task: Task = {
-      id: newTaskId(this.now()),
+      id: taskId,
       source: msg.eventId,
       channel: msg.channel,
       chatId: msg.chatId,
@@ -560,6 +562,7 @@ export class Router {
       replyIssue: msg.replyIssue ?? null,
       replyRepo: msg.replyRepo ?? null,
       mode: msg.mode,
+      capability: resolveCapability(cfg, repo, taskId),
       mandate: admission.mandate,
       policyVersion: admission.policyVersion,
       summary: null,
@@ -1258,6 +1261,7 @@ export class Router {
     } catch (err) {
       result = { ok: false, summary: "", error: (err as Error).message, exitCode: -1 };
     }
+    if (result.blocked?.length) store.appendBlocked(task.id, result.blocked);
 
     // 关停中：不写终态、不清理临时目录，任务留在 running 等下次启动分流
     if (this.stopping) {
@@ -1350,6 +1354,7 @@ export class Router {
     } finally {
       stopWatch();
     }
+    if (result.blocked?.length) store.appendBlocked(task.id, result.blocked);
 
     // 关停中：不写终态、不删工作副本与分支，任务留在 running 等下次启动分流为 paused
     if (this.stopping) {
