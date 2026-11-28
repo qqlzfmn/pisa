@@ -75,6 +75,16 @@ CREATE TABLE IF NOT EXISTS events (
   seen_at  INTEGER NOT NULL
 );
 
+-- 定时任务未完成的投递：先落库再投递，失败的行跨 tick 与重启继续重试
+CREATE TABLE IF NOT EXISTS schedule_pending (
+  job_id     TEXT NOT NULL,
+  stamp      TEXT NOT NULL,
+  attempts   INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (job_id, stamp)
+);
+
 -- 触发记录：任务之间的去重与线程归属都在这里，是任务创建的唯一入口依据
 CREATE TABLE IF NOT EXISTS triggers (
   id           TEXT PRIMARY KEY,
@@ -123,6 +133,15 @@ CREATE INDEX IF NOT EXISTS idx_effects_due ON effects(status, next_at);
 
 /** 外部动作的执行状态：pending 待执行/重试，done 已完成，failed 超过重试上限后终止 */
 export type EffectStatus = "pending" | "done" | "failed";
+
+/** 一条还没投递成功的定时任务；jobId + stamp 唯一，stamp 是触发那一分钟 */
+export interface SchedulePendingRow {
+  jobId: string;
+  stamp: string;
+  attempts: number;
+  lastError: string | null;
+  createdAt: number;
+}
 
 /** outbox 行：与 task_effects 账本不同，这里记录「动作做过没有、要不要重试」 */
 export interface EffectRow {
@@ -669,6 +688,50 @@ export class Store {
       seenAt,
     ]);
     return res.changes > 0;
+  }
+
+  /** 事件是否已占位：定时任务据此判断某一分钟是否已经投递成功 */
+  hasEvent(eventId: string): boolean {
+    return this.db.query("SELECT 1 AS hit FROM events WHERE event_id = ?").get(eventId) !== null;
+  }
+
+  /** 登记一条待投递的定时任务；同一 job 同一分钟只登记一次 */
+  addSchedulePending(jobId: string, stamp: string, at = Date.now()): boolean {
+    const res = this.db.run(
+      "INSERT OR IGNORE INTO schedule_pending(job_id, stamp, created_at) VALUES (?, ?, ?)",
+      [jobId, stamp, at],
+    );
+    return res.changes > 0;
+  }
+
+  /** 所有待投递的定时任务，按触发时间从早到晚 */
+  schedulePending(): SchedulePendingRow[] {
+    const rows = this.db.query("SELECT * FROM schedule_pending ORDER BY stamp, job_id").all() as Array<{
+      job_id: string;
+      stamp: string;
+      attempts: number;
+      last_error: string | null;
+      created_at: number;
+    }>;
+    return rows.map((r) => ({
+      jobId: r.job_id,
+      stamp: r.stamp,
+      attempts: r.attempts,
+      lastError: r.last_error,
+      createdAt: r.created_at,
+    }));
+  }
+
+  /** 投递失败：保留行，记下原因，下一轮 tick 继续重试 */
+  failSchedulePending(jobId: string, stamp: string, error: string): void {
+    this.db.run(
+      "UPDATE schedule_pending SET attempts = attempts + 1, last_error = ? WHERE job_id = ? AND stamp = ?",
+      [error, jobId, stamp],
+    );
+  }
+
+  deleteSchedulePending(jobId: string, stamp: string): boolean {
+    return this.db.run("DELETE FROM schedule_pending WHERE job_id = ? AND stamp = ?", [jobId, stamp]).changes > 0;
   }
 
   /** 终态且结束时间早于 cutoff 的任务；保留策略据此删 progress 文件 */

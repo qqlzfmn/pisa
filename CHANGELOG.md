@@ -24,6 +24,7 @@
 
 ### 修复
 
+- 定时任务投递失败不再永久丢掉那一分钟：投递前先把触发分钟登记到 `schedule_pending`，失败保留、之后每一轮 tick 都重试（不再要求当前分钟仍命中 cron），进程重启后继续；成功才写 `cron-claim` 占位并删 pending，Router 按 `eventId` 去重，最终只建一个任务；重启或长暂停跨过触发点时按每个 job 的 `scheduler:last_tick:<id>` 补跑最近一次错过的触发（往回最多 366 天，新增 job 或首次启动不补）（`src/scheduler.ts`、`src/store.ts`、`src/config.ts`、`tests/scheduler.test.ts`、`docs/specs/009-scheduler/spec.md`、`docs/operations.md`）
 - 同一 `stateDir` 只允许一个守护进程：启动时先获取 `<stateDir>/pisa.lock`，锁文件先写临时文件再 `link` 到目标路径，目标路径不会出现空文件窗口，第二个实例读到存活 pid 后打印占用者并以 1 退出；陈旧锁（持有者已退出，或空/坏内容超过 5 秒宽限期）用 `rename` 原子摘走、核对内容后接管，两个实例同时接管也只有一个能成功；正常退出（含 SIGINT/SIGTERM）与 `process.exit` 都只删自己那把锁（按随机 nonce 判定），不会误删接管者的锁，崩溃留下的锁由下一个实例按 pid 清理（`src/instance-lock.ts`、`src/index.ts`、`tests/instance-lock.test.ts`）
 - 趋势页耗时堆叠柱不再根根撑满到顶：堆叠段原用 `.bar` 的 `flex: 1`，在列方向上 `flex-basis: 0` 会盖掉按 P50/P95 算出的分段高度，每格都被均分成两半、看起来和百分比堆叠一样；堆叠段改用独立的 `.seg`（不参与 flex 增长，段间不留缝），柱高回到按各桶/各仓库自身 P50 与 `P95−P50` 相对窗口峰值缩放（`src/web-ui.ts`、`tests/web-ui.test.ts`）
 - 浏览器地址栏不再留 token：`?token=` 降级为一次性交换，`GET /ui?token=` 与 `GET /?token=` 校验通过后下发 `HttpOnly` cookie 并 302 到 `/ui`，token 不再进入历史、书签或被记录的 URL；`?token=` 不再是 API 凭证（`/api/*`、`/state`、`/settings` 等只认 `Authorization: Bearer`、`x-pisa-token` 与 cookie），页面也不再往请求里拼 `?token=`（`src/web.ts`、`src/web-ui.ts`、`tests/web.test.ts`、`docs/specs/015-web-console/`）

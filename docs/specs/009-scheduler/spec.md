@@ -12,6 +12,8 @@
 
 - 配置里写 cron 表达式与提示词，到点由 pisa 自己开单，走和 IM 消息完全相同的链路
 - 同一分钟只投一次，进程重启、tick 重叠都不会重复开单
+- 投递失败不丢这一分钟：失败行跨 tick、跨重启继续重投，最终仍只建一个任务
+- 重启或长暂停跨过触发点时补跑最近一次错过的触发，不再静默缺席
 - 单个 job 配置写错只影响自己，其他 job 照常跑
 - 能查到当前配了哪些定时任务，不用翻配置文件
 
@@ -37,6 +39,14 @@
 
 作为维护者，我发 `/pisa schedules`（私聊 `/schedules`），看到每个 job 的 id、cron、仓库和启用状态；没配置时看到怎么配。
 
+### US-6 投递失败不丢这一分钟
+
+作为维护者，9:00 路由侧短暂不可用导致投递抛错；下一轮 tick 即使已经过了 9:00 也继续重投，恢复后最终只建一个任务，不因为一次失败就跳过整天。
+
+### US-7 停机跨过触发点补一次
+
+作为维护者，机器 9:00 停机、9:05 重启，9:05 的启动补跑 9:00 那次巡检；如果停机跨过两天，只补最近一次，不补每一天。
+
 ## 4. 需求
 
 配置（`pisa.config.json`）：
@@ -58,11 +68,13 @@
 | FR-004 | 字段取值域：分 0-59、时 0-23、日 1-31、月 1-12、周 0-7；周 `7` 等同 `0`（周日）。越界、`a>b`、`*/0`、段数不对都视为非法 |
 | FR-005 | 日与周同时被限定时按标准 cron 语义取「或」，任一为 `*` 时取「与」 |
 | FR-006 | 每 30 秒 tick 一次；命中的 job 以 `channel="cron"`、配置的 `chatId`/`userId`、`text=prompt`、`repo=job.repo` 投递一条消息 |
-| FR-007 | 幂等：投递前用 `store.claimEvent` 占位。占位 key 为 `cron-claim:<id>:<YYYY-MM-DDTHH:mm>`，投递消息的 `eventId` 为 `cron:<id>:<YYYY-MM-DDTHH:mm>`（本地时间）。两个 key 必须分开：消息的 `eventId` 会被 Router 再占位一次，用同一个 key 会把任务当成重复投递丢掉 |
+| FR-007 | 幂等：投递前先把 `<job.id, YYYY-MM-DDTHH:mm>` 登记到 `store.addSchedulePending`（表 `schedule_pending`，本地时间）；投递成功后才写 `store.claimEvent("cron-claim:<id>:<YYYY-MM-DDTHH:mm>")` 并删除 pending。消息 `eventId` 为 `cron:<id>:<YYYY-MM-DDTHH:mm>`，与占位 key 分开：消息的 `eventId` 会被 Router 再占位一次，用同一个 key 会把任务当成重复投递丢掉 |
 | FR-008 | job 的 `id` 重复时保留第一个，后续跳过并告警；cron 非法时跳过该 job 并告警，不影响其他 job |
 | FR-009 | `/pisa schedules`（中文别名 `定时`，私聊 `/schedules`）列出每个 job 的 id、cron、仓库（未配置显示「默认仓库」）、启用状态；`schedules` 为空时说明配置方式并给出示例 |
 | FR-010 | 帮助文本包含 `schedules` 一行 |
 | FR-011 | 定时任务纳入 shutdown：进程退出时停止 tick |
+| FR-012 | 投递失败（`enqueue` 抛错）时保留 `schedule_pending` 行并记失败原因/次数；之后每一轮 tick 都重试，不要求当前分钟仍命中 cron；进程重启后继续重试。成功后写 `cron-claim` 再删 pending；重复重投由 Router 按 `eventId` 去重，最终只建一个任务 |
+| FR-013 | 每轮 tick 把本次时间写入该 job 的 `meta["scheduler:last_tick:<id>"]`（停用的 job 也写，重新启用时不补停用期间的触发）。下一轮 tick 若与上一轮之间跨过触发点，对每个启用的 job 补跑最近一次错过的触发：`eventId` 与占位 key 用被错过那一分钟的原键；往回最多找 366 天；新增 job 或首次启动（没有该 job 的 last_tick）不补跑；补跑投递失败与 FR-012 同样保留 pending 并重试 |
 
 ## 5. 验收
 
@@ -74,12 +86,17 @@
 6. `repo` 透传到投递消息
 7. 一个 job cron 非法时，另一个合法 job 仍然投递
 8. `id` 重复时只投递一次（第一个生效）
-9. `bun test` 与 `tsc --noEmit` 通过
+9. 每日 9:00 的 job 在 9:00 投递失败后，9:01（已不命中 cron）仍用同一个 `eventId` 重投；成功后 pending 清空、占位写入，下一轮不再投递
+10. 投递失败后重启进程，未完成的 pending 继续重投，成功后只投一次
+11. 进程先 tick 过、停机跨过两个每日触发点后重启，只补最近一次，`eventId` 为被错过那一分钟；同一 store 再重启不重复补
+12. 首次启动（没有 `scheduler:last_tick`）不补跑历史触发；补跑投递失败时下一轮 tick 重投
+13. `bun test` 与 `tsc --noEmit` 通过
 
 ## 6. 非目标
 
 - 秒级 cron、`@daily` 之类的别名、`L`/`W`/`#` 等扩展语法
-- 错过的分钟补偿（进程停机期间不补跑）
+- 逐次补齐停机期间所有错过的触发（每轮只补最近一次）
+- 往回查找超过 366 天的命中的补跑（跨年级表达式不补）
 - 单个 job 的时区配置，统一用进程本地时区
 - 通过 IM 增删改定时任务（只读展示）
 - 定时任务与探针、webhook 共享配置结构
