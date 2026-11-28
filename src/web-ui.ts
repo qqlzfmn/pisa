@@ -64,9 +64,10 @@ export const WEB_UI = `<!doctype html>
   .bars { display: flex; align-items: flex-end; gap: 1px; height: 72px; border-bottom: 1px solid var(--line); }
   .bar-col { flex: 1; display: flex; align-items: flex-end; gap: 1px; height: 100%; }
   .bar { flex: 1; background: var(--accent); }
-  .bar.p95, .bar.p95seg { background: #8250df; }
-  .bar-col.stacked { flex-direction: column; justify-content: flex-end; }
-  .bar-col.stacked .bar { width: 100%; }
+  .bar-col.stacked { flex-direction: column; justify-content: flex-end; gap: 0; }
+  /* 堆叠段不能沿用 .bar：列方向上 flex:1 的 flex-basis 0 会盖掉分段高度，整格被撑满到顶 */
+  .seg { width: 100%; background: var(--accent); }
+  .seg.p95 { background: #8250df; }
   .bar.queue { background: #bf8700; }
   .bar.running, .bar.rate { background: var(--ok); }
   .chip.p95::before { background: #8250df; }
@@ -508,9 +509,9 @@ ${DIALOG_SCRIPT}
         'P50 ' + fmtMs(item.p50Ms),
         'P95 ' + fmtMs(item.p95Ms),
         '样本 ' + item.durationSamples].join('\\n');
-      var top = el('div', 'bar p95seg');
+      var top = el('div', 'seg p95');
       top.style.height = max > 0 ? Math.round((upper / max) * 100) + '%' : '0%';
-      var bottom = el('div', 'bar');
+      var bottom = el('div', 'seg');
       bottom.style.height = max > 0 ? Math.round((p50 / max) * 100) + '%' : '0%';
       col.appendChild(top);
       col.appendChild(bottom);

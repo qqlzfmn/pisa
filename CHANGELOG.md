@@ -24,6 +24,7 @@
 
 ### 修复
 
+- 趋势页耗时堆叠柱不再根根撑满到顶：堆叠段原用 `.bar` 的 `flex: 1`，在列方向上 `flex-basis: 0` 会盖掉按 P50/P95 算出的分段高度，每格都被均分成两半、看起来和百分比堆叠一样；堆叠段改用独立的 `.seg`（不参与 flex 增长，段间不留缝），柱高回到按各桶/各仓库自身 P50 与 `P95−P50` 相对窗口峰值缩放（`src/web-ui.ts`、`tests/web-ui.test.ts`）
 - 浏览器地址栏不再留 token：`?token=` 降级为一次性交换，`GET /ui?token=` 与 `GET /?token=` 校验通过后下发 `HttpOnly` cookie 并 302 到 `/ui`，token 不再进入历史、书签或被记录的 URL；`?token=` 不再是 API 凭证（`/api/*`、`/state`、`/settings` 等只认 `Authorization: Bearer`、`x-pisa-token` 与 cookie），页面也不再往请求里拼 `?token=`（`src/web.ts`、`src/web-ui.ts`、`tests/web.test.ts`、`docs/specs/015-web-console/`）
 - guard 按路径拦凭据目录：bash 参数与 `read`/`write` 等文件工具的路径先展开 `~`、`$HOME`、`${HOME}` 并按 workdir 解析，命中 `~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.docker/config.json`、`~/.config/gh`、`~/.netrc`、`~/.npmrc`、`~/.git-credentials`、`/etc/shadow` 即拒绝，堵住「`cat ~/.ssh/id_rsa`、`cp ~/.netrc .` 把本机凭据写进工作副本再随分支与 PR 交付」；逃生门只有 `readDirs`/`writeDirs`，配置里的 `~`/`$HOME` 同样展开（`extensions/guard.ts`、`src/capabilities.ts`、`tests/guard.test.ts`、`tests/capabilities.test.ts`、`docs/specs/014-worker-guard/`、`docs/specs/025-runtime-capabilities/`）
 - guard 能力清单补齐就地写入/解包类命令：`sed -i` 的文件（含 `-i.bak`、`--in-place`、`-e/-f` 脚本形态）、`dd` 的 `of=`、`rsync` 的目标、`unzip -d`、`tar -C`/`--directory` 都按可写目录校验，不再让一次提示词注入改写系统文件或部署目录；相对路径仍视为工作副本内，`sed` 无 `-i` 与 sed 脚本里的路径不误判（`extensions/guard.ts`、`tests/guard.test.ts`、`docs/specs/025-runtime-capabilities/`）
