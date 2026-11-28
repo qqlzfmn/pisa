@@ -42,7 +42,11 @@ export interface OutboxResults {
   comment: "posted" | "skipped";
 }
 
-export type EffectHandler<K extends OutboxKind> = (payload: OutboxPayloads[K]) => Promise<OutboxResults[K]>;
+/** 处理器拿到 payload 与这一行（kind/key/taskId），后者用于记账与撤掉交付缺口 */
+export type EffectHandler<K extends OutboxKind> = (
+  payload: OutboxPayloads[K],
+  row: EffectRow,
+) => Promise<OutboxResults[K]>;
 
 /** 退避基数与上限：2s 起，逐次翻倍，60s 封顶 */
 const BACKOFF_BASE_MS = 2_000;
@@ -57,6 +61,18 @@ export function effectBackoff(attempts: number): number {
   return Math.min(BACKOFF_BASE_MS * 2 ** (Math.max(1, attempts) - 1), BACKOFF_MAX_MS);
 }
 
+/** 处理器超过注册时给的时限：动作已留在队列里等待重试，调用方不用再等 */
+export class EffectTimeoutError extends Error {
+  constructor(
+    readonly kind: string,
+    readonly key: string,
+    readonly timeoutMs: number,
+  ) {
+    super(`effect ${kind}:${key} 超时（${timeoutMs}ms），已留在队列等待重试`);
+    this.name = "EffectTimeoutError";
+  }
+}
+
 export interface EffectQueueDeps {
   now?: () => number;
   /** 后台重试失败回调；默认打一行日志 */
@@ -67,9 +83,12 @@ export interface EffectQueueDeps {
  * 外部动作的 outbox：动作先写 effects 行再执行，同一 (kind, key) 只执行一次；
  * 失败按指数退避留在库里，进程重启后由 flush 继续。
  * 外部动作本身仍需幂等：崩溃在「动作成功、标记完成」之间时同一行会再执行一次。
+ * 注册时可给单行执行上限：到点按失败落库，行留在队列里重试，调用方不必等一个永不返回的处理器。
  */
 export class EffectQueue {
-  private readonly handlers = new Map<OutboxKind, (payload: unknown) => Promise<unknown>>();
+  private readonly handlers = new Map<OutboxKind, (payload: unknown, row: EffectRow) => Promise<unknown>>();
+  /** 各类动作的执行上限；未配置表示不限时（真实命令自己在进程层设超时） */
+  private readonly timeouts = new Map<OutboxKind, number>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private flushing = false;
   /** 正在执行的行：exec 与 flush 撞上同一行时共用一个结果，不重复动作 */
@@ -84,9 +103,15 @@ export class EffectQueue {
     return this.deps.now ? this.deps.now() : Date.now();
   }
 
-  register<K extends OutboxKind>(kind: K, handler: EffectHandler<K>): this {
+  register<K extends OutboxKind>(kind: K, handler: EffectHandler<K>, opts: { timeoutMs?: number } = {}): this {
     this.handlers.set(kind, handler as (payload: unknown) => Promise<unknown>);
+    if (opts.timeoutMs !== undefined) this.timeouts.set(kind, opts.timeoutMs);
     return this;
+  }
+
+  /** 人工重试一条已终止的行：清零重试次数并立即可执行；行不存在或未终止时返回 false */
+  retry(kind: OutboxKind, key: string): boolean {
+    return this.store.retryEffect(kind, key, this.now());
   }
 
   /**
@@ -161,7 +186,22 @@ export class EffectQueue {
     const handler = this.handlers.get(kind);
     if (!handler) throw new Error(`没有注册 ${kind} 处理器`);
     try {
-      const result = await handler(JSON.parse(row.payload));
+      const work = handler(JSON.parse(row.payload), row);
+      const timeoutMs = this.timeouts.get(kind);
+      let result: unknown;
+      if (timeoutMs === undefined) {
+        result = await work;
+      } else {
+        // 到点时处理器本身可能还在跑，其后续结果不再记账；动作留在队列里等重试
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const { promise: deadline, reject } = Promise.withResolvers<never>();
+          timer = setTimeout(() => reject(new EffectTimeoutError(kind, row.key, timeoutMs)), timeoutMs);
+          result = await Promise.race([work, deadline]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       this.store.completeEffect(kind, row.key, JSON.stringify(result ?? null), this.now());
       return result;
     } catch (err) {

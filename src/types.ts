@@ -116,6 +116,8 @@ export interface Task {
   capabilities?: Capabilities | null;
   summary: string | null;
   error: string | null;
+  /** 交付缺口：成功任务仍有 push/PR 留在 outbox 重试时写入，交付补齐后清空 */
+  deliveryError?: string | null;
   createdAt: number;
   startedAt: number | null;
   endedAt: number | null;
@@ -154,6 +156,8 @@ export interface DeliveryResult {
   pushed: boolean;
   /** 命中敏感路径、未进入提交的文件；任务照常成功，但回执要列出 */
   blocked: string[];
+  /** 交付动作未完成（已入队重试）时的人类可读说明；任务不因此判失败 */
+  deliveryError?: string;
 }
 
 /** 状态机允许的跃迁，唯一事实源 */

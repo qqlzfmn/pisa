@@ -234,6 +234,42 @@ describe("planReconcile", () => {
     expect(stale?.action).toEqual({ kind: "remove-worktree", repoPath: "/repos/demo", path: "/state/worktrees/t_2" });
   });
 
+  test("重试耗尽的交付动作列为缺失并给重试动作", () => {
+    const t = task({ id: "t_9", status: "succeeded", branch: "pisa/t_9" });
+    const findings = planReconcile(
+      baseInput([t], {
+        failedEffects: [
+          {
+            kind: "push",
+            key: "t_9:pisa/t_9",
+            taskId: "t_9",
+            payload: "{}",
+            status: "failed",
+            result: null,
+            attempts: 10,
+            nextAt: 0,
+            lastError: "网络断开",
+            createdAt: 0,
+            updatedAt: 0,
+          },
+        ],
+      }),
+    );
+    const delivery = findings.find((f) => f.kind === "delivery");
+    expect(delivery?.taskIds).toEqual(["t_9"]);
+    expect(delivery?.disposition).toBe("missing");
+    expect(delivery?.note).toContain("推送");
+    expect(delivery?.note).toContain("网络断开");
+    expect(delivery?.action).toEqual({ kind: "retry-effect", effectKind: "push", key: "t_9:pisa/t_9" });
+
+    const text = formatReconcile(
+      { scope: "t_9", scopeRecorded: true, findings, outcomes: null, tasks: 1, repos: 1 },
+      "/pisa",
+    );
+    expect(text).toContain("交付未完成");
+    expect(text).toContain("/pisa reconcile t_9 --fix");
+  });
+
   test("预览文本给出差异与 --fix 提示", () => {
     const t = task({ id: "t_1", status: "cancelled", branch: "pisa/t_1" });
     const input = baseInput([t], {

@@ -174,6 +174,29 @@ export interface CapabilitiesConfig {
   repos?: Record<string, CapabilityProfile>;
 }
 
+/**
+ * 交付阶段的外部动作：提交、推送、建 PR。
+ * timeoutSec 是单个动作的超时；网络半挂时到点杀进程，任务按「已入队重试」收尾而不是永远卡住。
+ */
+export interface DeliveryConfig {
+  push: boolean;
+  pr: boolean;
+  commitName: string;
+  commitEmail: string;
+  /** 单个交付动作的超时秒数；缺省 120 */
+  timeoutSec?: number;
+}
+
+/** 交付动作缺省超时：足够一次正常推送，又不让半挂的连接占住槽位 */
+export const DEFAULT_DELIVERY_TIMEOUT_SEC = 120;
+
+/** 交付动作的毫秒超时；配置缺省或非法时退回默认值 */
+export function deliveryTimeoutMs(cfg: Pick<Config, "delivery">): number {
+  const sec = cfg.delivery.timeoutSec;
+  const valid = typeof sec === "number" && Number.isFinite(sec) && sec > 0 ? sec : DEFAULT_DELIVERY_TIMEOUT_SEC;
+  return Math.max(1, Math.round(valid * 1000));
+}
+
 export interface Config {
   trigger: string;
   /** 私聊里不带触发词也当成任务 */
@@ -195,7 +218,7 @@ export interface Config {
     /** 按仓库声明运行能力；未配置时用最紧的默认清单 */
     capabilities?: CapabilitiesConfig;
   };
-  delivery: { push: boolean; pr: boolean; commitName: string; commitEmail: string };
+  delivery: DeliveryConfig;
   /** 通知详细程度；progress=false 时只发接单/执行/完成等生命周期消息 */
   notifications?: { progress?: boolean };
   channels: { cli?: boolean; telegram?: { enabled: boolean; tokenEnv: string; proxy?: string } };
@@ -270,7 +293,13 @@ export const DEFAULT_CONFIG: Config = {
     idleTimeoutSec: 900,
     verifyTimeoutSec: DEFAULT_VERIFY_TIMEOUT_SEC,
   },
-  delivery: { push: false, pr: false, commitName: "pisa", commitEmail: "pisa@localhost" },
+  delivery: {
+    push: false,
+    pr: false,
+    commitName: "pisa",
+    commitEmail: "pisa@localhost",
+    timeoutSec: DEFAULT_DELIVERY_TIMEOUT_SEC,
+  },
   notifications: { progress: false },
   channels: { cli: true, telegram: { enabled: false, tokenEnv: "PISA_TELEGRAM_TOKEN", proxy: process.env.PISA_TELEGRAM_PROXY } },
   web: DEFAULT_WEB,

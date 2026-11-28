@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { Store } from "../src/store";
 import { Router, formatDuration } from "../src/router";
 import { formatStatusBoard } from "../src/status";
-import { GitDeliverer } from "../src/deliver";
+import { GitDeliverer, PUSH_PENDING } from "../src/deliver";
+import { EffectQueue } from "../src/effects";
 import { parseCommand, taskGuard, type Config } from "../src/config";
 import type { ChannelAdapter, IncomingMessage, Task, WorkerResult } from "../src/types";
 import type { WorkerRunner } from "../src/worker";
@@ -1251,5 +1252,134 @@ describe("执行器丢失与合并门禁", () => {
     await router.handle(msg("/pisa merge t_done"));
     expect(channel.sent.at(-1)!.text).toContain("还有 1 个任务在执行");
     store.close();
+  });
+});
+
+describe("交付超时与失败语义", () => {
+  let repo: string;
+  let stateDir: string;
+  let store: Store;
+  let channel: FakeChannel;
+  let cfg: Config;
+
+  beforeEach(() => {
+    repo = makeRepo();
+    stateDir = mkdtempSync(join(tmpdir(), "pisa-delivery-"));
+    store = new Store(":memory:");
+    channel = new FakeChannel();
+    cfg = {
+      ...makeCfg(repo, stateDir),
+      // 远端只用来让交付阶段认为「有地方可推」；实际推送由注入的钩子接管
+      delivery: { push: true, pr: false, commitName: "pisa", commitEmail: "pisa@localhost", timeoutSec: 0.2 },
+      repos: [{ alias: "demo", path: repo, baseBranch: "main", remote: "file:///dev/null/none.git" }],
+    };
+  });
+
+  afterEach(() => {
+    store.close();
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  test("推送永不返回：超时后任务成功、槽位释放、动作留在队列", async () => {
+    const deliverer = new GitDeliverer(cfg, { push: () => Promise.withResolvers<never>().promise });
+    const router = new Router({ cfg, store, worker: okWorker, deliverer, channel });
+
+    const started = Date.now();
+    await router.handle(msg("/pisa 推一个提交"));
+    await router.drainOnce();
+
+    const task = store.recentTasks()[0]!;
+    expect(task.status).toBe("succeeded");
+    expect(task.deliveryError).toBe(PUSH_PENDING);
+    // 超时设的是 200ms；git 提交本身还有开销，留出余量但不能拖到 worker 超时
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(router.slots().used).toBe(0);
+    expect(store.effectRow("push", `${task.id}:${task.branch}`)?.status).toBe("pending");
+  });
+
+  test("推送首轮抛错：任务不判失败，重试成功后补记账本", async () => {
+    let clock = 1_000_000;
+    const effects = new EffectQueue(store, { now: () => clock });
+    let calls = 0;
+    const deliverer = new GitDeliverer(cfg, {
+      push: () => {
+        calls += 1;
+        if (calls === 1) throw new Error("网络断开");
+        return { code: 0, out: "", err: "" };
+      },
+    });
+    const router = new Router({ cfg, store, worker: okWorker, deliverer, channel, effects });
+
+    await router.handle(msg("/pisa 推一个提交"));
+    await router.drainOnce();
+
+    const task = store.recentTasks()[0]!;
+    const key = `${task.id}:${task.branch}`;
+    expect(task.status).toBe("succeeded");
+    expect(task.deliveryError).toBe(PUSH_PENDING);
+    expect(store.effectRow("push", key)).toMatchObject({ status: "pending", attempts: 1 });
+    expect(store.effectsOf(task.id).some((e) => e.kind === "push")).toBe(false);
+
+    clock += 2_000;
+    expect(await effects.flush()).toEqual({ done: 1, failed: 0 });
+
+    expect(store.effectRow("push", key)?.status).toBe("done");
+    const ledger = store.effectsOf(task.id).map((e) => `${e.kind}:${e.target}`);
+    expect(ledger).toContain(`branch:${task.branch}`);
+    expect(ledger).toContain("push:origin");
+    expect(store.get(task.id)?.deliveryError).toBeNull();
+  });
+
+  test("重试耗尽：只提醒一次，/status 标记交付未完成，reconcile 给出重试命令", async () => {
+    let clock = 1_000_000;
+    const effects = new EffectQueue(store, { now: () => clock });
+    let calls = 0;
+    let fail = true;
+    const deliverer = new GitDeliverer(cfg, {
+      push: () => {
+        calls += 1;
+        if (fail) throw new Error("网络断开");
+        return { code: 0, out: "", err: "" };
+      },
+    });
+    const router = new Router({ cfg, store, worker: okWorker, deliverer, channel, effects });
+
+    await router.handle(msg("/pisa 推一个提交"));
+    await router.drainOnce();
+    const task = store.recentTasks()[0]!;
+    const key = `${task.id}:${task.branch}`;
+
+    for (let i = 0; i < 9; i += 1) {
+      clock += 60_000;
+      await effects.flush();
+    }
+
+    const row = store.effectRow("push", key)!;
+    expect(row.status).toBe("failed");
+    expect(row.attempts).toBe(10);
+    expect(calls).toBe(10);
+    expect(store.get(task.id)?.deliveryError).toBe(PUSH_PENDING);
+    expect(channel.sent.filter((m) => m.text.includes(PUSH_PENDING))).toHaveLength(1);
+
+    await router.handle(msg("/pisa status"));
+    expect(channel.sent.at(-1)!.text).toContain("交付未完成");
+
+    await router.handle(msg(`/pisa reconcile ${task.id}`));
+    const report = channel.sent.at(-1)!.text;
+    expect(report).toContain(task.id);
+    expect(report).toContain(`/pisa reconcile ${task.id} --fix`);
+
+    // 终止行不再被 flush 选中
+    expect(await effects.flush()).toEqual({ done: 0, failed: 0 });
+    expect(calls).toBe(10);
+
+    // --fix 重新入队后，下一次 flush 补发并撤掉缺口
+    fail = false;
+    await router.handle(msg(`/pisa reconcile ${task.id} --fix`));
+    expect(store.effectRow("push", key)).toMatchObject({ status: "pending", attempts: 0 });
+    expect(await effects.flush()).toEqual({ done: 1, failed: 0 });
+    expect(store.effectRow("push", key)?.status).toBe("done");
+    expect(store.get(task.id)?.deliveryError).toBeNull();
   });
 });

@@ -52,6 +52,10 @@
 | FR-010 | 任务失败或取消时丢弃它未完成的 effect，避免对已删除工作副本重试 |
 | FR-011 | 回帖失败不改变任务终态：任务按现状成功，effect 留在队列，日志注明入队重试 |
 | FR-012 | 建 PR 失败回退 `compare` 链接的既有行为不变：任务成功，effect 继续重试；成功后回填 `pr_url` |
+| FR-013 | 交付动作统一超时：`delivery.timeoutSec`（默认 120s）同时约束 `git`/`gh` 进程（`timeoutMs` → SIGKILL）与 outbox 处理器（`register(kind, handler, { timeoutMs })`，到点按失败收尾） |
+| FR-014 | 推送失败不判任务失败：`deliver` 捕获后在结果里带 `deliveryError`，任务照常 `succeeded`；动作留在 outbox 退避重试。`pr` 失败同样只记缺口 |
+| FR-015 | 缺口写入 `tasks.delivery_error`；任务没有未完成的 push/pr 行时（重试成功或从未失败）清空 |
+| FR-016 | 重试耗尽的交付动作：`/pisa status` 完成行标「交付未完成」，`/pisa reconcile` 列出任务与错因，`--fix` 把该行重置为 pending 并立即可执行；`flush` 不再选中已终止行 |
 
 ## 5. 非目标
 
@@ -66,4 +70,7 @@
 3. 新建 `EffectQueue`（模拟重启）、同一数据库，`flush` 能继续执行 pending 行
 4. gh 故障时任务仍然 `succeeded`，effect 留在队列；恢复后 `flush` 补发回帖并写账本
 5. 任务失败或取消后，它的未完成 effect 不再被执行
-6. `bun test` 与 `bunx tsc --noEmit` 通过
+6. 注入永不返回的 push 处理器、`delivery.timeoutSec=0.2`：任务在超时内 `succeeded`，`deliveryError="推送未完成，已入队重试"`，槽位归零，effect 行仍 `pending`
+7. 首轮 push 抛错：任务不判失败；退避到期 `flush` 成功后 `task_effects` 出现 push 与 branch，`delivery_error` 清空
+8. 连续失败到 `MAX_ATTEMPTS`：任务只留一条缺口提醒，`/status` 标「交付未完成」，`/pisa reconcile <任务号>` 列出该任务与 `--fix` 重试命令，后续 `flush` 不再执行该行
+9. `bun test` 与 `bunx tsc --noEmit` 通过

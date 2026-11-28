@@ -36,6 +36,8 @@ export interface TaskJson {
   prompt: string;
   summary: string | null;
   error: string | null;
+  /** 交付缺口说明；非 null 表示任务成功但推送/PR 仍在重试 */
+  deliveryError: string | null;
   createdAt: number;
   startedAt: number | null;
   endedAt: number | null;
@@ -62,6 +64,7 @@ export function taskJson(t: Task, now = Date.now()): TaskJson {
     prompt: t.prompt,
     summary: t.summary,
     error: t.error,
+    deliveryError: t.deliveryError ?? null,
     createdAt: t.createdAt,
     startedAt: t.startedAt,
     endedAt: t.endedAt,
@@ -114,6 +117,7 @@ export function formatStatusBoard(store: Store, slots: SlotState, now = Date.now
     const spent = formatDuration((t.endedAt ?? t.createdAt) - (t.startedAt ?? t.createdAt));
     const parts = [FINISHED_LABEL[t.status] ?? t.status, stageText(t), spent, t.repo, preview(t.prompt, 30)];
     if (t.prUrl) parts.push(t.prUrl);
+    if (t.deliveryError) parts.push("交付未完成");
     lines.push(parts.join(" · "));
   }
 

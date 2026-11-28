@@ -23,3 +23,12 @@
 - [x] T007 `docs/architecture.md` 模块表、交付与收尾步骤、落盘表更新
 - [x] T008 `CHANGELOG.md` 新增条目
 - [x] T009 `bun test` + `bunx tsc --noEmit` 全量通过
+
+## 交付超时与诚实失败（FR-013~016）
+
+- [x] T010 `delivery.timeoutSec` 配置 + `git`/`gh` 调用带 `timeoutMs`、`EffectQueue.register` 处理器时限 (FR-013)
+      验证：`bun test tests/effects.test.ts`
+- [x] T011 `deliver` 捕获 push/pr 失败改为 `deliveryError`，Router 写 `tasks.delivery_error` 并在重试成功后清空 (FR-014, FR-015)
+      验证：`bun test tests/deliver.test.ts tests/router.test.ts`
+- [x] T012 重试耗尽可见：`/status` 标记、`/pisa reconcile` 列出 + `--fix` 重新入队 (FR-016)
+      验证：`bun test tests/router.test.ts tests/reconcile.test.ts`

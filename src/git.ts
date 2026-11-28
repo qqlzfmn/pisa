@@ -104,7 +104,7 @@ export function changedFiles(workdir: string): string[] {
     .filter(Boolean);
 }
 
-export interface CommitResult extends ExecResult {
+export interface CommitResult extends ShResult {
   /** 实际进入本次提交的路径 */
   files: string[];
   /** 命中敏感路径、已用 `git reset` 剔出索引的路径 */
@@ -112,12 +112,18 @@ export interface CommitResult extends ExecResult {
 }
 
 /** `git add -A` 后剔除敏感路径再提交；全被拦下时不产生空提交 */
-export function commitAll(workdir: string, message: string, name: string, email: string): CommitResult {
-  const add = sh(["git", "-C", workdir, "add", "-A"]);
+export function commitAll(
+  workdir: string,
+  message: string,
+  name: string,
+  email: string,
+  timeoutMs?: number,
+): CommitResult {
+  const add = sh(["git", "-C", workdir, "add", "-A"], undefined, { timeoutMs });
   if (add.code !== 0) return { ...add, files: [], blocked: [] };
 
   const staged = stagedFiles(workdir);
-  if (!staged) return { code: -1, out: "", err: "读取索引失败", files: [], blocked: [] };
+  if (!staged) return { code: -1, out: "", err: "读取索引失败", timedOut: false, files: [], blocked: [] };
   const blocked = staged.filter(isSensitivePath);
   if (blocked.length > 0) {
     // 按 pathspec 分拣而不是信任 .gitignore：agent 可以改 .gitignore 把敏感文件放进索引
@@ -126,7 +132,7 @@ export function commitAll(workdir: string, message: string, name: string, email:
   }
   const files = staged.filter((path) => !isSensitivePath(path));
   // 全被拦下时不产生空提交
-  if (files.length === 0) return { code: 0, out: "", err: "", files, blocked };
+  if (files.length === 0) return { code: 0, out: "", err: "", timedOut: false, files, blocked };
 
   const commit = sh([
     "git",
@@ -147,8 +153,8 @@ export function remoteUrl(workdir: string): string {
   return sh(["git", "-C", workdir, "remote", "get-url", "origin"]).out;
 }
 
-export function pushBranch(workdir: string, branch: string): ExecResult {
-  return sh(["git", "-C", workdir, "push", "-u", "origin", branch]);
+export function pushBranch(workdir: string, branch: string, timeoutMs?: number): ShResult {
+  return sh(["git", "-C", workdir, "push", "-u", "origin", branch], undefined, { timeoutMs });
 }
 
 /** 分支是否已推到 origin：只看本地远端跟踪引用，不联网 */
@@ -218,10 +224,15 @@ export function hasGh(): boolean {
   return sh(["gh", "--version"]).code === 0;
 }
 
-export function createPr(
-  workdir: string,
-  opts: { title: string; body: string; base: string; head: string },
-): ExecResult {
+/** `gh pr create` 的参数：标题、正文、基底分支、来源分支 */
+export interface PrOptions {
+  title: string;
+  body: string;
+  base: string;
+  head: string;
+}
+
+export function createPr(workdir: string, opts: PrOptions, timeoutMs?: number): ShResult {
   return sh([
     "gh",
     "pr",
@@ -234,10 +245,10 @@ export function createPr(
     opts.base,
     "--head",
     opts.head,
-  ], workdir);
+  ], workdir, { timeoutMs });
 }
 
 /** 分支上已有的开放 PR：远端状态即幂等键，崩溃重试时认领而不是再造一个 */
-export function findPr(workdir: string, branch: string): ExecResult {
-  return sh(["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url", "--jq", ".[0].url"], workdir);
+export function findPr(workdir: string, branch: string, timeoutMs?: number): ShResult {
+  return sh(["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url", "--jq", ".[0].url"], workdir, { timeoutMs });
 }

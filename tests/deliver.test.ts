@@ -2,7 +2,7 @@ import { describe, expect, test, beforeEach, afterEach } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GitDeliverer } from "../src/deliver";
+import { GitDeliverer, PUSH_PENDING } from "../src/deliver";
 import { EffectQueue } from "../src/effects";
 import { Store } from "../src/store";
 import { Router } from "../src/router";
@@ -180,6 +180,44 @@ describe("GitDeliverer 敏感路径分拣", () => {
     } finally {
       rmSync(bare, { recursive: true, force: true });
     }
+  });
+});
+
+describe("推送失败只记缺口", () => {
+  let repo: string;
+  let stateDir: string;
+
+  beforeEach(() => {
+    repo = makeRepo();
+    stateDir = mkdtempSync(join(tmpdir(), "pisa-deliver-pending-"));
+  });
+
+  afterEach(() => {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  test("push 抛错时不向外抛，交付结果带缺口说明、动作留在队列", async () => {
+    expect(sh(["git", "-C", repo, "branch", "pisa/parent", "main"]).code).toBe(0);
+    const workdir = join(stateDir, "wt");
+    expect(createWorktree(repo, workdir, "pisa/parent").code).toBe(0);
+    writeFileSync(join(workdir, "a.txt"), "changed\n");
+    const base = makeCfg(repo, stateDir, true);
+    const cfg: Config = { ...base, repos: [{ ...base.repos[0]!, remote: "file:///none" }] };
+    const deliverer = new GitDeliverer(cfg, {
+      push: () => {
+        throw new Error("网络断开");
+      },
+    });
+    const store = new Store(":memory:");
+    const queue = new EffectQueue(store).register("push", deliverer.effectHandlers().push);
+
+    const res = await deliverer.deliver({ ...baseTask, id: "t_pending", branch: "pisa/parent" }, workdir, cfg.repos[0]!, queue);
+
+    expect(res.deliveryError).toBe(PUSH_PENDING);
+    expect(res.pushed).toBe(false);
+    expect(store.effectRow("push", "t_pending:pisa/parent")).toMatchObject({ status: "pending", attempts: 1 });
+    store.close();
   });
 });
 

@@ -5,6 +5,7 @@ import type { CommandKind, Config, RepoConfig } from "./config";
 import {
   DEFAULT_ENV_ALLOW,
   DEFAULT_VERIFY_TIMEOUT_SEC,
+  deliveryTimeoutMs,
   githubRepos,
   parseCommand,
   repoByAlias,
@@ -17,7 +18,7 @@ import type { EffectRow, Store } from "./store";
 import { workerEnv, type WorkerRunner } from "./worker";
 import { resolveCapabilities } from "./capabilities";
 import type { Deliverer } from "./deliver";
-import { EffectQueue, type CommentPayload, type PrPayload, type PushPayload } from "./effects";
+import { EffectQueue, type CommentPayload, type OutboxKind, type PrPayload, type PushPayload } from "./effects";
 import { createWorktree, currentBranch, deleteBranch, isGitRepo, listWorktrees, localBranches, remoteBranches, remoteUrl, removeWorktree, sh } from "./git";
 import {
   defaultRunner,
@@ -134,18 +135,35 @@ export class Router {
   /** 注册外部动作；成功时顺手记账本，重启后的重放走同一条路径 */
   private registerEffects(deliverer: Deliverer): void {
     const handlers = deliverer.effectHandlers();
+    const timeoutMs = deliveryTimeoutMs(this.deps.cfg);
     this.effects
-      .register("push", async (p) => {
-        await handlers.push(p);
-        this.deps.store.effect(p.taskId, "push", "origin", p.branch);
-        return null;
-      })
-      .register("pr", async (p) => {
-        const res = await handlers.pr(p);
-        this.bookPr(p.taskId, p.repo, res.url);
-        return res;
-      })
+      .register(
+        "push",
+        async (p, row) => {
+          await handlers.push(p, row);
+          this.deps.store.effect(p.taskId, "push", "origin", p.branch);
+          this.settleDelivery(row);
+          return null;
+        },
+        { timeoutMs },
+      )
+      .register(
+        "pr",
+        async (p, row) => {
+          const res = await handlers.pr(p, row);
+          this.bookPr(p.taskId, p.repo, res.url);
+          this.settleDelivery(row);
+          return res;
+        },
+        { timeoutMs },
+      )
       .register("comment", (p) => this.commentEffect(p));
+  }
+
+  /** 交付动作补齐后撤掉任务上的缺口说明；还有别的 push/pr 行没收尾时保留 */
+  private settleDelivery(row: EffectRow): void {
+    if (!row.taskId) return;
+    if (!this.deps.store.hasOpenDeliveryEffects(row.taskId, row)) this.deps.store.clearDeliveryError(row.taskId);
   }
 
   /** 交付拿到 PR 链接：账本记 PR 并回填 pr_url；effect 与无改动时认领的路径共用 */
@@ -805,10 +823,21 @@ export class Router {
     const worktreeRoot = resolve(cfg.stateDir, "worktrees");
     const { repos, worktrees } = this.reconcileRealities(worktreeRoot);
     const tasks = store.allTasks();
-    const findings = planReconcile({ tasks, repos, worktrees, worktreeRoot, scope });
+    const findings = planReconcile({
+      tasks,
+      repos,
+      worktrees,
+      worktreeRoot,
+      scope,
+      failedEffects: store.failedDeliveryEffects(),
+    });
 
     const outcomes = fix
-      ? applyReconcile(findings, { runner: this.deps.ghRunner ?? defaultRunner, worktreeRoot })
+      ? applyReconcile(findings, {
+          runner: this.deps.ghRunner ?? defaultRunner,
+          worktreeRoot,
+          retryEffect: (kind, key) => this.effects.retry(kind as OutboxKind, key),
+        })
       : null;
 
     const report = {
@@ -1499,10 +1528,14 @@ export class Router {
       summary: result.summary,
       branch: delivery.branch ?? branch,
       prUrl: delivery.prUrl ?? null,
+      deliveryError: delivery.deliveryError ?? null,
       endedAt: this.now(),
     });
     this.dropWorktree(repo.path, task, workdir);
-    log.write("done", `files=${delivery.files.length} pushed=${delivery.pushed}`);
+    log.write(
+      "done",
+      `files=${delivery.files.length} pushed=${delivery.pushed}${delivery.deliveryError ? ` delivery=${delivery.deliveryError}` : ""}`,
+    );
     await this.replyToSource(task, result.summary, log);
 
     const fresh = store.get(task.id);
@@ -1513,6 +1546,8 @@ export class Router {
     if (result.violations?.length) lines.push(`⛔ 能力越界 ${result.violations.length} 次（已写进任务记录）`);
     if (delivery.branch) lines.push(`分支：${delivery.branch}`);
     if (delivery.prUrl) lines.push(`链接：${delivery.prUrl}`);
+    // 交付失败只提醒一次：动作在 outbox 里继续重试，/status 带「交付未完成」标记
+    if (delivery.deliveryError) lines.push(`⚠️ ${delivery.deliveryError}`);
     if (fresh?.sessionId) lines.push(`会话：${fresh.sessionId.slice(0, 8)}`);
     await this.reply(task.chatId, lines.join("\n\n"), task.id);
   }

@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   capabilities     TEXT,
   summary          TEXT,
   error            TEXT,
+  delivery_error   TEXT,
   created_at       INTEGER NOT NULL,
   started_at       INTEGER,
   ended_at         INTEGER,
@@ -184,6 +185,7 @@ interface Row {
   capabilities: string | null;
   summary: string | null;
   error: string | null;
+  delivery_error: string | null;
   created_at: number;
   started_at: number | null;
   ended_at: number | null;
@@ -273,6 +275,7 @@ function toTask(r: Row): Task {
     capabilities: parseCapabilities(r.capabilities),
     summary: r.summary,
     error: r.error,
+    deliveryError: r.delivery_error,
     createdAt: r.created_at,
     startedAt: r.started_at,
     endedAt: r.ended_at,
@@ -327,6 +330,9 @@ export class Store {
     }
     if (!cols.some((c) => c.name === "capabilities")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN capabilities TEXT");
+    }
+    if (!cols.some((c) => c.name === "delivery_error")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN delivery_error TEXT");
     }
     this.backfillTriggers();
   }
@@ -486,6 +492,43 @@ export class Store {
   /** 任务终止：它未完成的外部动作不再重试 */
   dropPendingEffects(taskId: string): number {
     return this.db.run("DELETE FROM effects WHERE task_id = ? AND status = 'pending'", [taskId]).changes;
+  }
+
+  /**
+   * 交付类（push/pr）还没收尾的行：决定「交付未完成」标记什么时候撤掉。
+   * ignore 用于刚执行完、尚未写成 done 的那一行。
+   */
+  hasOpenDeliveryEffects(taskId: string, ignore?: { kind: string; key: string }): boolean {
+    const row = this.db
+      .query(
+        `SELECT 1 AS hit FROM effects
+         WHERE task_id = ? AND kind IN ('push','pr') AND status != 'done'
+           AND NOT (kind = ? AND key = ?) LIMIT 1`,
+      )
+      .get(taskId, ignore?.kind ?? "", ignore?.key ?? "") as { hit: number } | null;
+    return row !== null;
+  }
+
+  /** 重试次数耗尽、不会再被 flush 选中的交付行；reconcile 据此提示人工重试 */
+  failedDeliveryEffects(): EffectRow[] {
+    const rows = this.db
+      .query("SELECT * FROM effects WHERE kind IN ('push','pr') AND status = 'failed' ORDER BY updated_at")
+      .all() as EffectDbRow[];
+    return rows.map(toEffect);
+  }
+
+  /** 人工重试已终止的行：清零尝试次数并立即可执行；不是 failed 行时返回 false */
+  retryEffect(kind: string, key: string, at: number): boolean {
+    const res = this.db.run(
+      "UPDATE effects SET status = 'pending', attempts = 0, next_at = ?, last_error = NULL, updated_at = ? WHERE kind = ? AND key = ? AND status = 'failed'",
+      [at, at, kind, key],
+    );
+    return res.changes > 0;
+  }
+
+  /** 交付补齐后撤掉任务上的缺口说明 */
+  clearDeliveryError(taskId: string): void {
+    this.db.run("UPDATE tasks SET delivery_error = NULL WHERE id = ?", [taskId]);
   }
 
   /** 跨重启的单值状态（心跳、轮询游标）；调用方自己约定 key */
@@ -746,6 +789,7 @@ export class Store {
       priority: "priority",
       summary: "summary",
       error: "error",
+      deliveryError: "delivery_error",
       startedAt: "started_at",
       endedAt: "ended_at",
     };

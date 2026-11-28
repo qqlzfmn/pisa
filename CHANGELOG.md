@@ -23,6 +23,7 @@
 
 ### 修复
 
+- 交付不再假装成功：提交/推送/建 PR 全部受 `delivery.timeoutSec`（默认 120s）约束，`git`/`gh` 到点 SIGKILL，outbox 处理器也有时限，网络半挂不再永久占住槽位；`push` 首轮失败不再把任务判 `failed`、也不会丢掉刚入队的动作，而是任务照常成功、`tasks.delivery_error` 写下「推送未完成，已入队重试」，退避重试成功后自动清空并补记账本；重试耗尽时 `/pisa status` 在该行标「交付未完成」，`/pisa reconcile <任务号>` 列出错因并可用 `--fix` 重新入队（`src/config.ts`、`src/git.ts`、`src/effects.ts`、`src/deliver.ts`、`src/store.ts`、`src/router.ts`、`src/status.ts`、`src/reconcile.ts`）
 - 恢复前重校验：`/pisa resume` 按任务记录的来源与原发起人用当前策略重判，并重跑白名单与仓库检查；降权、名单外或来源关闭时拒绝恢复并回 `旧版本 → 当前版本`（此前被降权的用户仍能拉起中断任务）
 - 探针告警跨重启幂等：失败签名与触发时间写入 `meta` 的 `probe:<jobId>`，`eventId` 由签名与冷却窗口推导；崩溃循环重启不再为同一故障重复开单、重复提 PR
 - webhook 事件号越界占用：`eventId` 必须以 `webhook:` 开头，`cron:` / `github:comment:` / `telegram:` 等通道命名空间返回 400，避免持有 webhook token 的一方先占定时任务与评论派活的键；token 改常量时间比较（长度不等 403），正文上限 64 KiB（413）

@@ -1,15 +1,17 @@
 import { existsSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { Task, TaskStatus } from "./types";
+import type { EffectRow } from "./store";
 import { closePr, prNumberFromIssueUrl, type Runner } from "./github";
 import { sh } from "./git";
 
 /**
  * 资源对账：任务记录（DB）与实际资源（分支、工作副本、PR）逐项比对。
+ * 交付缺口（outbox 里已终止的推送/PR）也在这里对：任务显示成功但动作没发生。
  * 计划是纯函数，实际状态由调用方探测后传入，测试直接构造。
  */
 
-export type ReconcileKind = "worktree" | "local-branch" | "remote-branch" | "pr";
+export type ReconcileKind = "worktree" | "local-branch" | "remote-branch" | "pr" | "delivery";
 
 /** fixable 可清理；keep 有意保留；missing 任务需要但资源缺失；unknown 外部状态查不到 */
 export type Disposition = "fixable" | "keep" | "missing" | "unknown";
@@ -18,7 +20,8 @@ export type ReconcileAction =
   | { kind: "remove-worktree"; repoPath: string | null; path: string }
   | { kind: "delete-local-branch"; repoPath: string; branch: string }
   | { kind: "delete-remote-branch"; repoPath: string; branch: string }
-  | { kind: "close-pr"; repo: string; number: number };
+  | { kind: "close-pr"; repo: string; number: number }
+  | { kind: "retry-effect"; effectKind: string; key: string };
 
 export interface Finding {
   kind: ReconcileKind;
@@ -65,6 +68,8 @@ export interface ReconcileInput {
   worktreeRoot: string;
   /** 只对账这一任务号；null 表示全部 */
   scope?: string | null;
+  /** 重试耗尽的交付动作（push/pr）；存在即说明任务成功但交付没发生 */
+  failedEffects?: EffectRow[];
 }
 
 const ACTIVE: ReadonlySet<TaskStatus> = new Set<TaskStatus>(["queued", "running", "paused"]);
@@ -90,7 +95,11 @@ const KIND_ORDER: Record<ReconcileKind, number> = {
   "local-branch": 1,
   "remote-branch": 2,
   pr: 3,
+  delivery: 4,
 };
+
+/** 交付动作的中文名：reconcile 的说明直接用它 */
+const EFFECT_TEXT: Record<string, string> = { push: "推送", pr: "PR" };
 
 interface Verdict {
   disposition: Disposition;
@@ -293,6 +302,22 @@ export function planReconcile(input: ReconcileInput): Finding[] {
     }
   }
 
+  // 交付缺口：推送/PR 重试耗尽，任务记录却是成功；列出来并给出人工重试入口
+  for (const row of input.failedEffects ?? []) {
+    const task = row.taskId ? byId.get(row.taskId) : undefined;
+    if (!task) continue;
+    const reason = row.lastError ? `（${row.lastError}）` : "";
+    findings.push({
+      kind: "delivery",
+      target: task.id,
+      repo: task.repo,
+      taskIds: [task.id],
+      disposition: "missing",
+      note: `交付未完成：${EFFECT_TEXT[row.kind] ?? row.kind}重试 ${row.attempts} 次仍失败${reason}`,
+      action: { kind: "retry-effect", effectKind: row.kind, key: row.key },
+    });
+  }
+
   const sorted = findings.sort(
     (a, b) =>
       KIND_ORDER[a.kind] - KIND_ORDER[b.kind] ||
@@ -379,8 +404,11 @@ export function formatReconcile(report: ReconcileReport, trigger: string): strin
     return lines.join("\n");
   }
   const fixable = counts.get("fixable") ?? 0;
-  if (fixable > 0) lines.push("", `执行清理：${trigger} reconcile${scopeArg} --fix`);
-  else if (findings.length === 0) lines.push("", "没有发现差异。");
+  const delivery = findings.filter((f) => f.kind === "delivery").length;
+  if (fixable > 0 || delivery > 0) {
+    const what = [fixable > 0 ? "清理残留" : "", delivery > 0 ? "重试未完成的交付" : ""].filter(Boolean).join("并");
+    lines.push("", `${what}：${trigger} reconcile${scopeArg} --fix`);
+  } else if (findings.length === 0) lines.push("", "没有发现差异。");
   return lines.join("\n");
 }
 
@@ -388,6 +416,8 @@ export interface ReconcileApplyDeps {
   runner: Runner;
   /** 工作副本根目录：只在这里递归删目录 */
   worktreeRoot: string;
+  /** 重排一条已终止的交付动作；不提供时该类差异只报告不执行 */
+  retryEffect?: (kind: string, key: string) => boolean;
 }
 
 /** 逐条执行，失败不中断后续：部分失败能修正后重试 */
@@ -426,6 +456,10 @@ function run(action: ReconcileAction, deps: ReconcileApplyDeps): { ok: boolean; 
     case "close-pr": {
       const res = closePr(deps.runner, action.repo, action.number);
       return res.ok ? { ok: true } : { ok: false, error: res.error.slice(0, 300) };
+    }
+    case "retry-effect": {
+      if (!deps.retryEffect) return { ok: false, error: "当前入口不支持重试交付动作" };
+      return deps.retryEffect(action.effectKind, action.key) ? { ok: true } : { ok: false, error: "动作已不在待重试状态" };
     }
   }
 }

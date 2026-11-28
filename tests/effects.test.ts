@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/store";
-import { EffectQueue, effectBackoff } from "../src/effects";
+import { EffectQueue, EffectTimeoutError, effectBackoff } from "../src/effects";
 
 /** 推送类 payload 的最小样例 */
 function pushPayload(taskId = "t1") {
@@ -186,5 +186,48 @@ describe("EffectQueue", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test("注册时限到点：调用方拿到超时错误，动作留在队列等重试", async () => {
+    const store = new Store(":memory:");
+    let clock = 1_000;
+    const queue = new EffectQueue(store, { now: () => clock, onError: () => {} });
+    queue.register("push", () => Promise.withResolvers<null>().promise, { timeoutMs: 20 });
+
+    await expect(queue.exec("push", "k", "t1", pushPayload())).rejects.toBeInstanceOf(EffectTimeoutError);
+
+    const row = store.effectRow("push", "k")!;
+    expect(row.status).toBe("pending");
+    expect(row.attempts).toBe(1);
+    expect(row.lastError).toContain("超时");
+    store.close();
+  });
+
+  test("retry 把终止行放回队列并清零尝试次数", async () => {
+    const store = new Store(":memory:");
+    let clock = 1_000;
+    const queue = new EffectQueue(store, { now: () => clock, onError: () => {} });
+    let fail = true;
+    let runs = 0;
+    queue.register("push", async () => {
+      runs += 1;
+      if (fail) throw new Error("一直失败");
+      return null;
+    });
+
+    await expect(queue.exec("push", "k", "t1", pushPayload())).rejects.toThrow("一直失败");
+    for (let i = 0; i < 20; i += 1) {
+      clock += 60_000;
+      await queue.flush();
+    }
+    expect(store.effectRow("push", "k")?.status).toBe("failed");
+
+    fail = false;
+    expect(queue.retry("push", "k")).toBe(true);
+    expect(store.effectRow("push", "k")).toMatchObject({ status: "pending", attempts: 0 });
+    expect(await queue.flush()).toEqual({ done: 1, failed: 0 });
+    expect(runs).toBe(11);
+    expect(store.effectRow("push", "k")?.status).toBe("done");
+    store.close();
   });
 });
