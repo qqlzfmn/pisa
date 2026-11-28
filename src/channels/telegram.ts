@@ -81,8 +81,9 @@ export class TelegramChannel implements ChannelAdapter {
   }
 
   async send(chatId: string, text: string): Promise<DeliveryReceipt> {
-    // 被 Telegram 限流时静默跳过，避免把 429 传染给调用方
-    if (Date.now() < this.sendAfter) return {};
+    // 429 后的冷却期必须明确失败：静默返回空回执会被当成送达，生命周期回执就此丢失
+    const waiting = Math.ceil((this.sendAfter - Date.now()) / 1000);
+    if (waiting > 0) throw new Error(`Telegram 限流冷却中，${waiting}s 后再试`);
     const limit = 3800;
     let last: DeliveryReceipt = {};
     for (let i = 0; i < text.length; i += limit) {

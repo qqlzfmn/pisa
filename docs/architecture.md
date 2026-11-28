@@ -60,7 +60,7 @@ core 内部模块关系：
 | `capabilities.ts` | 按仓库解析运行能力清单（目录、环境变量、域名、GUI、禁止命令）；Worker、guard、提示词与任务记录共用一份 | `resolveCapabilities()`、`capabilityEnv()`、`describeCapabilities()` |
 | `adapters/` | 把 pisa 的任务翻译成某个 agent 的命令行与输出格式 | `getAdapter(name)` |
 | `deliver.ts` | 提交 → 推送 → 开 PR；推送与建 PR 交给 outbox 执行 | `GitDeliverer.deliver()`、`effectHandlers()` |
-| `effects.ts` | 外部动作 outbox：先落库再执行，按 `(kind,key)` 去重，失败指数退避，重启后重放 | `EffectQueue.exec()`、`start()/stop()`、`cancelTask()` |
+| `effects.ts` | 外部动作 outbox：先落库再执行，按 `(kind,key)` 去重，失败指数退避，重启后重放；`notify` 承载生命周期回执 | `EffectQueue.exec()`、`start()/stop()`、`cancelTask()` |
 | `git.ts` | worktree、分支、提交、推送的封装 | `sh()` 之上的命令封装；`merge`、`rev-parse` 这类一次性命令在 `router.ts` 里直接调 `sh` |
 | `github.ts` | 所有 `gh` 调用与回帖去重标记 | 测试可注入 `Runner` |
 | `github-watcher.ts` | 轮询 GitHub 评论与 open PR，把命中触发词的评论、未评审的 PR 版本转成事件 | 构造时注入 `enqueue` |
@@ -118,6 +118,7 @@ cancelled ─┘
 - 终态只有 `rewound` 这一条出边，运行态无法回退；撤销完的任务不能再 resume。
 - 状态写入只有三个来源：事件驱动的 `runTask`、重启时的 `recoverInterrupted`、请求者发起的 `cancel`/`resume`/`rewind`。关停路径刻意不写状态。
 - 对外的写动作（推送、建 PR、回帖）只经 `EffectQueue.exec`：先按 `(kind,key)` 写 `effects` 行再执行，同一个键至多执行一次；失败留行退避重试（2s 起翻倍、60s 封顶、最多 10 次），进程重启后继续。
+- 必须说的四句话（接单/失败/完成/取消）同样只经 `EffectQueue.exec("notify", "<taskId>:<milestone>")`：状态先落库再发送，没送到就留行补发；终态回执不越过仍待补送的接单回执（`EffectDeferred` 不消耗重试次数）。命令回执与过程消息仍直发，不进队列。
 
 恢复语义（对应 005）：
 
@@ -130,7 +131,7 @@ cancelled ─┘
 | 重启后遗留 `queued` | — | 由 `fill()` 继续认领，自动执行 | 队列在数据库里，不在内存里 |
 | 重启后 `paused` | — | 保持，等 `resume` 或 `cancel`（`rewind` 要求先取消） | 人工决定，避免自动重跑产生第二个 PR |
 | 停机期间到达的事件 | — | 丢失（内存队列为空，事件不落盘等待） | 只有已 `insertTask` 的任务会恢复 |
-| 重启时 `effects` 里仍有 `pending` 行 | — | 立即重放，之后每 1s 扫一次到期行 | 动作幂等：推送、按 head 认领 PR、回帖标记；`EffectQueue.start()` |
+| 重启时 `effects` 里仍有 `pending` 行 | — | 立即重放，之后每 1s 扫一次到期行 | 动作幂等：推送、按 head 认领 PR、回帖标记；生命周期回执按 `<taskId>:<milestone>` 去重，重放不会说两遍；`EffectQueue.start()` |
 
 `resume` 的字段语义：`baseRef` 指上一轮分支（worktree 从这里拉出）；`context` 是注入提示词的上一轮摘要；`branch`/`prUrl` 在 PR 评论续跑时指向父任务的同一分支与同一 PR，避免同一需求出现两个 PR。
 
@@ -173,7 +174,7 @@ cancelled ─┘
 | `pisa.db` `triggers` | 触发身份（线程 / 消息 / 版本 / 载荷）与归属任务 | 永不 |
 | `pisa.db` `events` | 定时与保留任务的占位键 | 超出保留期的终态任务对应行 |
 | `pisa.db` `task_effects` | 仍在生效的分支/推送/PR/回帖/合并 | 撤销或清理时逐条删 |
-| `pisa.db` `effects` | 外部动作队列：推送、建 PR、回帖的待执行/已完成/已终止行 | 不自动清理；任务失败或取消时删该任务的未完成行 |
+| `pisa.db` `effects` | 外部动作队列：推送、建 PR、回帖、生命周期回执的待执行/已完成/已终止行 | 不自动清理；任务失败或取消时删该任务的未完成行（`notify` 除外，它不依赖工作副本） |
 | `.pisa/logs/<taskId>.log` | 阶段日志（脱敏） | 不自动清理 |
 | `.pisa/progress/<taskId>.jsonl` | 工具级进度 | 不自动清理 |
 | `.pisa/worktrees/<taskId>` | 工作副本 | 成功、失败、运行中取消后删除；`paused`、重启时按取消请求置 `cancelled` 的任务及其后续取消保留 |
@@ -282,7 +283,7 @@ interface ChannelAdapter {
 }
 ```
 
-`send` 返回的 `messageId` 会写进 `task_messages`，这是「回复某条消息即续跑」的数据基础；不返回就没有该能力。通道选择在 `src/index.ts` 是显式分支（`--channel cli`、`telegram.enabled`、`channels.cli`），没有 registry：新增通道要改装配代码。这是目前唯一与适配器不对称的地方，代价是 `index.ts` 里多一个分支，收益是启动路径一眼可读。
+`send` 返回的 `messageId` 会写进 `task_messages`，这是「回复某条消息即续跑」的数据基础；不返回就没有该能力。发送失败必须抛错，不能返回空回执冒充送达：生命周期回执靠这个信号决定要不要补发（`TelegramChannel` 在 429 冷却期内即抛错）。通道选择在 `src/index.ts` 是显式分支（`--channel cli`、`telegram.enabled`、`channels.cli`），没有 registry：新增通道要改装配代码。这是目前唯一与适配器不对称的地方，代价是 `index.ts` 里多一个分支，收益是启动路径一眼可读。
 
 ### 4.4 其它可注入点
 

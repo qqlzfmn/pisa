@@ -10,6 +10,7 @@ import { parseCommand, taskGuard, type Config } from "../src/config";
 import type { ChannelAdapter, IncomingMessage, Task, WorkerResult } from "../src/types";
 import type { WorkerRunner } from "../src/worker";
 import { sh, changedFiles, createWorktree } from "../src/git";
+import { EffectQueue } from "../src/effects";
 
 class FakeChannel implements ChannelAdapter {
   name = "fake";
@@ -144,8 +145,8 @@ describe("Router", () => {
     rmSync(stateDir, { recursive: true, force: true });
   });
 
-  function build(worker: WorkerRunner, now?: () => number) {
-    return new Router({ cfg, store, worker, deliverer: new GitDeliverer(cfg), channel, now });
+  function build(worker: WorkerRunner, now?: () => number, effects?: EffectQueue, ch: ChannelAdapter = channel) {
+    return new Router({ cfg, store, worker, deliverer: new GitDeliverer(cfg), channel: ch, effects, now });
   }
 
   /** 直接落一条任务，用于构造续跑/占用场景 */
@@ -1339,4 +1340,140 @@ describe("执行器丢失与合并门禁", () => {
     expect(channel.sent.at(-1)!.text).toContain("还有 1 个任务在执行");
     store.close();
   });
+});
+
+describe("生命周期回执", () => {
+  let repo: string;
+  let stateDir: string;
+  let store: Store;
+  let channel: FakeChannel;
+  let cfg: Config;
+
+  /** 前 failures 次发送抛 429 的通道：sent 只记真正送达的消息 */
+  class ThrottledChannel extends FakeChannel {
+    attempts: string[] = [];
+    constructor(private failures = 1) {
+      super();
+    }
+    override async send(chatId: string, text: string): Promise<{ messageId: string }> {
+      this.attempts.push(text);
+      if (this.failures > 0) {
+        this.failures -= 1;
+        throw new Error("Telegram sendMessage: Too Many Requests: retry after 30");
+      }
+      return super.send(chatId, text);
+    }
+  }
+
+  beforeEach(() => {
+    repo = makeRepo();
+    stateDir = mkdtempSync(join(tmpdir(), "pisa-state-"));
+    store = new Store(":memory:");
+    channel = new FakeChannel();
+    cfg = makeCfg(repo, stateDir);
+  });
+
+  afterEach(() => {
+    store.close();
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  test("回执首轮 429：补发后接单与完成各一条", async () => {
+    let clock = 1_000_000;
+    const queue = new EffectQueue(store, { now: () => clock });
+    const throttled = new ThrottledChannel();
+    const router = new Router({ cfg, store, worker: okWorker, deliverer: new GitDeliverer(cfg), channel: throttled, effects: queue, now: () => clock });
+
+    await router.handle(msg("/pisa 新建 out.txt"));
+    const task = store.recentTasks()[0]!;
+    // 接单回执没丢：429 后落库待重试
+    expect(throttled.attempts[0]).toContain("已接单");
+    expect(store.effectRow("notify", `${task.id}:accepted`)).toMatchObject({ status: "pending", attempts: 1 });
+
+    await router.drainOnce();
+    // 终态回执不越过还没送达的接单回执
+    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("pending");
+    expect(throttled.sent.some((s) => s.text.startsWith("✅"))).toBe(false);
+
+    clock += 5_000;
+    await queue.flush();
+    clock += 1;
+    await queue.flush();
+
+    const texts = throttled.sent.map((s) => s.text);
+    expect(texts.filter((t) => t.includes("已接单"))).toHaveLength(1);
+    expect(texts.filter((t) => t.startsWith("✅"))).toHaveLength(1);
+    expect(texts.findIndex((t) => t.includes("已接单"))).toBeLessThan(texts.findIndex((t) => t.startsWith("✅")));
+    expect(store.effectRow("notify", `${task.id}:accepted`)?.status).toBe("done");
+    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("done");
+  });
+
+  test("状态落库后、发送前退出：重启补发一次，不重复", async () => {
+    let clock = 1_000_000;
+    const dead = new ThrottledChannel(Number.POSITIVE_INFINITY);
+    const first = new Router({ cfg, store, worker: okWorker, deliverer: new GitDeliverer(cfg), channel: dead, effects: new EffectQueue(store, { now: () => clock }), now: () => clock });
+    await first.handle(msg("/pisa 新建 out.txt"));
+    await first.drainOnce();
+    const task = store.recentTasks()[0]!;
+    // 状态已落库，回执一条都没送出去
+    expect(store.get(task.id)!.status).toBe("succeeded");
+    expect(dead.sent).toHaveLength(0);
+    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("pending");
+
+    // 重启：同一数据库、新队列与新 Router，通道恢复
+    const healthy = new FakeChannel();
+    const queue = new EffectQueue(store, { now: () => clock });
+    new Router({ cfg, store, worker: okWorker, deliverer: new GitDeliverer(cfg), channel: healthy, effects: queue, now: () => clock });
+    clock += 5_000;
+    await queue.flush();
+    clock += 1;
+    await queue.flush();
+
+    expect(healthy.sent.map((s) => s.text.split("\n")[0])).toEqual([`已接单 · ${task.id}`, `✅ ${task.id} 完成`]);
+    await queue.flush();
+    expect(healthy.sent).toHaveLength(2);
+    expect(store.effectRow("notify", `${task.id}:accepted`)?.status).toBe("done");
+    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("done");
+  });
+
+  test(
+    "过程消息不进队列，消息条数与改动前相同",
+    async () => {
+      cfg.notifications = { progress: true };
+      const queue = new EffectQueue(store, { now: () => 1_000_000 });
+      const started = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const worker: WorkerRunner = {
+        async run(task, workdir) {
+          mkdirSync(join(stateDir, "progress"), { recursive: true });
+          writeFileSync(
+            join(stateDir, "progress", `${task.id}.jsonl`),
+            '{"type":"session","sessionId":"s1"}\n{"type":"tool","tool":"bash","detail":"git status"}\n',
+          );
+          started.resolve();
+          await gate.promise;
+          writeFileSync(join(workdir, "out.txt"), "hi\n");
+          return { ok: true, summary: "ok", exitCode: 0 };
+        },
+      };
+      const router = new Router({ cfg, store, worker, deliverer: new GitDeliverer(cfg), channel, effects: queue });
+      await router.handle(msg("/pisa 有声执行"));
+      const task = store.recentTasks()[0]!;
+      const drain = router.drainOnce();
+      await started.promise;
+      await Bun.sleep(4200); // 两个轮询周期，同一行只转发一次
+      gate.resolve();
+      await drain;
+
+      const texts = channel.sent.map((s) => s.text);
+      expect(texts.filter((t) => t.includes("🛠 git status"))).toHaveLength(1);
+      expect(texts).toHaveLength(4); // 接单 + 开始执行 + 进度 + 完成
+      // 只有两个里程碑进了 outbox，其余消息照旧直发
+      expect(store.effectRow("notify", `${task.id}:accepted`)?.status).toBe("done");
+      expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("done");
+      expect(store.dueEffects(1_000_000, ["notify"])).toEqual([]);
+    },
+    15_000,
+  );
 });

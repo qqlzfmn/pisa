@@ -1,7 +1,7 @@
 import type { EffectRow, Store } from "./store";
 
 /** 需要「先落库再执行」的外部动作 */
-export type OutboxKind = "push" | "pr" | "comment";
+export type OutboxKind = "push" | "pr" | "comment" | "notify";
 
 export interface PushPayload {
   taskId: string;
@@ -29,18 +29,39 @@ export interface CommentPayload {
   body: string;
 }
 
+/** 生命周期里程碑：必须说的四句话，接单在前、其余终态在后 */
+export type NotifyMilestone = "accepted" | "failed" | "done" | "cancelled";
+
+export interface NotifyPayload {
+  taskId: string;
+  milestone: NotifyMilestone;
+  chatId: string;
+  /** 正文入队时定型：重试补发说的是当时的结论，不再读任务状态 */
+  text: string;
+  /** 送达后把消息 id 绑回任务：回复这条消息即可续跑 */
+  link: boolean;
+}
+
 export interface OutboxPayloads {
   push: PushPayload;
   pr: PrPayload;
   comment: CommentPayload;
+  notify: NotifyPayload;
 }
 
-/** 各类动作返回什么：push 无结果，pr 返回链接，comment 返回是否真的发出 */
+/** 各类动作返回什么：push 无结果，pr 返回链接，comment 返回是否真的发出，notify 只关心成败 */
 export interface OutboxResults {
   push: null;
   pr: { url: string | null };
   comment: "posted" | "skipped";
+  notify: null;
 }
+
+/**
+ * 处理器表示「这轮还不轮到它」：行留在库里、不计重试次数，下一轮再看。
+ * 用于里程碑按序送达：接单回执没送到时，终态回执不越过它。
+ */
+export class EffectDeferred extends Error {}
 
 export type EffectHandler<K extends OutboxKind> = (payload: OutboxPayloads[K]) => Promise<OutboxResults[K]>;
 
@@ -120,6 +141,8 @@ export class EffectQueue {
           await this.dispatch(row.kind as OutboxKind, row);
           done += 1;
         } catch (err) {
+          // 还没轮到的行不计失败，下一轮再看（里程碑按序送达）
+          if (err instanceof EffectDeferred) continue;
           failed += 1;
           this.report(row.kind, row.key, err);
         }
@@ -142,9 +165,9 @@ export class EffectQueue {
     this.timer = null;
   }
 
-  /** 任务失败或取消：丢弃它未完成的 effect，避免对着已删除的工作副本重试 */
+  /** 任务失败或取消：丢弃它未完成的 effect，避免对着已删除的工作副本重试；生命周期回执不依赖工作副本，仍要补送 */
   cancelTask(taskId: string): number {
-    return this.store.dropPendingEffects(taskId);
+    return this.store.dropPendingEffects(taskId, ["notify"]);
   }
 
   /** 同一行只跑一份：已经在执行的直接复用它的结果 */
@@ -165,6 +188,8 @@ export class EffectQueue {
       this.store.completeEffect(kind, row.key, JSON.stringify(result ?? null), this.now());
       return result;
     } catch (err) {
+      // 轮次未到的行保持原样：不消耗重试次数，也不写 last_error
+      if (err instanceof EffectDeferred) throw err;
       const attempts = row.attempts + 1;
       this.store.failEffect(
         kind,

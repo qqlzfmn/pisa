@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/store";
-import { EffectQueue, effectBackoff } from "../src/effects";
+import { EffectDeferred, EffectQueue, effectBackoff } from "../src/effects";
 
 /** 推送类 payload 的最小样例 */
 function pushPayload(taskId = "t1") {
@@ -186,5 +186,37 @@ describe("EffectQueue", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test("EffectDeferred 不计失败：行留在库里等下一轮", async () => {
+    const store = new Store(":memory:");
+    const queue = new EffectQueue(store, { now: () => 1000 });
+    let runs = 0;
+    queue.register("notify", async () => {
+      runs += 1;
+      if (runs === 1) throw new EffectDeferred("前一条还没送到");
+      return null;
+    });
+    const payload = { taskId: "t1", milestone: "done" as const, chatId: "c", text: "完成", link: false };
+
+    await expect(queue.exec("notify", "t1:done", "t1", payload)).rejects.toBeInstanceOf(EffectDeferred);
+    expect(store.effectRow("notify", "t1:done")).toMatchObject({ status: "pending", attempts: 0, lastError: null });
+
+    expect(await queue.flush()).toEqual({ done: 1, failed: 0 });
+    expect(runs).toBe(2);
+    expect(store.effectRow("notify", "t1:done")?.status).toBe("done");
+    store.close();
+  });
+
+  test("cancelTask 保留生命周期回执，其它未完成动作照删", () => {
+    const store = new Store(":memory:");
+    const queue = new EffectQueue(store, { now: () => 1000 });
+    store.enqueueEffect({ kind: "push", key: "p", taskId: "t1", payload: "{}", at: 1000 });
+    store.enqueueEffect({ kind: "notify", key: "t1:done", taskId: "t1", payload: "{}", at: 1000 });
+
+    expect(queue.cancelTask("t1")).toBe(1);
+    expect(store.effectRow("push", "p")).toBeNull();
+    expect(store.effectRow("notify", "t1:done")?.status).toBe("pending");
+    store.close();
   });
 });

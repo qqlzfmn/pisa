@@ -23,6 +23,7 @@
 
 ### 修复
 
+- 生命周期回执不再靠「发一次」的运气：接单/失败/完成/取消四句话改走 outbox（`notify` 类型，key `<taskId>:<milestone>`），状态先落库再发送，失败退避重试、进程重启后补发，同一任务同一里程碑只送一次；终态回执不越过仍待补送的接单回执。`TelegramChannel` 在 429 冷却期内改为抛错而不是返回空回执，调用方不会再把它当成送达。命令回执与过程消息仍直发，`notifications.progress=true` 时消息条数不变（`src/effects.ts`、`src/router.ts`、`src/channels/telegram.ts`、`src/store.ts`、`tests/router.test.ts`、`tests/telegram.test.ts`、`tests/effects.test.ts`、`docs/specs/028-lifecycle-receipts/`)
 - 取消/超时不再只杀直接子进程：Worker 以独立进程组启动，取消、超时、卡死与正常退出后都对整组补 `SIGKILL`，`Worker.run` 等到组内进程全部退出才返回，之后 Router 才删工作副本、写终态；agent 派生的孙进程不会在已删除的目录里继续写，也不会再持有 stdout/stderr 让 `run()` 挂住（`src/worker.ts`、`tests/worker.test.ts`、`docs/specs/001-router-worker/spec.md`）
 - 会话 id 不再依赖过程消息开关落库：`notifications.progress` 默认关闭时 Router 仍轮询进度文件写入 `session_id`，Worker 结束时再补读一次最后一行；默认配置下崩溃的中断任务现在能判为 `paused` 并用 `/pisa resume` 续跑，开关只控制转发（`src/router.ts`、`tests/router.test.ts`、`docs/specs/005-crash-resume/`）
 - 恢复前重校验：`/pisa resume` 按任务记录的来源与原发起人用当前策略重判，并重跑白名单与仓库检查；降权、名单外或来源关闭时拒绝恢复并回 `旧版本 → 当前版本`（此前被降权的用户仍能拉起中断任务）

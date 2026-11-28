@@ -483,9 +483,10 @@ export class Store {
     return this.effectRow(kind, key);
   }
 
-  /** 任务终止：它未完成的外部动作不再重试 */
-  dropPendingEffects(taskId: string): number {
-    return this.db.run("DELETE FROM effects WHERE task_id = ? AND status = 'pending'", [taskId]).changes;
+  /** 任务终止：它未完成的外部动作不再重试；keep 里的类型不依赖工作副本，照常补送 */
+  dropPendingEffects(taskId: string, keep: string[] = []): number {
+    const filter = keep.length ? ` AND kind NOT IN (${keep.map(() => "?").join(", ")})` : "";
+    return this.db.run(`DELETE FROM effects WHERE task_id = ? AND status = 'pending'${filter}`, [taskId, ...keep]).changes;
   }
 
   /** 跨重启的单值状态（心跳、轮询游标）；调用方自己约定 key */
