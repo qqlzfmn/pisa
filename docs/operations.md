@@ -252,11 +252,17 @@ PISA_WEB_TOKEN=<自定义 token> bun run web
 
 - 只监听 `127.0.0.1`；`/ui` 与 `/api/*` 都要 token（查询参数、`Authorization: Bearer`、`x-pisa-token`、cookie 任一），缺失或错误一律 401
 - 用带 token 的 `/ui` 打开后下发 `HttpOnly` cookie，页面随即把地址栏里的 token 抹掉
-- 看板三段：运行中 / 排队 / 最近完成（最多 20 条），可按仓库筛选，5 秒自动刷新
+- 看板三段：运行中 / 排队 / 最近完成（最多 20 条），可按仓库筛选，5 秒自动刷新；运行中与排队两段支持拖拽，行内也有「开始 / 回队列 / 停止」按钮
+- 队列优先级：每个任务可设 `high/normal/low`，排队按优先级 → 手动顺序 → 创建时间领取；拖到另一任务前会同步目标优先级并写入手动顺序，拖入运行区会置顶并尝试补槽位。人类任务默认 `normal`，自动改进提案默认 `low`
+- 服务区：显示 Web（本进程）与守护进程心跳、执行器暂停状态；停止退出 0，重启退出 75（看护模式），启动只在守护进程心跳失效时可用。launchd 的 KeepAlive 会在任何退出后拉起，彻底停止需 `launchctl bootout gui/$(id -u)/ai.pisa.supervisor`
+- 持续改进区：填写方向与间隔（60–86400 秒），开始 / 暂停 / 停止循环；每轮派一个只读评审提案（`source=improve`、`mode=review`、优先级 low），上一轮未结束不派；停止只停之后派新活，不碰运行中的任务
+- 单任务：运行中可停止/取消，也可「回队列」——先请求停止，Worker 退出后保留工作副本、分支、会话与上下文回到 `queued`；排队任务可「开始」，中断任务复用 retry
+- 历史区：按状态（中断/失败/取消/成功/已撤销/排队/运行中）、仓库、时间范围、关键词筛选并分页；显示成功率与 P50/P95/样本，点任务号看日志尾部、分支与 PR
+- 仓库区：新增本地仓库时校验别名唯一、路径是 git 仓库、remote 填了必须 `git ls-remote` 可达；移除只删配置与白名单（引用它的定时任务一并停用），不删除任何磁盘文件
 - 任务详情：prompt、状态、耗时、分支、PR、副作用与最后 200 行日志
 - 支持派活、取消、合并、撤销与复制任务号；每个写操作都在浏览器里二次确认
 - 撤销先拉预览（合并状态、待执行动作、不可撤销项、保留项），确认后才执行；预览与执行复用 IM 的同一套计划逻辑
-- 趋势三段：成功率、耗时 P50/P95、队列深度与运行数，按小时分桶（默认 24 小时，`?hours=` 可调 1–168）
+- 趋势三段：成功率、耗时、队列深度与运行数，按小时分桶（默认 24 小时，`?hours=` 可调 1–168）；耗时是堆叠柱：底段 P50、顶段 P95−P50，tooltip 同时给 P50/P95/样本数，另有一张按仓库的堆叠图
 - 配置中心：页面直接编辑 `trigger`、`whitelist`、`repos`（新增/删除/启用/别名/路径/主干/remote）、`worker`（adapter/command/并发/任务与验证超时/envAllow）、`delivery`、`channels`、`web`、`webhook`、`github`、`scheduler`、`schedules`、`proactive`、`retentionDays`；`triggers`、`policy`、`stateDir`、`worker.capabilities`、`worker.extraArgs`、`worker.idleTimeoutSec` 继续在文件里维护，保存时原样保留
 - 仓库的「启用」就是 `whitelist.repos` 成员关系：只有启用的仓库能接新任务，页面单独显示当前迭代仓库（第一个启用仓库）
 - 保存前校验：未知键、别名格式与唯一、路径存在且是 git 仓库、`whitelist.repos` 必须引用已配置仓库、端口 1–65535、并发 1–64、超时 1–86400、保留天数 0–3650、有定时任务必须有 `scheduler.chatId/userId`；失败逐条列出原因且不写文件
@@ -279,6 +285,11 @@ curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/tickets
 curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/executor/pause
 curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/executor/resume
 curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/settings
+curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/api/service
+curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/api/improve
+curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" "http://127.0.0.1:8787/api/history?status=failed&repo=demo&page=1&pageSize=20"
+curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/api/repos
+curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" -d '{"confirm":true,"id":"t_x","zone":"running"}' http://127.0.0.1:8787/api/queue
 ```
 
 - `ticket` 就是 pisa 的任务；`/state` 与 `pisa status --json` 同一份投影，额外给出 `executor.paused`
@@ -286,6 +297,12 @@ curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/settings
 - `executor/pause` 只停止领取新任务，执行中的任务照常收尾；状态落库，重启后仍生效
 - `/settings`（等价 `/api/config`）返回配置中心同一份投影；保存要求 `confirm: true`，补丁可按段提交（省略的段保持原值），成功返回 `restartRequired`、`backup` 与重启命令
 - `POST /restart`（等价 `/api/restart`）要求 `confirm: true`；看护模式（`PISA_SUPERVISED=1`）下退出 75 由看护拉起，否则 409
+- `GET /api/service` 返回 Web/守护进程/执行器状态与启动/停止/重启命令；`POST /api/service/stop` 只接受本机 Host、要求 `confirm: true`，响应后退出 0；`POST /api/service/start` 仅在守护进程心跳失效且看护模式可用时退出 75
+- `POST /api/queue` 要求 `confirm: true`：`zone=running` 把排队任务置顶并补槽位，`zone=queued` 把运行中任务先停止再保留分支/工作副本/会话回队，或按 `before` 重排排队顺序
+- `POST /api/tasks/:id/priority`（`high|normal|low`）、`POST /api/tasks/:id/requeue`、`POST /api/tasks/:id/start`；管理 API 的 `/tickets/:id/...` 同义
+- `GET /api/history` 支持 `status`（逗号分隔）、`repo`、`from`、`to`、`q`、`page`、`pageSize`，返回 `items`、`total`、`counts` 与 `summary`（成功率/P50/P95/样本）
+- `GET/POST /api/repos` 与 `DELETE /api/repos/:alias`：新增校验别名唯一、路径是 git 仓库、remote 可达；移除只改配置与白名单，不删除文件
+- `GET /api/improve`、`POST /api/improve/start|pause|stop|direction`：循环状态、方向与间隔，写操作要求 `confirm: true`
 - 所有管理路由只监听 `127.0.0.1`；缺失或错误 token 返回 401
 
 ### 健康采集

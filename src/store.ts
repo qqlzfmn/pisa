@@ -4,8 +4,9 @@ import { dirname } from "node:path";
 import { prNumberFromIssueUrl } from "./github";
 import { makeTrigger, type Trigger, type TriggerRecord } from "./trigger";
 import type { Capabilities, CapabilityViolation } from "./capabilities";
-import type { Effect, EffectKind, Task, TaskPriority, TaskStatus } from "./types";
+import type { Effect, EffectKind, Task, TaskPriority, TaskQueuePriority, TaskStatus } from "./types";
 import { canTransition } from "./types";
+import { percentile, type WindowMetrics } from "./metrics";
 
 /** 终态状态集合：看板「最近完成」与保留策略共用 */
 const FINISHED_IN = "('succeeded','failed','cancelled','rewound')";
@@ -30,6 +31,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   reply_repo       TEXT,
   mode             TEXT NOT NULL DEFAULT 'work',
   priority         TEXT NOT NULL DEFAULT 'normal',
+  queue_priority   TEXT NOT NULL DEFAULT 'normal',
+  queue_rank       REAL NOT NULL DEFAULT 0,
   mandate          TEXT,
   policy_version   TEXT,
   capabilities     TEXT,
@@ -180,6 +183,8 @@ interface Row {
   reply_repo: string | null;
   mode: string | null;
   priority: string | null;
+  queue_priority: string | null;
+  queue_rank: number | null;
   mandate: string | null;
   policy_version: string | null;
   capabilities: string | null;
@@ -250,6 +255,10 @@ function parseCapabilities(raw: string | null): Task["capabilities"] {
   }
 }
 
+function toQueuePriority(raw: string | null): TaskQueuePriority {
+  return raw === "high" || raw === "low" ? raw : "normal";
+}
+
 function toTask(r: Row): Task {
   return {
     id: r.id,
@@ -270,6 +279,8 @@ function toTask(r: Row): Task {
     replyRepo: r.reply_repo,
     mode: r.mode === "review" ? "review" : "work",
     priority: r.priority === "human" ? "human" : "normal",
+    queuePriority: toQueuePriority(r.queue_priority),
+    queueRank: typeof r.queue_rank === "number" && Number.isFinite(r.queue_rank) ? r.queue_rank : 0,
     mandate: parseMandate(r.mandate),
     policyVersion: r.policy_version,
     capabilities: parseCapabilities(r.capabilities),
@@ -333,6 +344,12 @@ export class Store {
     }
     if (!cols.some((c) => c.name === "delivery_error")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN delivery_error TEXT");
+    }
+    if (!cols.some((c) => c.name === "queue_priority")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN queue_priority TEXT NOT NULL DEFAULT 'normal'");
+    }
+    if (!cols.some((c) => c.name === "queue_rank")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN queue_rank REAL NOT NULL DEFAULT 0");
     }
     this.backfillTriggers();
   }
@@ -672,8 +689,8 @@ export class Store {
 
   insertTask(t: Task): void {
     this.db.run(
-      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, mandate, policy_version)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, session_id, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, queue_priority, queue_rank, mandate, policy_version, started_at, ended_at, cancel_requested)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         t.id,
         t.source,
@@ -685,6 +702,7 @@ export class Store {
         t.status,
         t.branch,
         t.prUrl,
+        t.sessionId,
         t.createdAt,
         t.baseRef,
         t.context,
@@ -693,8 +711,13 @@ export class Store {
         t.replyRepo,
         t.mode ?? "work",
         t.priority ?? "normal",
+        t.queuePriority ?? "normal",
+        t.queueRank ?? 0,
         t.mandate ? JSON.stringify(t.mandate) : null,
         t.policyVersion ?? null,
+        t.startedAt,
+        t.endedAt,
+        t.cancelRequested ? 1 : 0,
       ],
     );
   }
@@ -746,13 +769,15 @@ export class Store {
     return rows.map(toTask).find((t) => !repo || t.replyRepo === repo) ?? null;
   }
 
-  /** 取排队任务；给 priority 时只看该通道，队列本身按创建时间先进先出 */
+  /**
+   * 取队首：优先级 high → normal → low，再按手动顺序 queue_rank、创建时间。
+   * 给 priority 时只看该通道（human 的保留槽位不受影响）。
+   */
   nextQueued(priority?: TaskPriority): Task | null {
+    const order = "ORDER BY CASE queue_priority WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END, queue_rank, created_at";
     const row = priority
-      ? (this.db
-          .query("SELECT * FROM tasks WHERE status = 'queued' AND priority = ? ORDER BY created_at LIMIT 1")
-          .get(priority) as Row | null)
-      : (this.db.query("SELECT * FROM tasks WHERE status = 'queued' ORDER BY created_at LIMIT 1").get() as Row | null);
+      ? (this.db.query(`SELECT * FROM tasks WHERE status = 'queued' AND priority = ? ${order} LIMIT 1`).get(priority) as Row | null)
+      : (this.db.query(`SELECT * FROM tasks WHERE status = 'queued' ${order} LIMIT 1`).get() as Row | null);
     return row ? toTask(row) : null;
   }
 
@@ -791,6 +816,115 @@ export class Store {
     return res.changes > 0;
   }
 
+  /** 设置队列优先级；只影响之后领取，运行中的任务不被打断 */
+  setQueuePriority(id: string, priority: TaskQueuePriority): boolean {
+    return this.db.run("UPDATE tasks SET queue_priority = ? WHERE id = ?", [priority, id]).changes > 0;
+  }
+
+  /** 拖拽写入优先级与手动顺序；同一个事务里同时改，排队列表不会出现半截顺序 */
+  setQueueOrder(id: string, priority: TaskQueuePriority, rank: number): boolean {
+    return this.db.run("UPDATE tasks SET queue_priority = ?, queue_rank = ? WHERE id = ?", [priority, rank, id]).changes > 0;
+  }
+
+  /** 某个优先级桶里的手动顺序范围；拖拽计算插入点用 */
+  queueRankBounds(priority: TaskQueuePriority): { min: number | null; max: number | null } {
+    const row = this.db
+      .query("SELECT MIN(queue_rank) AS min, MAX(queue_rank) AS max FROM tasks WHERE status = 'queued' AND queue_priority = ?")
+      .get(priority) as { min: number | null; max: number | null };
+    return { min: row?.min ?? null, max: row?.max ?? null };
+  }
+
+  /**
+   * 回到队列：保留分支、工作副本、会话与上下文，只把状态改回 queued。
+   * 只接受 paused / cancelled（以及没有活跃执行器的 running，由 Router 判定）；
+   * 不经过 transition()，因为终态默认不可重开，这是显式的「放回队列」动作。
+   */
+  requeue(id: string): boolean {
+    const res = this.db.run(
+      `UPDATE tasks SET status = 'queued', cancel_requested = 0, started_at = NULL, ended_at = NULL,
+         error = NULL, summary = NULL
+       WHERE id = ? AND status IN ('paused','cancelled','running')`,
+      [id],
+    );
+    return res.changes > 0;
+  }
+
+  /**
+   * 历史查询：状态/仓库/时间/关键词筛选 + 分页 + 同筛选下的成功率与耗时分位。
+   * 关键词走 instr(lower(...))，不把用户输入当 LIKE 通配符。
+   */
+  history(opts: {
+    statuses?: TaskStatus[];
+    repo?: string;
+    from?: number;
+    to?: number;
+    q?: string;
+    page?: number;
+    pageSize?: number;
+  } = {}): { tasks: Task[]; total: number; counts: Record<TaskStatus, number>; summary: WindowMetrics } {
+    const where: string[] = [];
+    const vals: Array<string | number> = [];
+    if (opts.statuses && opts.statuses.length > 0) {
+      where.push(`status IN (${opts.statuses.map(() => "?").join(", ")})`);
+      vals.push(...opts.statuses);
+    }
+    if (opts.repo) {
+      where.push("repo = ?");
+      vals.push(opts.repo);
+    }
+    if (opts.from !== undefined) {
+      where.push("created_at >= ?");
+      vals.push(opts.from);
+    }
+    if (opts.to !== undefined) {
+      where.push("created_at <= ?");
+      vals.push(opts.to);
+    }
+    const q = opts.q?.trim();
+    if (q) {
+      where.push("(instr(lower(id), lower(?)) > 0 OR instr(lower(prompt), lower(?)) > 0)");
+      vals.push(q, q);
+    }
+    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const page = Math.max(1, Math.floor(opts.page ?? 1));
+    const pageSize = Math.min(100, Math.max(1, Math.floor(opts.pageSize ?? 20)));
+
+    const totalRow = this.db.query(`SELECT COUNT(*) AS n FROM tasks ${clause}`).get(...vals) as { n: number };
+    const rows = this.db
+      .query(`SELECT * FROM tasks ${clause} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`)
+      .all(...vals, pageSize, (page - 1) * pageSize) as Row[];
+
+    const counts = zeroCounts();
+    const countRows = this.db
+      .query(`SELECT status, COUNT(*) AS n FROM tasks ${clause} GROUP BY status`)
+      .all(...vals) as Array<{ status: TaskStatus; n: number }>;
+    for (const r of countRows) counts[r.status] = r.n;
+
+    // 耗时样本只取时间戳，避免为统计加载整行；个人库规模内直接给全量
+    const durations = (
+      this.db
+        .query(
+          `SELECT started_at, ended_at FROM tasks ${clause}${clause ? " AND" : " WHERE"}
+             status IN ('succeeded','failed') AND started_at IS NOT NULL AND ended_at IS NOT NULL
+           ORDER BY started_at LIMIT 5000`,
+        )
+        .all(...vals) as Array<{ started_at: number; ended_at: number }>
+    ).map((r) => Math.max(0, r.ended_at - r.started_at));
+    const succeeded = counts.succeeded;
+    const failed = counts.failed;
+    const finished = succeeded + failed;
+    const summary: WindowMetrics = {
+      finished,
+      succeeded,
+      failed,
+      successRate: finished === 0 ? null : succeeded / finished,
+      durationSamples: durations.length,
+      p50Ms: percentile(durations, 50),
+      p95Ms: percentile(durations, 95),
+    };
+    return { tasks: rows.map(toTask), total: totalRow.n, counts, summary };
+  }
+
   requestCancel(id: string): boolean {
     const res = this.db.run("UPDATE tasks SET cancel_requested = 1 WHERE id = ? AND status IN ('queued','running')", [id]);
     return res.changes > 0;
@@ -807,9 +941,12 @@ export class Store {
     return rows.map(toTask);
   }
 
-  /** 排队任务，先来先跑 */
-  queuedTasks(): Task[] {
-    const rows = this.db.query("SELECT * FROM tasks WHERE status = 'queued' ORDER BY created_at").all() as Row[];
+  /** 排队任务：优先级 → 手动顺序 → 创建时间 */
+  queuedTasks(repo?: string): Task[] {
+    const order = "ORDER BY CASE queue_priority WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END, queue_rank, created_at";
+    const rows = repo
+      ? (this.db.query(`SELECT * FROM tasks WHERE status = 'queued' AND repo = ? ${order}`).all(repo) as Row[])
+      : (this.db.query(`SELECT * FROM tasks WHERE status = 'queued' ${order}`).all() as Row[]);
     return rows.map(toTask);
   }
 

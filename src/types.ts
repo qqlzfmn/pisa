@@ -59,6 +59,8 @@ export interface IncomingMessage {
   mentioned?: boolean;
   /** 任务类型；缺省按普通开发任务处理 */
   mode?: TaskMode;
+  /** 队列优先级；缺省 normal。自动改进提案写 low，人类任务默认 normal */
+  queuePriority?: TaskQueuePriority;
 }
 
 /** work：改代码并交付；review：只读评审，不建分支、不交付 */
@@ -69,6 +71,9 @@ export type TaskMode = "work" | "review";
  * 并发满时可占用额外保留槽位；normal 是新派活，只能使用普通槽位。
  */
 export type TaskPriority = "normal" | "human";
+
+/** 用户可设的队列优先级：排队领取顺序按 high → normal → low */
+export type TaskQueuePriority = "high" | "normal" | "low";
 
 /** 派活时的准入凭据：来源、真实发起人、当时怎么判的；策略改版不影响已创建的任务 */
 export interface TaskMandate {
@@ -108,6 +113,10 @@ export interface Task {
   mode?: TaskMode;
   /** 任务通道；缺省按 normal 处理 */
   priority?: TaskPriority;
+  /** 用户可设的队列优先级；缺省 normal。自动改进提案写 low */
+  queuePriority?: TaskQueuePriority;
+  /** 手动排队顺序：越小越靠前；拖拽时写入，缺省 0 */
+  queueRank?: number;
   /** 派活时的准入判定；旧任务没有这条记录 */
   mandate?: TaskMandate | null;
   /** 派活时的策略版本；恢复前与当前版本比对后重校验 */

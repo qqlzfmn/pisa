@@ -12,7 +12,15 @@ export type AuditAction =
   | "config.save"
   | "restart"
   | "executor.pause"
-  | "executor.resume";
+  | "executor.resume"
+  | "service.start"
+  | "service.stop"
+  | "queue"
+  | "priority"
+  | "requeue"
+  | "start"
+  | "improve"
+  | "repo";
 
 export interface AuditEntry {
   ts: number;

@@ -66,11 +66,18 @@ export interface MetricBucket extends WindowMetrics {
   running: number;
 }
 
+/** 按仓库的窗口指标：页面「按仓库耗时」用，字段与 summary 同口径 */
+export interface RepoMetrics extends WindowMetrics {
+  repo: string;
+}
+
 export interface MetricHistory {
   from: number;
   to: number;
   summary: WindowMetrics;
   buckets: MetricBucket[];
+  /** 窗口内按仓库聚合；没有样本的仓库不出现 */
+  repos: RepoMetrics[];
 }
 
 /** 桶起点已排队：创建于之前且尚未开始；未开始且已有结束时间说明排队期间被取消 */
@@ -119,5 +126,15 @@ export function metricHistory(
   const inWindow = tasks.filter(
     (t) => t.endedAt !== null && t.endedAt >= firstStart && t.endedAt <= now,
   );
-  return { from: firstStart, to: now, summary: computeWindowMetrics(inWindow), buckets };
+  const byRepo = new Map<string, Task[]>();
+  for (const task of inWindow) {
+    if (task.status !== "succeeded" && task.status !== "failed") continue;
+    const list = byRepo.get(task.repo) ?? [];
+    list.push(task);
+    byRepo.set(task.repo, list);
+  }
+  const repos = [...byRepo]
+    .map(([repo, list]) => ({ repo, ...computeWindowMetrics(list) }))
+    .sort((a, b) => b.finished - a.finished || a.repo.localeCompare(b.repo));
+  return { from: firstStart, to: now, summary: computeWindowMetrics(inWindow), buckets, repos };
 }

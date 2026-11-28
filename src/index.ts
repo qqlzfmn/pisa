@@ -9,6 +9,7 @@ import { GitDeliverer } from "./deliver";
 import { Proactive } from "./proactive";
 import { GithubWatcher } from "./github-watcher";
 import { Scheduler } from "./scheduler";
+import { ImprovementLoop } from "./improve";
 import { Retention } from "./retention";
 import { CliChannel } from "./channels/cli";
 import { TelegramChannel } from "./channels/telegram";
@@ -68,8 +69,10 @@ async function main(): Promise<void> {
   }
   let router: Router;
   let webServer: WebServer | null = null;
-  // 重启入口要等所有部件装配完才有 shutdown：先放转发器，装配好后填入
+  // 重启/停止入口要等所有部件装配完才有 shutdown：先放转发器，装配好后填入
   let restartPisa: (() => void) | null = null;
+  let stopPisa: (() => void) | null = null;
+  let improve: ImprovementLoop | null = null;
   if (web.enabled) {
     // 控制台的写操作共用 Router，回执由总线收集；其它 chatId 的回执转发给真实通道
     const bus = new ReplyBus(web.chatId, channel);
@@ -83,6 +86,7 @@ async function main(): Promise<void> {
     if (!cfg.whitelist.users.includes(web.userId)) {
       console.warn(`[pisa] web.userId=${web.userId} 不在 whitelist.users，页面派活会被拒绝`);
     }
+    improve = new ImprovementLoop({ cfg, store, enqueue: (m) => router.handle(m) });
     webServer = startWebServer(
       {
         cfg,
@@ -93,6 +97,8 @@ async function main(): Promise<void> {
         audit: new AuditLog(cfg.stateDir),
         supervised: process.env.PISA_SUPERVISED === "1",
         restartPisa: () => restartPisa?.(),
+        stopPisa: () => stopPisa?.(),
+        improve,
       },
       web,
     );
@@ -104,6 +110,7 @@ async function main(): Promise<void> {
       deliverer: new GitDeliverer(cfg),
       channel,
     });
+    improve = new ImprovementLoop({ cfg, store, enqueue: (m) => router.handle(m) });
   }
 
   const recovered = router.recoverInterrupted();
@@ -118,6 +125,7 @@ async function main(): Promise<void> {
   const scheduler = new Scheduler({ cfg, store, enqueue: (m) => router.handle(m) });
   const retention = new Retention({ cfg, store });
   router.start();
+  improve?.begin();
   proactive.start();
   githubWatcher.start();
   scheduler.start();
@@ -180,11 +188,12 @@ async function main(): Promise<void> {
   // 关停：先停调度（最多等 3 秒让执行中的任务收尾），再停通道与数据库，
   // 最后用退出码 75 退出，由 supervisor 重启；遗留的 running 任务下次启动转 paused。
   let shuttingDown = false;
-  const shutdown = async () => {
+  const shutdown = async (exitCode = 75) => {
     if (shuttingDown) return;
     shuttingDown = true;
     if (webServer) await webServer.stop();
     await router.stop(3000);
+    improve?.halt();
     proactive.stop();
     triggers?.stop();
     githubWatcher.stop();
@@ -192,11 +201,12 @@ async function main(): Promise<void> {
     retention.stop();
     await activeChannel.stop();
     store.close();
-    process.exit(75);
+    process.exit(exitCode);
   };
-  restartPisa = shutdown;
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  restartPisa = () => void shutdown(75);
+  stopPisa = () => void shutdown(0);
+  process.on("SIGINT", () => void shutdown(75));
+  process.on("SIGTERM", () => void shutdown(75));
 }
 
 void main();

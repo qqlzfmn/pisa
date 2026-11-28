@@ -1,4 +1,4 @@
-import type { Task, TaskPriority, TaskStatus } from "./types";
+import type { Task, TaskPriority, TaskQueuePriority, TaskStatus } from "./types";
 import type { Store } from "./store";
 import { STAGE_LABEL, stageText, taskStage, type TaskStage } from "./stage";
 import { windowMetrics, type WindowMetrics } from "./metrics";
@@ -29,6 +29,8 @@ export interface TaskJson {
   stageLabel: string;
   /** 任务通道：human 为人类追问 */
   priority: TaskPriority;
+  /** 用户可设的队列优先级 */
+  queuePriority: TaskQueuePriority;
   repo: string;
   branch: string | null;
   prUrl: string | null;
@@ -55,6 +57,7 @@ export function taskJson(t: Task, now = Date.now()): TaskJson {
     stage,
     stageLabel: STAGE_LABEL[stage],
     priority: t.priority ?? "normal",
+    queuePriority: t.queuePriority ?? "normal",
     repo: t.repo,
     branch: t.branch,
     prUrl: t.prUrl,
