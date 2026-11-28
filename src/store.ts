@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { prNumberFromIssueUrl } from "./github";
 import { makeTrigger, type Trigger, type TriggerRecord } from "./trigger";
 import type { Capabilities, CapabilityViolation } from "./capabilities";
-import type { Effect, EffectKind, Task, TaskPriority, TaskQueuePriority, TaskStatus } from "./types";
+import type { Effect, EffectKind, SettlePatch, Task, TaskPriority, TaskQueuePriority, TaskStatus } from "./types";
 import { canTransition } from "./types";
 import { percentile, type WindowMetrics } from "./metrics";
 
@@ -725,9 +725,9 @@ export class Store {
         t.replyPr,
         t.replyIssue,
         t.replyRepo,
-        t.mode ?? "work",
-        t.priority ?? "normal",
-        t.queuePriority ?? "normal",
+        t.mode,
+        t.priority,
+        t.queuePriority,
         t.queueRank ?? 0,
         t.mandate ? JSON.stringify(t.mandate) : null,
         t.policyVersion ?? null,
@@ -798,15 +798,15 @@ export class Store {
     return row ? toTask(row) : null;
   }
 
-  /** 唯一的状态写入入口；非法跃迁返回 false */
-  transition(id: string, to: TaskStatus, patch: Partial<Omit<Task, "id" | "status">> = {}): boolean {
+  /** 唯一的状态写入入口；非法跃迁返回 false。patch 只收真实落库的列（SettlePatch） */
+  transition(id: string, to: TaskStatus, patch: SettlePatch = {}): boolean {
     const cur = this.get(id);
     if (!cur) return false;
     if (!canTransition(cur.status, to)) return false;
 
     const sets: string[] = ["status = ?"];
     const vals: Array<string | number | null> = [to];
-    const map: Record<string, string> = {
+    const map: Record<keyof SettlePatch, string> = {
       branch: "branch",
       prUrl: "pr_url",
       sessionId: "session_id",
@@ -822,10 +822,10 @@ export class Store {
       startedAt: "started_at",
       endedAt: "ended_at",
     };
-    for (const [k, col] of Object.entries(map)) {
+    for (const k of Object.keys(map) as Array<keyof SettlePatch>) {
       if (k in patch) {
-        sets.push(`${col} = ?`);
-        vals.push((patch as Record<string, string | number | null>)[k] ?? null);
+        sets.push(`${map[k]} = ?`);
+        vals.push(patch[k] ?? null);
       }
     }
     vals.push(id, cur.status);

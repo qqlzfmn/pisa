@@ -109,12 +109,12 @@ export interface Task {
   replyIssue: number | null;
   /** 任务完成后回帖到该仓库；null 表示回退到 github 配置的单仓库 */
   replyRepo: string | null;
-  /** 任务类型：review 只读评审，不建分支、不交付；缺省按 work 处理 */
-  mode?: TaskMode;
-  /** 任务通道；缺省按 normal 处理 */
-  priority?: TaskPriority;
-  /** 用户可设的队列优先级；缺省 normal。自动改进提案写 low */
-  queuePriority?: TaskQueuePriority;
+  /** 任务类型：review 只读评审，不建分支、不交付。建任务时定死，落库即有意义，读侧无需兜底 */
+  mode: TaskMode;
+  /** 任务通道。建任务时定死；human 可占保留槽位 */
+  priority: TaskPriority;
+  /** 用户可设的队列优先级，自动改进提案写 low。建任务时定死 */
+  queuePriority: TaskQueuePriority;
   /** 手动排队顺序：越小越靠前；拖拽时写入，缺省 0 */
   queueRank?: number;
   /** 派活时的准入判定；旧任务没有这条记录 */
@@ -135,6 +135,28 @@ export interface Task {
   requeueRequested?: boolean;
   /** 代次：每放回队列一次加一；生命周期回执的幂等键按代次区分，同一代次只投递一次。缺省 0 */
   generation?: number;
+}
+
+/**
+ * Store.transition 能写进列的子集：只列 SQL 里真实存在的字段。
+ * Task 上其余字段（mode/priority/queuePriority/mandate/generation…）在任务创建后不可改，
+ * 传进来应当编译失败，而不是被静默丢弃还返回 true。
+ */
+export interface SettlePatch {
+  branch?: string | null;
+  prUrl?: string | null;
+  sessionId?: string | null;
+  baseRef?: string | null;
+  context?: string | null;
+  replyPr?: number | null;
+  replyIssue?: number | null;
+  replyRepo?: string | null;
+  priority?: TaskPriority;
+  summary?: string | null;
+  error?: string | null;
+  deliveryError?: string | null;
+  startedAt?: number | null;
+  endedAt?: number | null;
 }
 
 export interface WorkerResult {
