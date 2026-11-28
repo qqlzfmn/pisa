@@ -224,14 +224,16 @@ export class Router {
     this.deps.store.setPrUrl(taskId, url);
   }
 
-  /** 回帖 effect：线程里已有同标记就是发过了，重试不会重复 */
+  /**
+   * 回帖 effect：线程里已有同标记就是发过了，重试不会重复。
+   * skipped 说明上一次已经发出、只是没来得及记账：评论是既成事实，同样进账本，
+   * 否则 rewind 与对账都看不到这条评论。
+   */
   private commentEffect(p: CommentPayload): Promise<"posted" | "skipped"> {
     const res = postReplyOnce(this.deps.ghRunner ?? defaultRunner, p.repo, p.number, p.purpose, p.taskId, p.body);
     if (!res.ok) return Promise.reject(new Error(res.error));
-    if (res.value === "posted") {
-      const kind = p.purpose === "pr" ? "PR" : "Issue";
-      this.deps.store.effect(p.taskId, "comment", `${p.repo}#${p.number}`, `${kind} 回帖`);
-    }
+    const kind = p.purpose === "pr" ? "PR" : "Issue";
+    this.deps.store.effect(p.taskId, "comment", `${p.repo}#${p.number}`, `${kind} 回帖`);
     return Promise.resolve(res.value);
   }
 

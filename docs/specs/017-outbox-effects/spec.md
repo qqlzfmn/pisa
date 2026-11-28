@@ -47,7 +47,7 @@
 | FR-005 | `attempts` 达到 10 次转 `failed`（终止），不再重试，错误信息保留 |
 | FR-006 | `start` 启动时立即 `flush` 一次，之后按间隔（默认 1s）执行所有到期的未完成行 |
 | FR-007 | 推送、建 PR、PR/Issue 回帖三条路径改为经 `EffectQueue` 执行 |
-| FR-008 | effect 完成时由 Router 写 `task_effects` 账本；PR effect 同时回填 `tasks.pr_url`。重启后的重放走同一路径 |
+| FR-008 | effect 完成时由 Router 写 `task_effects` 账本；PR effect 同时回填 `tasks.pr_url`。重启后的重放走同一路径。回帖 effect 返回 `skipped` 时同样记账：评论已经存在，账本要反映既成事实 |
 | FR-009 | 建 PR effect 保留认领逻辑：先 `gh pr list --head <branch>`，命中即视为完成；回帖 effect 保留隐藏标记去重 |
 | FR-010 | 任务失败或取消时丢弃它未完成的 effect，避免对已删除工作副本重试 |
 | FR-011 | 回帖失败不改变任务终态：任务按现状成功，effect 留在队列，日志注明入队重试 |
@@ -65,5 +65,6 @@
 2. 处理器失败后行仍在，`attempts=1`、`next_at = now+2000`；后续退避为 2/4/8/16/32/60/60…
 3. 新建 `EffectQueue`（模拟重启）、同一数据库，`flush` 能继续执行 pending 行
 4. gh 故障时任务仍然 `succeeded`，effect 留在队列；恢复后 `flush` 补发回帖并写账本
-5. 任务失败或取消后，它的未完成 effect 不再被执行
-6. `bun test` 与 `bunx tsc --noEmit` 通过
+5. 崩溃在「评论已发出、记账之前」时重试拿到 `skipped`（隐藏标记命中），账本同样有这条 `comment` 行，`rewind` 预览把它列为不可撤销
+6. 任务失败或取消后，它的未完成 effect 不再被执行
+7. `bun test` 与 `bunx tsc --noEmit` 通过

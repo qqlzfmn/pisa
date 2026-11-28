@@ -53,7 +53,7 @@ CREATE INDEX IF NOT EXISTS idx_effects_due ON effects(status, next_at);
 进程在「外部动作成功、effect 未标 done」之间崩溃，重启后同一行仍是 pending，会再执行一次。这一步靠既有去重兜住：
 
 - PR：`claimPr` 先 `gh pr list --head <branch>`，头部已有开放 PR 就不建
-- 回帖：`postReplyOnce` 先查线程里有没有隐藏标记
+- 回帖：`postReplyOnce` 先查线程里有没有隐藏标记。命中返回 `skipped`，说明上一轮已经发出、只是没来得及记账：Router 对 `posted` 与 `skipped` 一视同仁写账本，否则这条评论会成为 rewind 与对账的盲区
 - 推送：`git push` 对同分支同内容幂等
 
 因此 outbox 是 at-least-once + 幂等动作，不是事务性 exactly-once。

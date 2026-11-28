@@ -18,6 +18,7 @@ import { Store } from "../src/store";
 import { Router } from "../src/router";
 import { GitDeliverer, prBody } from "../src/deliver";
 import { EffectQueue } from "../src/effects";
+import { planRewind } from "../src/rewind";
 import { commitAll, compareUrl, createWorktree, sh, type ExecResult } from "../src/git";
 import type { Config } from "../src/config";
 import type { ChannelAdapter, IncomingMessage, Task, WorkerResult } from "../src/types";
@@ -677,6 +678,36 @@ describe("GitHub 评论 → 任务", () => {
     expect(calls.some((c) => c[1] === "pr")).toBe(false);
     const log = readFileSync(join(stateDir, "logs", `${task.id}.log`), "utf8");
     expect(log).toContain("已存在同标记回帖，跳过");
+  });
+
+  test("隐藏标记命中（skipped）同样记账本，rewind 预览列为不可撤销", async () => {
+    // 上一轮已发出评论、崩在记账之前：重试拿到 skipped，评论是既成事实
+    const ghRunner: Runner = (args) => {
+      if (args[1] === "api") return threadBodies([`上一轮回帖\n\n${replyMarker(store.recentTasks()[0]!.id, "pr")}`]);
+      return reply(0);
+    };
+    const router = new Router({ cfg, store, worker: okWorker, deliverer: new GitDeliverer(cfg), channel, ghRunner });
+    await router.handle({
+      eventId: "github:comment:15",
+      channel: "github",
+      chatId: "c1",
+      userId: "u1",
+      text: "/pisa 修一下登录",
+      replyPr: 12,
+    });
+    await router.drainOnce();
+
+    const task = store.recentTasks()[0]!;
+    expect(task.status).toBe("succeeded");
+    const effects = store.effectsOf(task.id);
+    expect(effects.map((e) => [e.kind, e.target])).toContainEqual(["comment", "o/r#12"]);
+
+    const plan = planRewind(task, effects, {
+      repoPath: repo,
+      baseBranch: "main",
+      probes: { branchExists: () => false, worktreeExists: () => false, prState: () => null },
+    });
+    expect(plan.irreversible).toContain("已发 o/r#12 评论（PR 回帖），无法撤回");
   });
 
   test("任务成功后向来源 Issue 回帖", async () => {
