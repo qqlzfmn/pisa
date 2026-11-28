@@ -541,7 +541,16 @@ export class Router {
           text,
           version: msg.version,
         });
-        store.attachThreadNote(trigger, open.id, `补充说明：${text}`);
+        const added = store.attachThreadNote(trigger, open.id, `补充说明：${text}`);
+        // 执行中的任务本轮提示词已发出，说明只能在下次恢复时生效：
+        // 人已经开口了，至少要回一句，不能装作听见。排队/暂停的任务会自然读到，不额外回执。
+        if (added && open.status === "running") {
+          await this.reply(
+            msg.chatId,
+            `已记录补充说明 · ${open.id}\n任务正在执行，这条说明会在下次恢复该任务时带上。`,
+            open.id,
+          );
+        }
       }
       return;
     }

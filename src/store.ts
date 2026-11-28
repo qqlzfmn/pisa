@@ -615,12 +615,15 @@ export class Store {
     return res.changes > 0;
   }
 
-  /** 线程里还没结束的任务：同一线程的后续消息据此并进去 */
+  /**
+   * 线程里还没结束的任务：同一线程的后续消息据此并进去。
+   * 含 running：本体已开跑收不到新正文，但补充说明要落库，供下一次 resume 带上。
+   */
   openTaskByThread(threadKey: string): Task | null {
     const row = this.db
       .query(
         `SELECT t.* FROM tasks t JOIN triggers g ON g.task_id = t.id
-         WHERE g.thread_key = ? AND t.status IN ('queued','paused')
+         WHERE g.thread_key = ? AND t.status IN ('queued','running','paused')
          ORDER BY t.created_at DESC LIMIT 1`,
       )
       .get(threadKey) as Row | null;
@@ -630,7 +633,8 @@ export class Store {
   /**
    * 线程补充说明：记一条 context 触发并写进任务上下文。
    *
-   * 排队任务开跑、暂停任务恢复时都会读到上下文；重复投递返回 false。
+   * 排队任务开跑、执行中任务的恢复、暂停任务恢复都会读到上下文；
+   * 重复投递不重复追加，返回 false。任务在判断与写入之间结束也会返回 false。
    */
   attachThreadNote(trigger: Trigger, taskId: string, note: string): boolean {
     let added = false;
@@ -638,7 +642,7 @@ export class Store {
       if (this.insertTrigger(trigger, "context", taskId).changes === 0) return;
       added =
         this.db.run(
-          "UPDATE tasks SET context = COALESCE(context || char(10), '') || ? WHERE id = ? AND status IN ('queued','paused')",
+          "UPDATE tasks SET context = COALESCE(context || char(10), '') || ? WHERE id = ? AND status IN ('queued','running','paused')",
           [note, taskId],
         ).changes > 0;
     })();

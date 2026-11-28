@@ -12,6 +12,7 @@ import type { WorkerRunner } from "../src/worker";
 import { sh, changedFiles, createWorktree, pushBranch, type ExecResult } from "../src/git";
 import { EffectQueue } from "../src/effects";
 import { formatReconcile, planReconcile } from "../src/reconcile";
+import { buildPrompt } from "../src/adapters/omp";
 
 class FakeChannel implements ChannelAdapter {
   name = "fake";
@@ -919,6 +920,58 @@ describe("Router", () => {
     expect(done.status).toBe("succeeded");
     expect(sh(["git", "-C", repo, "cat-file", "-e", `${branch}:out.txt`]).code).toBe(0);
     expect(existsSync(workdir)).toBe(false);
+  });
+
+  test("执行中的补充说明落进上下文，恢复时进提示词，只回一条提示", async () => {
+    const captured: Task[] = [];
+    const worker: WorkerRunner = {
+      async run(task, workdir) {
+        captured.push(task);
+        writeFileSync(join(workdir, "out.txt"), "hi\n");
+        return { ok: true, summary: "改了 out.txt", exitCode: 0 };
+      },
+    };
+    const router = build(worker);
+    await router.handle(msg("/pisa 修登录", { threadKey: "tg:a" }));
+    const task = store.recentTasks()[0]!;
+    // 任务已被领取并执行：本轮提示词已经发出，之后到来的说明只能等下一次恢复
+    expect(store.claimQueued(task.id, Date.now(), `pisa/${task.id}`)).toBe(true);
+
+    const before = channel.sent.length;
+    await router.handle(msg("别动 X", { threadKey: "tg:a", eventId: "note-1" }));
+    expect(store.get(task.id)!.context).toBe("补充说明：别动 X");
+    const replies = channel.sent.slice(before);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]!.text).toContain(`已记录补充说明 · ${task.id}`);
+
+    // 同一 messageKey 重投：不重复追加，也不再回一条
+    await router.handle(msg("别动 X", { threadKey: "tg:a", eventId: "note-1" }));
+    expect(store.get(task.id)!.context).toBe("补充说明：别动 X");
+    expect(channel.sent.length).toBe(before + 1);
+
+    // 进程中断后恢复：重新读库，说明进本轮提示词
+    const workdir = join(stateDir, "worktrees", task.id);
+    expect(createWorktree(repo, workdir, `pisa/${task.id}`).code).toBe(0);
+    expect(store.transition(task.id, "paused")).toBe(true);
+    await router.handle(msg(`/pisa resume ${task.id}`));
+    await router.drainOnce();
+
+    const resumed = captured.at(-1)!;
+    expect(resumed.context).toContain("补充说明：别动 X");
+    expect(buildPrompt(resumed, { resume: true })).toContain("补充说明：别动 X");
+    expect(store.get(task.id)!.status).toBe("succeeded");
+  });
+
+  test("排队任务的补充说明只落上下文，不额外回执", async () => {
+    const router = build(okWorker);
+    await router.handle(msg("/pisa 修登录", { threadKey: "tg:a" }));
+    const task = store.recentTasks()[0]!;
+    const before = channel.sent.length;
+
+    await router.handle(msg("先别提交", { threadKey: "tg:a", eventId: "note-1" }));
+
+    expect(store.get(task.id)!.context).toBe("补充说明：先别提交");
+    expect(channel.sent.length).toBe(before);
   });
 
   test(
