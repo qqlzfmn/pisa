@@ -76,7 +76,7 @@ curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" "http://127.0.0.1:8787/api/history?st
 | FR-005 | 任务新增队列优先级 `high/normal/low` 与手动顺序 `queueRank`；排队按优先级降序、`queueRank` 升序、创建时间升序取队首 |
 | FR-006 | `POST /api/tasks/:id/priority` 设置优先级；所有状态可改，只影响之后领取顺序 |
 | FR-007 | `POST /api/queue` 支持：排队任务拖到运行区=提升为 high 并立即补槽位；排队任务拖到另一个排队任务之前=同步该任务的优先级并写入 `queueRank`；运行中任务拖回排队=请求停止，结束后保留分支/工作副本/会话/上下文回到 `queued` |
-| FR-008 | `POST /api/tasks/:id/requeue` 是 FR-007 拖回排队的显式入口：queued 原样返回；paused/cancelled 直接入队；running 记录待回队标记并请求取消，Worker 结束后回到 `queued`；终态（succeeded/failed/rewound）返回 409 |
+| FR-008 | `POST /api/tasks/:id/requeue` 是 FR-007 拖回排队的显式入口：queued 原样返回；paused/cancelled 直接入队；running 把回队列意图落库（`requeue_requested`，与取消位同一行）并请求取消，Worker 结束后或进程重启分流时回到 `queued`；显式取消清掉该意图；终态（succeeded/failed/rewound）返回 409 |
 | FR-009 | `POST /api/tasks/:id/start`：queued 提升为 high 并补槽位；paused 复用 `retry`；其它状态 409 |
 | FR-010 | 改进循环状态落在 `meta.improve.state`：`state`（running/paused/stopped）、`direction`、`intervalSec`、`rounds`、`lastRunAt`、`lastTaskId`、`lastError`；默认 stopped |
 | FR-011 | `GET /api/improve` 返回循环状态与 `nextRunAt`；`POST /api/improve/start|pause|stop` 与 `POST /api/improve/direction` 要求 `confirm: true`；start 可同时给方向与间隔（60–86400 秒） |
@@ -111,7 +111,7 @@ curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" "http://127.0.0.1:8787/api/history?st
 1. 带 token `GET /api/service` 200，缺 token 401；`stop` 缺 confirm 400，非本机 Host 403；注入回调时响应后调用。
 2. `GET /api/history?status=failed&repo=demo&q=xxx` 只返回匹配项，分页与总数正确；`summary.successRate` 与样本一致。
 3. 排队任务设置 `high` 后排到 `normal` 前面；拖到另一任务前时 `queuePriority` 同步且顺序正确。
-4. 运行中任务 `requeue` 后先返回“停止中”，Worker 结束后状态为 `queued`，`branch/sessionId/context` 保留。
+4. 运行中任务 `requeue` 后先返回“停止中”，Worker 结束后状态为 `queued`，`branch/sessionId/context` 保留；若 Worker 退出前进程重启，恢复分流仍回到 `queued` 而不是 `cancelled`；同一任务先 `requeue` 再显式取消，重启后为 `cancelled`。
 5. 改进循环：启动并到期后派一个 `source=improve` 的 review 任务，提示词包含方向；上一轮未结束时不再派；pause/stop 后不再派，运行中的任务状态不变。
 6. `POST /api/repos` 非 git 路径、重复别名、不可达 remote 返回 400 且配置文件字节不变；移除后文件里不再有该仓库与白名单项，磁盘目录仍存在。
 7. `/api/metrics` 响应含 `repos`；页面脚本包含堆叠柱与 p50/p95/样本 tooltip，`new Function(script)` 可解析。

@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_at       INTEGER NOT NULL,
   started_at       INTEGER,
   ended_at         INTEGER,
-  cancel_requested INTEGER NOT NULL DEFAULT 0
+  cancel_requested INTEGER NOT NULL DEFAULT 0,
+  requeue_requested INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
 
@@ -195,6 +196,7 @@ interface Row {
   started_at: number | null;
   ended_at: number | null;
   cancel_requested: number;
+  requeue_requested: number;
 }
 
 /** 一次触发落库的结果 */
@@ -291,6 +293,7 @@ function toTask(r: Row): Task {
     startedAt: r.started_at,
     endedAt: r.ended_at,
     cancelRequested: r.cancel_requested === 1,
+    requeueRequested: r.requeue_requested === 1,
   };
 }
 
@@ -350,6 +353,9 @@ export class Store {
     }
     if (!cols.some((c) => c.name === "queue_rank")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN queue_rank REAL NOT NULL DEFAULT 0");
+    }
+    if (!cols.some((c) => c.name === "requeue_requested")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN requeue_requested INTEGER NOT NULL DEFAULT 0");
     }
     this.backfillTriggers();
   }
@@ -689,8 +695,8 @@ export class Store {
 
   insertTask(t: Task): void {
     this.db.run(
-      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, session_id, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, queue_priority, queue_rank, mandate, policy_version, started_at, ended_at, cancel_requested)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, session_id, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, queue_priority, queue_rank, mandate, policy_version, started_at, ended_at, cancel_requested, requeue_requested)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         t.id,
         t.source,
@@ -718,6 +724,7 @@ export class Store {
         t.startedAt,
         t.endedAt,
         t.cancelRequested ? 1 : 0,
+        t.requeueRequested ? 1 : 0,
       ],
     );
   }
@@ -841,7 +848,7 @@ export class Store {
    */
   requeue(id: string): boolean {
     const res = this.db.run(
-      `UPDATE tasks SET status = 'queued', cancel_requested = 0, started_at = NULL, ended_at = NULL,
+      `UPDATE tasks SET status = 'queued', cancel_requested = 0, requeue_requested = 0, started_at = NULL, ended_at = NULL,
          error = NULL, summary = NULL
        WHERE id = ? AND status IN ('paused','cancelled','running')`,
       [id],
@@ -925,14 +932,37 @@ export class Store {
     return { tasks: rows.map(toTask), total: totalRow.n, counts, summary };
   }
 
+  /** 显式取消：同时清掉回队列意图——停完不能又被自动放回队列 */
   requestCancel(id: string): boolean {
-    const res = this.db.run("UPDATE tasks SET cancel_requested = 1 WHERE id = ? AND status IN ('queued','running')", [id]);
+    const res = this.db.run(
+      "UPDATE tasks SET cancel_requested = 1, requeue_requested = 0 WHERE id = ? AND status IN ('queued','running')",
+      [id],
+    );
+    return res.changes > 0;
+  }
+
+  /**
+   * 放回队列意图：与取消意图一起落库，进程重启后由 Router 兑现为 queued 而不是 cancelled。
+   * 只对执行中的任务成立；同时置取消位让 Worker 在下一个检查点退出。
+   */
+  requestRequeue(id: string): boolean {
+    const res = this.db.run(
+      "UPDATE tasks SET requeue_requested = 1, cancel_requested = 1 WHERE id = ? AND status = 'running'",
+      [id],
+    );
     return res.changes > 0;
   }
 
   isCancelRequested(id: string): boolean {
     const row = this.db.query("SELECT cancel_requested FROM tasks WHERE id = ?").get(id) as { cancel_requested: number } | null;
     return row?.cancel_requested === 1;
+  }
+
+  isRequeueRequested(id: string): boolean {
+    const row = this.db.query("SELECT requeue_requested FROM tasks WHERE id = ?").get(id) as {
+      requeue_requested: number;
+    } | null;
+    return row?.requeue_requested === 1;
   }
 
   /** 执行中任务；启动恢复（分流为 paused / failed）与看板共用 */

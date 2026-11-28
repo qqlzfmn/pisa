@@ -857,7 +857,7 @@ describe("Router", () => {
 
     expect(store.claimQueued(b.id, Date.now(), `pisa/${b.id}`)).toBe(true);
 
-    expect(router.recoverInterrupted()).toEqual({ paused: 1, failed: 1, cancelled: 0 });
+    expect(router.recoverInterrupted()).toEqual({ requeued: 0, paused: 1, failed: 1, cancelled: 0 });
     expect(store.get(a.id)?.status).toBe("paused");
     expect(store.get(b.id)?.status).toBe("failed");
     expect(store.get(b.id)?.error).toContain("中断");
@@ -880,7 +880,7 @@ describe("Router", () => {
     // 执行中说 cancel：只置位，不落地；随后进程重启
     expect(store.requestCancel(vetoed.id)).toBe(true);
 
-    expect(router.recoverInterrupted()).toEqual({ paused: 1, failed: 0, cancelled: 1 });
+    expect(router.recoverInterrupted()).toEqual({ requeued: 0, paused: 1, failed: 0, cancelled: 1 });
     expect(store.get(vetoed.id)?.status).toBe("cancelled");
     expect(store.get(control.id)?.status).toBe("paused");
     expect(existsSync(join(stateDir, "worktrees", vetoed.id))).toBe(true);
@@ -888,6 +888,55 @@ describe("Router", () => {
     await router.handle(msg(`/pisa resume ${vetoed.id}`));
     expect(channel.sent.at(-1)?.text).toContain("不是中断状态");
     expect(store.get(vetoed.id)?.status).toBe("cancelled");
+  });
+
+  test("回队列意图落库：Worker 未退出时重启回到 queued，显式取消仍是 cancelled", async () => {
+    cfg.worker.concurrency = 2;
+    const signals = startSignals();
+    const holding: WorkerRunner = {
+      async run(_task, workdir) {
+        writeFileSync(join(workdir, "out.txt"), "hi\n");
+        signals.mark();
+        // 永不结算：模拟 Worker 在进程重启前一直没退出
+        await new Promise<void>(() => {});
+        return { ok: true, summary: "", exitCode: 0 };
+      },
+    };
+    const router = build(holding);
+    seedTask({ id: "t_requeue", prompt: "回队列", context: "上一轮上下文", createdAt: 1 });
+    seedTask({ id: "t_cancel", prompt: "改主意", createdAt: 2 });
+    const started = [signals.next(), signals.next()];
+    void router.pump();
+    await Promise.all(started);
+    store.setSessionId("t_requeue", "sess-requeue");
+    expect(store.get("t_requeue")!.status).toBe("running");
+
+    // 执行中放回队列：只落意图并请求停止，Worker 还没有退出
+    expect(await router.requeueTask("t_requeue")).toMatchObject({ ok: true, status: "running", pending: true });
+    expect(store.get("t_requeue")).toMatchObject({
+      status: "running",
+      cancelRequested: true,
+      requeueRequested: true,
+    });
+
+    // 先放回队列、再显式取消：取消覆盖回队列意图
+    expect((await router.requeueTask("t_cancel")).pending).toBe(true);
+    await router.handle(msg("/pisa cancel t_cancel"));
+    expect(store.get("t_cancel")).toMatchObject({ status: "running", cancelRequested: true, requeueRequested: false });
+
+    // 进程在 Worker 退出前重启
+    const restarted = build(okWorker);
+    expect(restarted.recoverInterrupted()).toEqual({ requeued: 1, paused: 0, failed: 0, cancelled: 1 });
+
+    const back = store.get("t_requeue")!;
+    expect(back.status).toBe("queued");
+    expect(back.branch).toBe("pisa/t_requeue");
+    expect(back.sessionId).toBe("sess-requeue");
+    expect(back.context).toBe("上一轮上下文");
+    expect(back.cancelRequested).toBe(false);
+    expect(back.requeueRequested).toBe(false);
+    expect(existsSync(join(stateDir, "worktrees", "t_requeue"))).toBe(true);
+    expect(store.get("t_cancel")!.status).toBe("cancelled");
   });
 
   test("resume 复用工作副本，Worker 再次执行且任务成功", async () => {
@@ -997,7 +1046,7 @@ describe("Router", () => {
     store.db.run("UPDATE tasks SET status = 'running', ended_at = NULL WHERE id = ?", [task.id]);
     const workdir = join(stateDir, "worktrees", task.id);
     expect(createWorktree(repo, workdir, `pisa/${task.id}`).code).toBe(0);
-    expect(router.recoverInterrupted()).toEqual({ paused: 1, failed: 0, cancelled: 0 });
+    expect(router.recoverInterrupted()).toEqual({ requeued: 0, paused: 1, failed: 0, cancelled: 0 });
     expect(store.get(task.id)!.status).toBe("paused");
 
     await router.handle(msg(`/pisa resume ${task.id}`));

@@ -131,6 +131,8 @@ export interface Task {
   startedAt: number | null;
   endedAt: number | null;
   cancelRequested: boolean;
+  /** 用户把执行中的任务放回队列的意图；与取消位一起落库，重启后兑现为 queued 而不是 cancelled */
+  requeueRequested?: boolean;
 }
 
 export interface WorkerResult {

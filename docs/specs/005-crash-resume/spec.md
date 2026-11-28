@@ -33,7 +33,8 @@
 - `queued` 不能直接进入 `paused`（从未开始的任务没有可续的东西）
 - `paused` 不自动恢复，必须由请求者显式发起
 - `paused` 与 `running` 都可以被请求者取消
-- `running` 任务的 `cancel_requested` 已置位时，启动分流优先落地 `cancelled`，不进入 `paused`；取消是写操作的否决票，重启不得把它改写成可 `resume` 的待办
+- `running` 任务的 `requeue_requested`（放回队列意图）已置位时，启动分流优先兑现为 `queued`，保留分支、工作副本、会话与上下文：意图与取消位一起落库，重启不能把「放回队列」变成「取消」
+- 显式取消会清掉 `requeue_requested`；随后 `running` 任务的 `cancel_requested` 已置位时，启动分流落地 `cancelled`，不进入 `paused`；取消是写操作的否决票，重启不得把它改写成可 `resume` 的待办
 
 中断归属由两条事实决定，缺一不可：
 
@@ -49,7 +50,7 @@
 | ID | 需求 |
 | --- | --- |
 | FR-001 | 任务状态新增 `paused`；状态机允许 `running → paused → running`、`paused → cancelled`，拒绝 `queued → paused` |
-| FR-002 | 进程启动时对所有遗留 `running` 任务分流：已请求取消的转 `cancelled`，可恢复的转 `paused`，其余标 `failed`；分流过程不删除任何工作副本 |
+| FR-002 | 进程启动时对所有遗留 `running` 任务分流：带放回队列意图的先转 `queued`，已请求取消的转 `cancelled`，可恢复的转 `paused`，其余标 `failed`；分流过程不删除任何工作副本 |
 | FR-003 | 新增恢复命令：`/pisa resume <任务号>`，私聊可直接 `/resume <任务号>` |
 | FR-004 | 恢复前校验：任务存在、请求者为本人、状态为 `paused`、工作副本存在；任一不满足则拒绝并说明原因 |
 | FR-005 | 恢复时任务从 `paused` 转回 `running`，复用原工作副本（不新建、不重置分支），再次调用 Worker |
