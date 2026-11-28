@@ -307,10 +307,22 @@ curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" -d '{"confirm":true,"id":"t_x
 
 ### 健康采集
 
-控制台的 HTTP 服务上另有一个不鉴权的 `GET /health`，给本机监控采集：
+健康接口分两层，按「采集方要做什么」给最小字段：
+
+- `GET /health` 不鉴权，只回存活与运行时长，给监控做「活着/没活着」判断：
 
 ```bash
 curl -s http://127.0.0.1:8787/health
+```
+
+```json
+{ "ok": true, "uptimeSec": 8123 }
+```
+
+- `GET /api/health` 需要 token，回完整快照：队列、running、最近 24h 指标、仓库清单与守护进程心跳：
+
+```bash
+curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/api/health
 ```
 
 ```json
@@ -325,7 +337,8 @@ curl -s http://127.0.0.1:8787/health
 }
 ```
 
-- `ok` 取守护进程心跳：10 秒内有心跳为 `true` 并返回 200，否则 `false` 并返回 503——HTTP 还活着但调度停了，也算不健康
+- 两层的 `ok` 都取守护进程心跳：10 秒内有心跳为 `true` 并返回 200，否则 `false` 并返回 503——HTTP 还活着但调度停了，也算不健康
+- `/health` 的响应键固定为 `ok` 与 `uptimeSec`；仓库清单、队列与指标只在带 token 的 `/api/health` 出现，避免把组织节奏暴露给本机任意进程或被转发的端口
 - `last24h` 只统计 `succeeded` / `failed`，取消与撤销不算样本；耗时分位用最近邻法，缺 `startedAt` 或 `endedAt` 的任务不进耗时样本
 - `repos` 列出配置里的仓库与库里出现过的仓库，任务数全为 0 也保留，便于确认「是没派活还是没跑」
 - 响应只有计数与时间，没有需求正文、分支或日志；服务本身只监听 `127.0.0.1`

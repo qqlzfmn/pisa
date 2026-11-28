@@ -16,7 +16,7 @@
 - Web 控制台 Phase 2：页面新增趋势图（成功率、耗时 P50/P95、队列深度与运行数，按小时分桶，`GET /api/metrics?hours=`）、配置编辑（`GET/POST /api/config`，保存前校验别名与 id、并发 1–64、超时 1–86400、cron 与仓库引用，原子写回并提示重启生效，未开放的 `worker.extraArgs`/`envAllow` 原样保留）、撤销预览与执行（`GET/POST /api/tasks/:id/rewind`，复用 `Router.rewindPreview/rewindExecute`）与审计视图（`GET /api/audit`，写操作追加到 `<stateDir>/audit.log`，超 1 MiB 轮转）；派活、取消也要求 `confirm: true`（`src/config-edit.ts`、`src/audit.ts`、`tests/config-edit.test.ts`）
 - PR 自动评审：`github.review.enabled` 打开后，`GithubWatcher` 每轮列出 open PR，对未评审的 head SHA 拉取 diff 并投递只读评审任务（不建分支/worktree、不交付）；结论以评论回帖到 PR，同一 PR 同一 head SHA 只评审一次，新提交重新评审（`src/pr-review.ts`、`tests/github-review.test.ts`）
 - 通用触发适配层：`src/triggers/` 下定义 `TriggerAdapter`（验证、归一化、去重键）与 `dispatch`，新增 GitHub Actions（`X-Hub-Signature-256`）、飞书（`X-Lark-Signature` + 时间窗口）、企业微信（`msg_signature` + AES-256-CBC）三个 HTTP 入口与 `fs.watch` 文件监听，四个入口分别按仓库、群/发送者、发送者、路径白名单过滤；`triggers` 配置项控制启用、端口与密钥环境变量，密钥缺失时入口回 503 而不是退化免签
-- 健康与任务指标：`GET /health` 返回 `ok`、`uptimeSec`、队列深度、running 数与最近 24h 成功率/耗时分位/每仓库任务数；`ok` 取守护进程心跳，心跳停止时返回 503。看板与 `pisa status --json` 附带同一口径的 24h 汇总（`src/metrics.ts`）
+- 健康与任务指标：`GET /health` 不鉴权，只回 `ok` 与 `uptimeSec`；需要 token 的 `GET /api/health` 回队列深度、running 数与最近 24h 成功率/耗时分位/每仓库任务数；两层的 `ok` 都取守护进程心跳，心跳停止时返回 503。看板与 `pisa status --json` 附带同一口径的 24h 汇总（`src/metrics.ts`）
 - `triggers` 表：任务创建改为按触发身份（`source` + 线程 + 消息 + 版本 + 载荷指纹）落库，触发器与任务同一事务；旧库在 `Store` 构造时按任务自身信息补齐，重放旧事件不会重复建单
 - 编辑与线程归属：同一消息的新版本按 `version` 留痕，任务仍在排队就更新需求正文；同线程不带命令的后续消息并进未结束任务的上下文
 - 入口身份字段：`IncomingMessage` 新增 `threadKey` / `messageKey` / `version` / `actor`；Telegram 处理 `edited_message` 与论坛话题线程，GitHub 评论用 `updated_at` 作版本、评论作者作 actor，webhook 接受 `threadKey` / `version`
@@ -24,6 +24,7 @@
 
 ### 修复
 
+- 健康接口按最小暴露分层：不鉴权的 `/health` 从整份快照收窄为 `ok` 与 `uptimeSec`，仓库清单、队列与 24h 指标移到需要 token 的 `/api/health`；监控与采集脚本改用带 token 的地址（`src/web.ts`、`docs/operations.md`、`docs/specs/018-health-metrics/`）
 - 「放回队列」意图落库：管理页把运行中任务拖回排队区时，`cancel_requested` 与新增的 `tasks.requeue_requested` 一条语句写库，删掉只在进程内存在的 `pendingRequeue` 集合；进程在 Worker 退出前重启，`recoverInterrupted` 先兑现回队意图（任务回 `queued`，代次加一，保留工作副本、分支、会话与上下文），不再退化成 `cancelled` 要人工重派；显式取消会清掉未兑现的回队意图，回队兑现后两个标记一起清零，启动日志与恢复计数新增 `requeued`（`src/store.ts`、`src/router.ts`、`src/types.ts`、`src/index.ts`、`tests/router.test.ts`、`docs/specs/033-requeue-intent-persisted/`）
 - 取消即否决交付：`cancel_requested` 在交付阶段同样生效。进入 `GitDeliverer.deliver` 先查一次，已取消则连提交都不做、不入队 push/pr；推送返回后、建 PR 之前再查一次，已取消则不再建 PR；`runTask` 按取消收尾（删工作副本与自建分支、清未完成 effect、任务转 `cancelled`），不再出现「取消中」后仍推送、建 PR 并判 `succeeded` 的情况（`src/deliver.ts`、`src/router.ts`、`src/types.ts`、`tests/deliver.test.ts`、`tests/router.test.ts`、`docs/specs/032-cancel-vetoes-delivery/`）
 - 生命周期回执不再静默丢失：接单/失败/完成/取消四类必须说的消息改为经 outbox（`notify` 行，键 `<任务号>:<accepted|failed|done|cancelled>:<代次>`）先落库再发送，发不出去按退避重试、进程重启后补发、同一键只投递一次；代次是任务的第几轮，放回队列时加一，再次接单与再次取消拿到新键，不会被上一轮已 done 的行吞掉；`TelegramChannel.send` 在 429 冷却期内抛错交给 outbox 重试，不再返回空回执把「没发出」当成「已发送」；过程消息与其它回执不进队列，消息条数不变（`src/effects.ts`、`src/router.ts`、`src/channels/telegram.ts`、`src/store.ts`、`src/types.ts`、`tests/router.test.ts`、`tests/telegram.test.ts`、`docs/specs/029-lifecycle-receipts/`）

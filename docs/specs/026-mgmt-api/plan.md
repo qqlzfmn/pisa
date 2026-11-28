@@ -44,7 +44,7 @@ pisa CLI ── 旧命令：直连 config + SQLite（离线可用）
 | POST | `/executor/resume` | 恢复领取 |
 | GET/POST | `/settings` | 配置投影/保存；保存要求 `confirm: true` |
 
-所有路由在 token 鉴权之后；`/health` 保持不鉴权。
+所有路由在 token 鉴权之后；`/health` 保持不鉴权（只回 `ok`/`uptimeSec`），完整健康快照在鉴权后的 `/api/health`。
 
 ## 4. 退出码
 

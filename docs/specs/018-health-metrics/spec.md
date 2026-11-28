@@ -17,9 +17,9 @@
 
 ## 2. 目标
 
-- `GET /health` 返回一份机器可读的 JSON 快照：进程与守护进程状态、队列深度、执行中数量、最近 24h 成功率与耗时分位、每仓库任务数
+- `GET /health` 不鉴权，只返回存活与运行时长；完整快照（进程与守护进程状态、队列深度、执行中数量、最近 24h 成功率与耗时分位、每仓库任务数）在需要 token 的 `GET /api/health`
 - `/pisa status` 末尾附带同一口径的最近 24h 汇总
-- 聚合计算有独立模块与单元测试；看板、CLI、`/health` 共用一份计算，不各写一套
+- 聚合计算有独立模块与单元测试；看板、CLI、`/api/health` 共用一份计算，不各写一套
 - 没有外部依赖，不新增表，不新增写路径
 
 ## 3. 口径定义
@@ -44,8 +44,8 @@
 | --- | --- |
 | FR-001 | 新增 `src/metrics.ts`：`METRICS_WINDOW_MS`、`WindowMetrics`、`percentile()`、`computeWindowMetrics()`、`windowMetrics(store, now)` |
 | FR-002 | `Store` 新增 `finishedBetween(from, to)` 与 `countByRepo()`；前者是窗口指标的唯一查询入口 |
-| FR-003 | `GET /health` 不需要 token，返回 `{ ok, uptimeSec, queue, running, last24h, repos, daemon }`；`last24h` 字段为 `finished` / `succeeded` / `failed` / `successRate` / `durationSamples` / `p50Ms` / `p95Ms` |
-| FR-004 | `ok` 取守护进程心跳（`daemonState`）：心跳在 10s 内为 `true` 并返回 200，否则 `false` 并返回 503；`/health` 其它方法返回 405 且 `allow: GET` |
+| FR-003 | 健康接口分两层：`GET /health` 不需要 token，响应键恰为 `{ ok, uptimeSec }`；`GET /api/health` 需要 token（与其它管理路由同一套鉴权，缺失或不匹配返回 401），返回 `{ ok, uptimeSec, queue, running, last24h, repos, daemon }`；`last24h` 字段为 `finished` / `succeeded` / `failed` / `successRate` / `durationSamples` / `p50Ms` / `p95Ms` |
+| FR-004 | 两层的 `ok` 都取守护进程心跳（`daemonState`）：心跳在 10s 内为 `true` 并返回 200，否则 `false` 并返回 503；两层的其它方法都返回 405 且 `allow: GET` |
 | FR-005 | `uptimeSec` 从进程启动时刻算起，整数秒；由 `WebDeps.startedAt` 注入，缺省取创建 Web 应用的时刻 |
 | FR-006 | `/pisa status` 看板在 `汇总` 行后增加一行 `最近 24h：完成 N · 成功 n · 失败 n · 成功率 X% · P50 a · P95 b`；无样本时输出 `最近 24h：无完成` |
 | FR-007 | `pisa status --json` 增加 `last24h` 字段，内容与 `/health` 的 `last24h` 一致 |
@@ -54,13 +54,14 @@
 
 ## 5. 验收
 
-1. `curl -s 127.0.0.1:<web端口>/health` 返回 200 与上述 JSON，不需要 token
-2. 心跳过期（模拟守护进程停止）时 `/health` 返回 503 且 `ok: false`
-3. `/pisa status` 末尾出现 24h 行，数字与库内窗口数据一致
-4. `pisa status --json` 的 `last24h` 与 `/health` 同构
-5. `tests/metrics.test.ts` 覆盖：空窗口、非终态与取消/撤销被排除、成功率、最近邻分位、缺时间戳的耗时样本、窗口边界
-6. `tests/web.test.ts` 覆盖：无 token 200、字段与每仓库视图、心跳过期 503、方法 405
-7. `bun test` 与 `bunx tsc --noEmit` 通过
+1. `curl -s 127.0.0.1:<web端口>/health` 返回 200 且只有 `ok`、`uptimeSec`，不需要 token
+2. `curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" 127.0.0.1:<web端口>/api/health` 返回完整快照；不带 token 返回 401
+3. 心跳过期（模拟守护进程停止）时两层都返回 503 且 `ok: false`
+4. `/pisa status` 末尾出现 24h 行，数字与库内窗口数据一致
+5. `pisa status --json` 的 `last24h` 与 `/api/health` 同构
+6. `tests/metrics.test.ts` 覆盖：空窗口、非终态与取消/撤销被排除、成功率、最近邻分位、缺时间戳的耗时样本、窗口边界
+7. `tests/web.test.ts` 覆盖：`/health` 无 token 200 且键集合恰为 `ok`/`uptimeSec`、`/api/health` 无 token 401 与带 token 的完整字段、心跳过期 503、两层的非 GET 405
+8. `bun test` 与 `bunx tsc --noEmit` 通过
 
 ## 6. 非目标
 

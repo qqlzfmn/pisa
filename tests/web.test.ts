@@ -372,7 +372,24 @@ describe("web 控制台", () => {
       store.db.query("UPDATE tasks SET started_at = ?, ended_at = ? WHERE id = ?").run(startedAt, endedAt, id);
     }
 
-    test("无需 token 即可读取健康快照", async () => {
+    test("/health 不鉴权，只返回存活与运行时长", async () => {
+      store.beat();
+      const res = await call("/health");
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(res.status).toBe(200);
+      expect(Object.keys(body).sort()).toEqual(["ok", "uptimeSec"]);
+      expect(body.ok).toBe(true);
+      expect(body.uptimeSec).toBeGreaterThanOrEqual(0);
+    });
+
+    test("/api/health 无 token 返回 401", async () => {
+      store.beat();
+      const res = await call("/api/health");
+      expect(res.status).toBe(401);
+      expect((await res.json()) as Record<string, unknown>).toEqual({ ok: false, error: "未授权" });
+    });
+
+    test("带 token 读取完整健康快照", async () => {
       const now = Date.now();
       seedTask({ id: "t_queue", status: "queued" });
       seedTask({ id: "t_run", status: "running", startedAt: now - 10_000 });
@@ -381,9 +398,10 @@ describe("web 控制台", () => {
       seedTask({ id: "t_other", status: "running", repo: "other", startedAt: now - 5_000 });
       store.beat();
 
-      const res = await call("/health");
+      const res = await call("/api/health", { headers: auth });
       const body = (await res.json()) as HealthResponse;
       expect(res.status).toBe(200);
+      expect(Object.keys(body).sort()).toEqual(["daemon", "last24h", "ok", "queue", "repos", "running", "uptimeSec"]);
       expect(body.ok).toBe(true);
       expect(body.uptimeSec).toBeGreaterThanOrEqual(0);
       expect(body.queue).toBe(1);
@@ -405,24 +423,35 @@ describe("web 控制台", () => {
 
     test("配置内没有任务的仓库也出现在视图里", async () => {
       store.beat();
-      const body = (await (await call("/health")).json()) as HealthResponse;
+      const body = (await (await call("/api/health", { headers: auth })).json()) as HealthResponse;
       expect(body.repos).toEqual([{ repo: "demo", running: 0, queued: 0, finished24h: 0 }]);
       expect(body.last24h.finished).toBe(0);
       expect(body.last24h.successRate).toBeNull();
       expect(body.last24h.p50Ms).toBeNull();
     });
 
-    test("心跳过期时 ok 为 false 且返回 503", async () => {
-      const body = (await (await call("/health")).json()) as HealthResponse;
+    test("心跳过期时两层都返回 503 且 ok 为 false", async () => {
+      const liveness = await call("/health");
+      const livenessBody = (await liveness.json()) as Record<string, unknown>;
+      expect(liveness.status).toBe(503);
+      expect(Object.keys(livenessBody).sort()).toEqual(["ok", "uptimeSec"]);
+      expect(livenessBody.ok).toBe(false);
+
+      const full = await call("/api/health", { headers: auth });
+      const body = (await full.json()) as HealthResponse;
+      expect(full.status).toBe(503);
       expect(body.ok).toBe(false);
       expect(body.daemon.ageMs).toBeNull();
-      expect((await call("/health")).status).toBe(503);
     });
 
-    test("只接受 GET", async () => {
-      const res = await call("/health", { method: "POST", body: "{}" });
-      expect(res.status).toBe(405);
-      expect(res.headers.get("allow")).toBe("GET");
+    test("两层都只接受 GET", async () => {
+      const liveness = await call("/health", { method: "POST", body: "{}" });
+      expect(liveness.status).toBe(405);
+      expect(liveness.headers.get("allow")).toBe("GET");
+
+      const full = await call("/api/health", { method: "POST", body: "{}", headers: auth });
+      expect(full.status).toBe(405);
+      expect(full.headers.get("allow")).toBe("GET");
     });
   });
 

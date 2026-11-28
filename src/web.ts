@@ -71,7 +71,7 @@ export interface WebDeps {
   /** 已解析的访问 token */
   token: string;
   now?: () => number;
-  /** 进程启动时间（毫秒）；缺省取创建 Web 应用的时刻，作为 /health 的 uptime 起点 */
+  /** 进程启动时间（毫秒）；缺省取创建 Web 应用的时刻，作为 /health 与 /api/health 的 uptime 起点 */
   startedAt?: number;
   /** 配置文件路径；缺省按 resolveConfigPath() 解析，与进程启动时加载的是同一份 */
   configPath?: string;
@@ -709,10 +709,21 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
   }
 
   /**
-   * 健康快照：只给本机监控用，不上鉴权（不含任务正文），
-   * 但要求服务只监听 127.0.0.1；ok 取守护进程心跳，心跳停了即使 HTTP 还能应答也算不健康。
+   * 存活探针：不鉴权只回「活着/没活着」与运行时长，给监控做最小判断；
+   * 仓库清单、队列与成功率是运营明细，放在需要 token 的 /api/health。
+   * ok 取守护进程心跳，心跳停了即使 HTTP 还能应答也算不健康。
    */
-  function healthResponse(): Response {
+  function livenessResponse(): Response {
+    const at = now();
+    const daemon = daemonState(store, at);
+    return json(
+      { ok: daemon.alive, uptimeSec: Math.max(0, Math.floor((at - startedAt) / 1000)) },
+      daemon.alive ? 200 : 503,
+    );
+  }
+
+  /** 完整健康快照：需要 token；内容与采集脚本、运维文档的字段保持一致 */
+  function healthResponse(headers: Record<string, string>): Response {
     const at = now();
     const daemon = daemonState(store, at);
     const counts = store.countByStatus();
@@ -743,6 +754,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         daemon,
       },
       daemon.alive ? 200 : 503,
+      headers,
     );
   }
 
@@ -750,7 +762,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     const url = new URL(req.url);
     if (url.pathname === "/health") {
       if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
-      return healthResponse();
+      return livenessResponse();
     }
     const credential = requestToken(req, url);
     if (!credential || !safeEqual(credential.token, token)) {
@@ -761,6 +773,10 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       : {};
 
     // ---- 管理 API：脚本与 agent 的稳定入口，与 Web 共用同一个 127.0.0.1 服务与 token ----
+    if (url.pathname === "/api/health") {
+      if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET", ...setCookie });
+      return healthResponse(setCookie);
+    }
     if (url.pathname === "/state") {
       if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
       return stateResponse(url.searchParams.get("repo") || undefined, setCookie);
