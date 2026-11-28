@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { BOT_COMMANDS, DEFAULT_WEB, githubRepos, loadConfig, resolveConfigPath, type WebConfig } from "./config";
+import { acquireInstanceLock, instanceLockHolder, releaseInstanceLock } from "./instance";
 import { describeCapabilities } from "./capabilities";
 import { Store } from "./store";
 import { BUILTIN_PROMPTS, promptsLabel } from "./prompts";
@@ -21,6 +22,12 @@ import type { ChannelAdapter } from "./types";
 async function main(): Promise<void> {
   const configPath = resolveConfigPath();
   const cfg = loadConfig(configPath);
+  // 单实例：同一 stateDir 只允许一个守护进程。锁必须在打开数据库之前拿到，
+  // 否则第二个进程的 recoverInterrupted 会把正在执行的任务判成 paused（见 src/instance.ts）
+  if (!acquireInstanceLock(cfg.stateDir)) {
+    console.error(`[pisa] 已有实例运行中 pid=${instanceLockHolder(cfg.stateDir) ?? "未知"}`);
+    process.exit(1);
+  }
   const prompts = cfg.prompts ?? BUILTIN_PROMPTS;
   console.log(
     `[pisa] 提示词 ${promptsLabel(prompts)} · 覆盖 ${prompts.overridden.length} 段${prompts.path ? ` · ${prompts.path}` : ""}`,
@@ -192,6 +199,7 @@ async function main(): Promise<void> {
     retention.stop();
     await activeChannel.stop();
     store.close();
+    releaseInstanceLock(cfg.stateDir);
     process.exit(75);
   };
   restartPisa = shutdown;

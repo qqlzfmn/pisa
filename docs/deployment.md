@@ -139,7 +139,7 @@ git pull --ff-only
 | 守护进程退出码 | 触发条件 | 看护行为 |
 | --- | --- | --- |
 | 0 | 前台进程自然结束，只有直接调用与被看护两种方式交界时出现 | 不重启 |
-| 1 | 启动失败：缺 token、没有启用的通道、配置 JSON 非法 | 退避 1→30 秒重启，日志里是具体原因 |
+| 1 | 启动失败：缺 token、没有启用的通道、配置 JSON 非法、同一 `stateDir` 已有实例（`[pisa] 已有实例运行中 pid=N`） | 退避 1→30 秒重启，日志里是具体原因；实例冲突应先停掉旧进程 |
 | 75 | 收到 SIGINT/SIGTERM，主动关停 | 重启；遗留 `running` 在下次启动时转 `paused` 或 `failed` |
 | 其它非 0 | 未捕获异常或进程被外部杀掉 | 退避重启 |
 
@@ -165,6 +165,7 @@ Worker 进程的退出码不会变成 pisa 的退出码：非零退出只把该�
 | 路径 | 内容 | 可否删除 |
 | --- | --- | --- |
 | `pisa.db` | 任务、触发身份、事件、账本、Outbox、元数据 | 删了等于丢历史，不要删 |
+| `pisa.lock` | 守护进程单实例锁，内容是持有者 pid | 不要手工删；进程已退出时下次启动自动接管 |
 | `worktrees/<任务号>/` | 每个任务的 git 工作副本 | 终态任务可清，运行中不能删 |
 | `logs/<任务号>.log` | 该任务的执行日志 | 可清 |
 | `progress/<任务号>.jsonl` | 流式进度，续跑与回执用 | 终态任务可清 |
@@ -182,6 +183,7 @@ Worker 进程的退出码不会变成 pisa 的退出码：非零退出只把该�
 | `无权限：仓库 ... 不在 whitelist.repos` | 任务目标别名不在白名单 | 把别名加进 `whitelist.repos`，重启 |
 | `[pisa] 没有启用的通道` | `channels.cli`、Telegram、Web 都没开 | 加 `--channel cli`，或打开 `channels.telegram.enabled` / `web.enabled` |
 | `[pisa] 缺少环境变量 PISA_TELEGRAM_TOKEN` | Telegram 开了但 token 为空 | `export PISA_TELEGRAM_TOKEN="..."` 后重启；常驻时写 `~/.pisa/telegram_token` |
+| `[pisa] 已有实例运行中 pid=N` | 同一 `stateDir` 已有守护进程 | 直接用现有实例；确实要换就先停掉 pid=N 再启动。`pisa.lock` 正常关停时删除，异常退出留下的锁在下次启动自动接管 |
 | `[pisa] webhook 已启用但缺少 ...` | webhook 开了但 token 环境变量为空 | `export PISA_WEBHOOK_TOKEN="..."`，或关掉 `webhook.enabled` |
 | `triggers.<name> 已启用，但 triggers.chatId / triggers.userId 未配置` | 触发入口没有归属身份 | 在 `triggers` 下补 `chatId`、`userId`，且身份在 `whitelist.users` 里 |
 | `文件监听路径不存在：...` | `fileWatch.paths[].path` 写错 | 改成绝对路径，或用 `$PISA_HOME` 拼出来 |

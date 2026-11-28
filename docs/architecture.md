@@ -40,7 +40,7 @@
 | 层 | 代码 | 职责 | 明确不做 |
 | --- | --- | --- | --- |
 | web | 外部系统 | 提供事件；承接回执 | 不做判定，不碰数据库 |
-| cli | `src/index.ts`、`src/channels/`、`scripts/supervise.sh` | 读配置、装配依赖、启动/停止、信号与退出码 | 不含任务语义，不写业务状态 |
+| cli | `src/index.ts`、`src/channels/`、`scripts/supervise.sh` | 读配置、单实例锁、装配依赖、启动/停止、信号与退出码 | 不含任务语义，不写业务状态 |
 | core | `src/` 其余文件 | 唯一的状态机与调度中心：去重、鉴权、排队、编排、交付、记账、恢复 | 不直接执行任务动作：不调模型、不改业务文件 |
 | runtime | worktree + agent 进程 | 真正改代码、跑测试、产出提交 | 不直接对用户说话，不改任务状态 |
 | skill | `extensions/pisa-worker.ts` | 在 agent 进程内采集进度、拦截危险命令 | 只写 progress jsonl，不反向调用 core |
@@ -74,6 +74,7 @@ core 内部模块关系：
 | `web.ts` / `web-ui.ts` / `web-ui-config.ts` | 本机控制台：HTTP 外壳 + 单页（配置中心片段单独成文件）；写操作转成 `IncomingMessage` 交给 `router.handle`，不复制鉴权与状态机；配置编辑复用 `config-edit.ts`，撤销复用 `Router.rewindPreview/rewindExecute`，重启入口调用注入的 `shutdown` | `createWebApp()`、`startWebServer()`、`ReplyBus`、`CONFIG_HTML`、`CONFIG_SCRIPT` |
 | `config-edit.ts` | 配置的可编辑投影、按段校验、按段合并保存；写临时文件 + rename 原子替换，原文件复制为 `.bak`；保存后需重启生效 | `editableConfig()`、`validateConfigPatch()`、`saveConfigPatch()`、`backupPath()` |
 | `audit.ts` | 写操作审计：`<stateDir>/audit.log` 追加 JSONL，超 1MiB 轮转一代 | `AuditLog` |
+| `instance.ts` | 单实例锁：`<stateDir>/pisa.lock` 原子创建、陈旧 pid 接管、只删自己的释放；多进程共享 DB 会破坏恢复与幂等前提 | `acquireInstanceLock()`、`instanceLockHolder()`、`releaseInstanceLock()` |
 | `log.ts` / `config.ts` / `types.ts` | 日志脱敏、配置加载与默认值、共享类型与状态机表 | — |
 
 ## 2. 任务状态机与恢复语义
@@ -318,7 +319,7 @@ interface ChannelAdapter {
 ### 5.2 已知限制
 
 1. **无沙箱**。agent 进程以当前用户身份运行，能读工作副本之外的文件；能拦住的是声明过的边界：`worker.capabilities` 解析出的能力清单通过 `PISA_CAPABILITIES` 交给 `extensions/pisa-worker.ts`，guard 按清单拒绝工作副本/临时目录之外的写、清单外的域名、额外禁止的命令与未开启的 GUI 工具，并拒绝基础 denylist（`git push`、`reset --hard`、带 `f` 的 `git clean`、`rm -rf /`（`/tmp` 除外）、`sudo`、改 `/etc` 的 `chmod/chown`）。环境变量只继承清单里的键。README 里「能读写整台机器」仍然成立：bash 的读越界、解释器内写文件、网络连接本身都不受控；域名只检查命令文本，`/usr/bin/git push`、脚本包装、非 bash 工具写文件仍是盲区。worktree 只隔离同一仓库的分支，不是文件系统隔离。
-2. **单机**。SQLite、worktree、日志、agent 会话都在本机 `.pisa` 与 agent 自己的存储里。`supervise.sh` 在本机按 1→30s 退避重启，机器下线即系统下线；没有跨机器接管。
+2. **单机单实例**。SQLite、worktree、日志、agent 会话都在本机 `.pisa` 与 agent 自己的存储里；同一 `stateDir` 只允许一个守护进程（`<stateDir>/pisa.lock`，见 028）。`supervise.sh` 在本机按 1→30s 退避重启，机器下线即系统下线；没有跨机器接管。需要并行就拆 `stateDir`。
 3. **并发**。普通任务上限是 `worker.concurrency`（默认 2），人类追问另有 1 个保留槽位（`src/slots.ts` 的 `HUMAN_RESERVE`），按进程内活跃任务显式计数；多任务共享同一 `.git` 对象库，交付只 `git add -A` 自己的工作副本；同一分支不能有两个 worktree，续跑同一分支的第二个任务会直接失败；`merge` 要求主工作区停在 base 分支，并先 rebase 到最新主干（否则历史前进后快进必然失败）。
 4. **进程树清理**：Worker 以独立进程组启动（`Bun.spawn` 的 `detached`）；取消、超时、卡死时对整组 `SIGTERM`→`SIGKILL`，`Worker.run` 返回前再补一次整组 `SIGKILL` 并等组内进程全部退出，Router 之后才删工作副本、写终态。孙进程若自行 `setsid` 脱离进程组则管不到（同第 1 条的无沙箱限制）。合并验证用的同步 `sh()` 超时仍只杀直接子进程（020 非目标）。
 5. **去重按触发身份**：鉴权与参数校验通过才写 `triggers`，同一触发身份只会有一个任务；载荷指纹取解析后的需求正文，同一条消息换入口包装（`/pisa X` 与裸 `X`）仍命中同一个触发。旧库升级时 `Store` 构造会按任务自身信息补齐触发器，重放旧事件不会重复建任务。
@@ -358,6 +359,7 @@ interface ChannelAdapter {
 | 想改什么 | 先读 |
 | --- | --- |
 | 任务状态与恢复 | `src/types.ts`、`src/store.ts`、`docs/specs/005-crash-resume/` |
+| 启动单实例锁 | `src/instance.ts`、`docs/specs/028-single-instance/` |
 | 事件入口 | `src/router.ts` 的 `handle`、`src/index.ts`、`docs/specs/003-super-agent-loop/` |
 | 换 agent | `src/adapters/`、`src/worker.ts` |
 | 交付与 PR | `src/deliver.ts`、`src/git.ts`、`src/github.ts` |
