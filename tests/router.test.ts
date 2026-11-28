@@ -773,6 +773,45 @@ describe("Router", () => {
     expect(child.prompt).toBe("再加一行");
   });
 
+  test("执行中同线程的补充说明落进上下文，恢复时带上，重复投递只提示一次", async () => {
+    const contexts: Array<string | null> = [];
+    const worker: WorkerRunner = {
+      async run(task, workdir) {
+        contexts.push(task.context);
+        writeFileSync(join(workdir, "out.txt"), "hi\n");
+        return { ok: true, summary: "完成", exitCode: 0 };
+      },
+    };
+    const router = build(worker);
+    await router.handle(msg("/pisa 改登录超时", { threadKey: "tg:a" }));
+    const task = store.recentTasks()[0]!;
+    // 模拟执行中：queued → running，工作副本与会话就绪
+    const branch = `pisa/${task.id}`;
+    const workdir = join(stateDir, "worktrees", task.id);
+    expect(store.claimQueued(task.id, Date.now(), branch)).toBe(true);
+    expect(createWorktree(repo, workdir, branch).code).toBe(0);
+    store.setSessionId(task.id, "sess-1");
+
+    // 群聊里不带触发词就是普通聊天，只有线程归属能接住它
+    const note = msg("别动 X 那个接口", { threadKey: "tg:a", eventId: "evt-note", isDirect: false });
+    await router.handle(note);
+    await router.handle(note);
+
+    expect(store.get(task.id)?.context).toBe("补充说明：别动 X 那个接口");
+    const hints = channel.sent.filter((s) => s.text.includes("补充说明"));
+    expect(hints).toHaveLength(1);
+    expect(hints[0]!.text).toContain(task.id);
+
+    // 中断后恢复：补充说明进入下一轮的上下文
+    expect(store.transition(task.id, "paused")).toBe(true);
+    await router.handle(msg(`/pisa resume ${task.id}`));
+    await router.drainOnce();
+
+    expect(store.get(task.id)?.status).toBe("succeeded");
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]).toContain("别动 X 那个接口");
+  });
+
   test("开启 push 后分支真的推到远程", async () => {
     const bare = mkdtempSync(join(tmpdir(), "pisa-bare-"));
     sh(["git", "init", "--bare", "-q", bare]);

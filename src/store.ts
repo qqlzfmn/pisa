@@ -11,6 +11,9 @@ import { percentile, type WindowMetrics } from "./metrics";
 /** 终态状态集合：看板「最近完成」与保留策略共用 */
 const FINISHED_IN = "('succeeded','failed','cancelled','rewound')";
 
+/** 还能收线程补充说明的状态：执行中的这条本轮读不到，留给下次恢复 */
+const NOTE_OPEN_STATUSES: Partial<Record<TaskStatus, true>> = { queued: true, running: true, paused: true };
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tasks (
   id               TEXT PRIMARY KEY,
@@ -620,7 +623,7 @@ export class Store {
     const row = this.db
       .query(
         `SELECT t.* FROM tasks t JOIN triggers g ON g.task_id = t.id
-         WHERE g.thread_key = ? AND t.status IN ('queued','paused')
+         WHERE g.thread_key = ? AND t.status IN ('queued','running','paused')
          ORDER BY t.created_at DESC LIMIT 1`,
       )
       .get(threadKey) as Row | null;
@@ -630,19 +633,20 @@ export class Store {
   /**
    * 线程补充说明：记一条 context 触发并写进任务上下文。
    *
-   * 排队任务开跑、暂停任务恢复时都会读到上下文；重复投递返回 false。
+   * 排队任务开跑、暂停任务恢复时都会读到上下文；重复投递返回 null。
+   * 执行中的任务也收下，但本轮 Worker 已经读过上下文，只在下次恢复时生效，
+   * 所以返回收下时的状态，由调用方决定是否提示；已结束的任务不受理。
    */
-  attachThreadNote(trigger: Trigger, taskId: string, note: string): boolean {
-    let added = false;
+  attachThreadNote(trigger: Trigger, taskId: string, note: string): TaskStatus | null {
+    let accepted: TaskStatus | null = null;
     this.db.transaction(() => {
       if (this.insertTrigger(trigger, "context", taskId).changes === 0) return;
-      added =
-        this.db.run(
-          "UPDATE tasks SET context = COALESCE(context || char(10), '') || ? WHERE id = ? AND status IN ('queued','paused')",
-          [note, taskId],
-        ).changes > 0;
+      const row = this.db.query("SELECT status FROM tasks WHERE id = ?").get(taskId) as { status: TaskStatus } | null;
+      if (!row || !NOTE_OPEN_STATUSES[row.status]) return;
+      this.db.run("UPDATE tasks SET context = COALESCE(context || char(10), '') || ? WHERE id = ?", [note, taskId]);
+      accepted = row.status;
     })();
-    return added;
+    return accepted;
   }
 
   /** 幂等：同一事件只能登记一次 */
