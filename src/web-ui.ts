@@ -23,7 +23,7 @@ export const WEB_UI = `<!doctype html>
   h1 { font-size: 16px; margin: 0; }
   h2 { font-size: 14px; margin: 0 0 8px; display: flex; align-items: center; gap: 8px; }
   h3 { font-size: 13px; margin: 14px 0 6px; }
-  main { padding: 16px; display: grid; gap: 16px; max-width: 1400px; }
+  main { padding: 16px; display: grid; gap: 16px; width: 100%; max-width: 1400px; margin: 0 auto; }
   section { border: 1px solid var(--line); border-radius: 6px; padding: 12px; }
   .spacer { flex: 1; }
   .muted { color: var(--muted); font-size: 12px; }
