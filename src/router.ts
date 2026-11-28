@@ -129,8 +129,6 @@ export class Router {
   private deniedAt = new Map<string, number>();
   /** 交付失败提醒：同一任务只提醒一次，重试后重新允许 */
   private readonly deliveryWarned = new Set<string>();
-  /** 用户把运行中的任务拖回排队：Worker 退出后保留工作副本/分支/会话，状态回到 queued */
-  private readonly pendingRequeue = new Set<string>();
   /** 被拦下的单英文词任务：键 `${chatId}:${userId}`，每人只保留一条 */
   private pending = new Map<string, PendingTask>();
   /** 外部动作的 outbox：推送、建 PR、回帖都先落库再执行 */
@@ -266,14 +264,19 @@ export class Router {
   }
 
   /**
-   * 进程重启后的分流：已请求取消的 running 任务转 cancelled（取消是对写操作的否决，
-   * 不得因重启变成可 resume 的 paused）；工作副本仍在且有会话 id 的转 paused；
-   * 其余标 failed。工作副本一律保留。
+   * 进程重启后的分流：已请求放回队列的 running 任务直接回到 queued（意图已落库，
+   * 与取消同样是状态，不得因重启变成 cancelled）；已请求取消的转 cancelled（取消是对
+   * 写操作的否决，不得因重启变成可 resume 的 paused）；工作副本仍在且有会话 id 的转
+   * paused；其余标 failed。工作副本一律保留。
    */
-  recoverInterrupted(): { paused: number; failed: number; cancelled: number } {
+  recoverInterrupted(): { requeued: number; paused: number; failed: number; cancelled: number } {
     const { cfg, store } = this.deps;
-    const result = { paused: 0, failed: 0, cancelled: 0 };
+    const result = { requeued: 0, paused: 0, failed: 0, cancelled: 0 };
     for (const task of store.runningTasks()) {
+      if (task.requeueRequested && store.requeue(task.id)) {
+        result.requeued += 1;
+        continue;
+      }
       if (task.cancelRequested) {
         if (store.transition(task.id, "cancelled", { endedAt: this.now() })) {
           this.effects.cancelTask(task.id);
@@ -391,8 +394,11 @@ export class Router {
       new TaskLogger(this.deps.cfg.stateDir, id).write("requeue", "无可执行器，直接放回队列");
       return { ok: true, status: "queued", message: `已放回队列 · ${id}` };
     }
-    this.pendingRequeue.add(id);
-    store.requestCancel(id);
+    if (!store.requestRequeue(id)) {
+      // 竞态：检查到 running 后任务刚好收尾，意图写不进去就不再承诺回队
+      const now = store.get(id);
+      return { ok: false, status: now?.status ?? null, message: `任务 ${id} 已结束（${now?.status}），无法放回队列` };
+    }
     new TaskLogger(this.deps.cfg.stateDir, id).write("requeue", "请求停止，Worker 退出后回到队列");
     return {
       ok: true,
@@ -1286,8 +1292,6 @@ export class Router {
   /** 取消核心：IM 与管理 API 共用，返回回执文本而不直接发送 */
   private async cancelTask(msg: IncomingMessage, id: string): Promise<{ text: string; cancelled?: boolean }> {
     const { store } = this.deps;
-    // 显式停止覆盖「回队列」意图：不能停完又被自动放回队列
-    this.pendingRequeue.delete(id);
     const task = store.get(id);
     if (!task) return { text: `找不到任务 ${id}` };
     if (!msg.admin && task.requester !== msg.userId) return { text: "只有原请求者可以取消。" };
@@ -1663,13 +1667,12 @@ export class Router {
 
     // 关停中：不写终态、不删工作副本与分支，任务留在 running 等下次启动分流为 paused
     if (this.stopping) {
-      this.pendingRequeue.delete(task.id);
       log.write("stopping", "进程关停，任务保持 running");
       return;
     }
 
     // 回队列意图只在「确实被取消」时兑现；任务如果先成功/失败，按正常结果收尾
-    const requeueRequested = this.pendingRequeue.delete(task.id);
+    const requeueRequested = store.isRequeueRequested(task.id);
     if (store.isCancelRequested(task.id) || result.error === "任务已取消") {
       if (requeueRequested) {
         // 保留工作副本、分支、会话与上下文：只把任务放回队列，供下次领取继续
