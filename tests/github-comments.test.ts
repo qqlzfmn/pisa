@@ -18,6 +18,7 @@ import { Store } from "../src/store";
 import { Router } from "../src/router";
 import { GitDeliverer, prBody } from "../src/deliver";
 import { EffectQueue } from "../src/effects";
+import { planRewind } from "../src/rewind";
 import { commitAll, compareUrl, createWorktree, sh, type ExecResult } from "../src/git";
 import type { Config } from "../src/config";
 import type { ChannelAdapter, IncomingMessage, Task, WorkerResult } from "../src/types";
@@ -677,6 +678,18 @@ describe("GitHub 评论 → 任务", () => {
     expect(calls.some((c) => c[1] === "pr")).toBe(false);
     const log = readFileSync(join(stateDir, "logs", `${task.id}.log`), "utf8");
     expect(log).toContain("已存在同标记回帖，跳过");
+    // 评论确实已发出（上一轮），账本要记上，否则 rewind / 对账看不到这条副作用
+    expect(store.effectsOf(task.id).map((e) => [e.kind, e.target, e.detail])).toContainEqual([
+      "comment",
+      "o/r#12",
+      "PR 回帖",
+    ]);
+    const plan = planRewind(task, store.effectsOf(task.id), {
+      repoPath: repo,
+      baseBranch: "main",
+      probes: { branchExists: () => false, worktreeExists: () => false, prState: () => null },
+    });
+    expect(plan.irreversible).toContain("已发 o/r#12 评论（PR 回帖），无法撤回");
   });
 
   test("任务成功后向来源 Issue 回帖", async () => {

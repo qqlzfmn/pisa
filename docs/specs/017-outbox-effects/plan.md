@@ -42,7 +42,7 @@ CREATE INDEX IF NOT EXISTS idx_effects_due ON effects(status, next_at);
 | --- | --- | --- |
 | push | `pushBranch`，非 0 抛错 | 账本 `push/origin/<branch>` |
 | pr | `claimPr` 命中即返回；否则 `createPr`，失败抛错 | 账本 `pr/<number>/<repo>`，回填 `tasks.pr_url` |
-| comment | `postReplyOnce`，`ok:false` 抛错 | 账本 `comment/<repo>#<n>/<PR|Issue> 回帖` |
+| comment | `postReplyOnce`，`ok:false` 抛错 | 账本 `comment/<repo>#<n>/<PR|Issue> 回帖`，`posted` 与 `skipped` 都写（034） |
 
 `deliver` 增加第 4 个参数 `effects: EffectQueue`，`runTask` 原样传下去。推送失败仍抛错、任务判失败（与现状一致）；建 PR 失败被 `deliver` 吞掉、回退 `compare` 链接，effect 留在队列重试（FR-012）。
 

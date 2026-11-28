@@ -222,14 +222,16 @@ export class Router {
     this.deps.store.setPrUrl(taskId, url);
   }
 
-  /** 回帖 effect：线程里已有同标记就是发过了，重试不会重复 */
+  /**
+   * 回帖 effect：线程里已有同标记就是发过了，重试不会重复。
+   * skipped 同样是事实——评论已经在讨论串里（上一轮发出后崩溃）——必须记账，
+   * 否则 rewind 与对账都看不到这条副作用，撤销时漏删、对账时不报。
+   */
   private commentEffect(p: CommentPayload): Promise<"posted" | "skipped"> {
     const res = postReplyOnce(this.deps.ghRunner ?? defaultRunner, p.repo, p.number, p.purpose, p.taskId, p.body);
     if (!res.ok) return Promise.reject(new Error(res.error));
-    if (res.value === "posted") {
-      const kind = p.purpose === "pr" ? "PR" : "Issue";
-      this.deps.store.effect(p.taskId, "comment", `${p.repo}#${p.number}`, `${kind} 回帖`);
-    }
+    const kind = p.purpose === "pr" ? "PR" : "Issue";
+    this.deps.store.effect(p.taskId, "comment", `${p.repo}#${p.number}`, `${kind} 回帖`);
     return Promise.resolve(res.value);
   }
 
