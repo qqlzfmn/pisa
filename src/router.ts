@@ -1449,14 +1449,17 @@ export class Router {
     return from + end + 1;
   }
 
-  /** 单行进度的分流：会话 id 永远落库；其余消息只在给了 push（开启过程消息）时转发 */
+  /** 单行进度的分流：会话 id 永远落库；其余消息只在给了 push（开启过程消息）时转发，转发前统一脱敏 */
   private progressLine(task: Task, o: ProgressLine, push?: (text: string) => void): void {
     if (o.type === "session" && o.sessionId) this.deps.store.setSessionId(task.id, String(o.sessionId));
     if (!push) return;
-    if (o.type === "blocked") push(`⛔ 拦下一条命令：${String(o.detail ?? "").slice(0, 120)}`);
+    if (o.type === "blocked") {
+      push(redact(`⛔ 拦下一条命令：${String(o.detail ?? "")}`).slice(0, 120));
+      return;
+    }
     if (o.type !== "tool") return;
     const tool = String(o.tool ?? "");
-    const detail = String(o.detail ?? "").slice(0, 120);
+    const detail = redact(String(o.detail ?? "")).slice(0, 120);
     if (tool === "bash") push(`🛠 ${detail}`);
     else if (/edit|write|patch|create/i.test(tool)) push(`✏️ ${tool}${detail ? " " + detail : ""}`);
   }

@@ -1,11 +1,19 @@
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 
+/** 出站文本（日志、审计、聊天进度）共用的凭据形态；顺序从具体到宽泛，避免被前面的规则吃掉片段 */
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/(bot\d+:[A-Za-z0-9_-]{20,})/g, "bot<redacted>"],
-  [/((?:token|password|secret|api[_-]?key)\s*[=:]\s*)\S+/gi, "$1<redacted>"],
+  [/(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1<redacted>"],
+  [/(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/g, "<redacted>"],
+  [/(AKIA[0-9A-Z]{16})/g, "<redacted>"],
+  [/(xox[baprs]-[A-Za-z0-9-]{10,})/g, "<redacted>"],
+  [/(github_pat_[A-Za-z0-9_]{20,})/g, "<redacted>"],
   [/(gh[pousr]_[A-Za-z0-9]{20,})/g, "<redacted>"],
   [/(sk-[A-Za-z0-9]{16,})/g, "<redacted>"],
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "<redacted>"],
+  [/([?&](?:token|key|secret|password)=)[^&\s]+/gi, "$1<redacted>"],
+  [/((?:token|password|secret|api[_-]?key)\s*[=:]\s*)[^&\s]+/gi, "$1<redacted>"],
 ];
 
 /** 单个任务日志的上限：超过即轮转出一代 .1 备份 */
