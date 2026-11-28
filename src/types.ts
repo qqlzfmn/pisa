@@ -75,6 +75,9 @@ export type TaskPriority = "normal" | "human";
 /** 用户可设的队列优先级：排队领取顺序按 high → normal → low */
 export type TaskQueuePriority = "high" | "normal" | "low";
 
+/** 队列优先级的唯一清单：API 校验与页面下拉都从它取值，顺序即展示与排队顺序 */
+export const QUEUE_PRIORITIES: readonly TaskQueuePriority[] = ["high", "normal", "low"];
+
 /** 派活时的准入凭据：来源、真实发起人、当时怎么判的；策略改版不影响已创建的任务 */
 export interface TaskMandate {
   source: string;

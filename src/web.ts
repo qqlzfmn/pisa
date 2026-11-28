@@ -16,6 +16,7 @@ import { formatRewindPlan, formatRewindResult, type RewindExecution, type Rewind
 import type { ImproveStatus } from "./improve";
 import { addRepo, listRepos, removeRepo } from "./repos";
 import type { TaskQueuePriority, TaskStatus } from "./types";
+import { QUEUE_PRIORITIES } from "./types";
 import { WEB_UI } from "./web-ui";
 import { HttpError, readJson, safeEqual } from "./http";
 
@@ -265,11 +266,10 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
   }
 
-  const QUEUE_PRIORITIES: readonly TaskQueuePriority[] = ["high", "normal", "low"];
   const HISTORY_STATUSES = new Set<TaskStatus>(["queued", "running", "paused", "succeeded", "failed", "cancelled", "rewound"]);
 
   function queuePriority(value: unknown, fallback: TaskQueuePriority): TaskQueuePriority {
-    return value === "high" || value === "normal" || value === "low" ? value : fallback;
+    return typeof value === "string" ? (QUEUE_PRIORITIES.find((item) => item === value) ?? fallback) : fallback;
   }
 
   /** 服务快照：Web（本进程）与守护进程（心跳）分开报告，命令给出脚本化等价调用 */
@@ -515,9 +515,9 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
   /** 优先级：只影响之后领取，任意状态可改 */
   async function priorityResponse(id: string, req: Request, body: Record<string, unknown>): Promise<Response> {
     if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
-    const priority = body.priority;
-    if (priority !== "high" && priority !== "normal" && priority !== "low") {
-      return json({ ok: false, error: "priority 必须是 high/normal/low" }, 400);
+    const priority = QUEUE_PRIORITIES.find((item) => item === body.priority);
+    if (!priority) {
+      return json({ ok: false, error: `priority 必须是 ${QUEUE_PRIORITIES.join("/")}` }, 400);
     }
     const result = router.setTaskPriority(id, priority);
     record("priority", id, result.ok, `${priority}${result.ok ? "" : ` ${result.message}`}`.slice(0, 200));

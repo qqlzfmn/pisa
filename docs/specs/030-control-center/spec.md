@@ -116,6 +116,7 @@ curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" "http://127.0.0.1:8787/api/history?st
 6. `POST /api/repos` 非 git 路径、重复别名、不可达 remote 返回 400 且配置文件字节不变；移除后文件里不再有该仓库与白名单项，磁盘目录仍存在。
 7. `/api/metrics` 响应含 `repos`；页面脚本包含堆叠柱与 p50/p95/样本 tooltip，`new Function(script)` 可解析。
 8. `bun test` 与 `bunx tsc --noEmit` 通过。
+9. `tests/web-ui.test.ts` 在最小 DOM 上跑主页脚本：prompt 与日志里的 `<img src=x onerror=...>` 不产生 `img`/`script` 节点、不写 `innerHTML`，文本逐字保留；阶段列与 `src/stage.ts` 的 `stageText` 一致，仓库/优先级下拉分别取自看板下发的仓库清单与 `QUEUE_PRIORITIES`。
 
 ## 8. 非目标
 
