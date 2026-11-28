@@ -48,7 +48,7 @@
 | FR-011 | 进程关停时停止轮询 |
 | FR-012 | 接续任务的失败、取消清理只针对任务自建的分支（`pisa/<任务号>`）；复用父任务分支的任务不得删除该分支 |
 | FR-013 | 目标任务分支已被其它工作副本占用时，任务失败并报告占用原因，不得另建同名分支顶替 |
-| FR-014 | 回帖正文末尾追加隐藏标记 `<!-- pisa:reply task=<任务号> on=pr -->`（Markdown 注释，渲染不可见）；发送前用 `gh api repos/<repo>/issues/<n>/comments --paginate --jq '.[]'` 逐行解析讨论串正文，已含同标记则跳过不发 |
+| FR-014 | 回帖正文末尾追加隐藏标记 `<!-- pisa:reply task=<任务号> on=pr -->`（Markdown 注释，渲染不可见）；发送前用 `gh api repos/<repo>/issues/<n>/comments --paginate --jq '.[]'` 逐行解析讨论串正文，已含同标记则跳过不发；命中标记时同样记 `comment` 账本（评论已存在） |
 | FR-015 | 回帖前检查失败（`gh` 非零退出）时不发帖，只记日志：无法确认是否已发时，漏发可重跑补救，重复发不可撤销 |
 | FR-016 | 评论所属 PR 已有未结束的评论任务（`reply_pr` 命中且 `status IN ('queued','running','paused')`）时，不建第二个任务、不新开分支：Watcher 把该任务号作为 `continueFrom` 投递，Router 先占位 `eventId` 再回一条「PR #n 的任务 t_x 正在进行（状态），结束后再发评论」；同一 `eventId` 重复投递因占位已存在而静默 |
 

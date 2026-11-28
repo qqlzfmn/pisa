@@ -679,6 +679,41 @@ describe("GitHub 评论 → 任务", () => {
     expect(log).toContain("已存在同标记回帖，跳过");
   });
 
+  test("隐藏标记命中（skipped）也记账本，rewind 预览列出该回帖", async () => {
+    store.insertTask({ ...baseTask, id: "t_skip", prompt: "上一轮", status: "succeeded", endedAt: Date.now() });
+    // 讨论串里已经有本任务的回帖：重试场景下 postReplyOnce 返回 skipped
+    const runner: Runner = (args) => {
+      if (args[1] === "api") return threadBodies([`上一轮回帖\n\n${replyMarker("t_skip", "pr")}`]);
+      return reply(0);
+    };
+    const effects = new EffectQueue(store);
+    const router = new Router({
+      cfg,
+      store,
+      worker: okWorker,
+      deliverer: new GitDeliverer(cfg),
+      channel,
+      ghRunner: runner,
+      effects,
+    });
+
+    const outcome = await effects.exec("comment", "pr:o/r#12:t_skip", "t_skip", {
+      taskId: "t_skip",
+      repo: "o/r",
+      number: 12,
+      purpose: "pr",
+      body: `${HEADER}改好了`,
+    });
+    expect(outcome).toBe("skipped");
+    // 评论确实存在：跳过发帖不等于没有副作用，账本必须记下
+    expect(store.effectsOf("t_skip").map((e) => [e.kind, e.target])).toEqual([["comment", "o/r#12"]]);
+
+    const preview = router.rewindPreview("t_skip");
+    expect(preview.ok).toBe(true);
+    if (!preview.ok) return;
+    expect(preview.plan.irreversible).toContain("已发 o/r#12 评论（PR 回帖），无法撤回");
+  });
+
   test("任务成功后向来源 Issue 回帖", async () => {
     const { runner: ghRunner, calls } = scripted(reply(0));
     const router = new Router({
