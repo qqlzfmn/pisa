@@ -188,13 +188,17 @@ function listThreadBodies(runner: Runner, repo: string, n: number): GhResult<str
   return { ok: true, value: bodies };
 }
 
-export function postComment(runner: Runner, repo: string, pr: number, body: string): GhResult {
+/**
+ * 裸发帖：不做幂等检查，只给 postReplyOnce 用。
+ * 不导出——对外只有带隐藏标记的 postReplyOnce 一个出口，避免绕开标记发出重复评论。
+ */
+function postComment(runner: Runner, repo: string, pr: number, body: string): GhResult {
   const res = runner(["gh", "pr", "comment", String(pr), "--repo", repo, "--body", body]);
   if (res.code !== 0) return { ok: false, error: res.err || res.out || `gh 退出码 ${res.code}` };
   return { ok: true, value: undefined };
 }
 
-export function postIssueComment(runner: Runner, repo: string, issue: number, body: string): GhResult {
+function postIssueComment(runner: Runner, repo: string, issue: number, body: string): GhResult {
   const res = runner(["gh", "issue", "comment", String(issue), "--repo", repo, "--body", body]);
   if (res.code !== 0) return { ok: false, error: res.err || res.out || `gh 退出码 ${res.code}` };
   return { ok: true, value: undefined };
