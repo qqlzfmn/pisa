@@ -55,6 +55,7 @@ import { continuationContext } from "./task-context";
 import { formatStatusBoard } from "./status";
 import { canLaunch, slotState, type SlotState } from "./slots";
 import { decide, formatPolicy, resolvePolicy, type Policy } from "./policy";
+import { BUILTIN_PROMPTS, formatPrompts } from "./prompts";
 
 export { formatDuration } from "./status";
 
@@ -314,6 +315,7 @@ export class Router {
       else if (t === "/schedules" || t === "定时") cmd = { kind: "schedules", body: "" };
       else if (t === "/examples" || t === "示例") cmd = { kind: "examples", body: "" };
       else if (t === "/policy" || t === "策略") cmd = { kind: "policy", body: "" };
+      else if (t === "/prompts" || t.startsWith("/prompts ")) cmd = { kind: "prompts", body: t.slice(8).trim() };
       else if (t === "/confirm") cmd = { kind: "confirm", body: "" };
       else if (t === "/cancel" || t.startsWith("/cancel ")) cmd = { kind: "cancel", body: t.slice(7).trim() };
       else if (t === "/resume" || t.startsWith("/resume ")) cmd = { kind: "resume", body: t.slice(7).trim() };
@@ -461,6 +463,11 @@ export class Router {
 
     if (cmd.kind === "policy") {
       await this.reply(msg.chatId, formatPolicy(this.policy, store.countActiveByPolicyVersion()));
+      return;
+    }
+
+    if (cmd.kind === "prompts") {
+      await this.reply(msg.chatId, formatPrompts(cfg.prompts ?? BUILTIN_PROMPTS, cmd.body));
       return;
     }
 

@@ -53,6 +53,8 @@ export PISA_TELEGRAM_TOKEN="<bot token>"
 /pisa rewind <任务号>             预览并撤销任务的副作用（私聊可用 /rewind）
 /pisa status                     任务看板（私聊可用 /status）
 /pisa policy                     查看来源准入规则与策略版本（私聊可用 /policy）
+/pisa prompts                    查看提示词版本、覆盖段落与来源（私聊可用 /prompts）
+/pisa prompts diff [键]          查看覆盖段落与内置正文的行级差异
 ```
 
 场景说明、最佳实践与能力边界（无沙箱、回滚范围、单机、并发、鉴权面）见 [usage.md](./usage.md)。
@@ -119,6 +121,27 @@ Telegram 启动时用 `setMyCommands` 注册命令菜单（私聊可直接点选
 - 策略版本是 `whitelist` 与各来源策略的摘要（8 位十六进制）；任务落库时记下 mandate 与版本，策略改版不追溯
 - `/pisa resume` 会按任务记录的原来源与原发起人、用当前策略重判，并重跑白名单与仓库检查；失败则拒绝并回 `旧版本 → 当前版本`
 - 改完配置要重启才生效；`/pisa policy` 同时列出未结束任务按版本的分布，方便看清哪些单是旧规则开的
+
+## 提示词分层
+
+Worker 与评审的提示词分成七段：内置正文在代码里，团队覆盖放在配置文件同级的 `prompts/prompts.json`：
+
+```json
+{
+  "version": "1",
+  "segments": {
+    "worker.constraints": "## 约束\n- 先跑 `bun run lint`，再跑 `bun test`",
+    "review.rules": "## 要求\n- 按团队规范评审：先看接口兼容性，再看测试"
+  }
+}
+```
+
+- 段落键：`worker.base`（抬头）、`worker.resume`（恢复执行）、`worker.context`（上一轮上下文）、`worker.task`（任务正文）、`worker.constraints`（约束）、`review.base`（评审抬头）、`review.rules`（评审标准）
+- 只写要覆盖的键，其余回退内置正文；`version` 必填，生效版本显示为 `version@摘要`，改版本号或任一段正文都会换摘要
+- 占位符：`{taskId}`、`{task}`、`{context}`、`{repo}`、`{number}`、`{title}`、`{base}`、`{head}`、`{headSha}`、`{url}`；不认识的占位符原样保留
+- 未知键、空正文、缺版本号、JSON 损坏都会在启动时报错；改完要重启
+- `/pisa prompts` 看版本、覆盖段数与每段来源（私聊可用 `/prompts`）；`/pisa prompts diff [键]` 看覆盖与内置的行级差异
+- 组合顺序固定：Worker 是 抬头 → 恢复 → 上下文 → 任务 → 约束，评审是 抬头 → 标准 → Diff；覆盖只换正文，不改顺序
 
 ## 撤销与账本
 

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { loadPrompts, type Prompts } from "./prompts";
 
 export interface RepoConfig {
   alias: string;
@@ -199,6 +200,8 @@ export interface Config {
     };
   };
   stateDir: string;
+  /** 启动时从 prompts/prompts.json 解析；不接受配置文件直接写，缺省用内置提示词 */
+  prompts?: Prompts;
 }
 
 /**
@@ -294,7 +297,8 @@ export function loadConfig(path = process.env.PISA_CONFIG ?? "pisa.config.json")
   if (process.env.PISA_TRIGGER) cfg.trigger = process.env.PISA_TRIGGER;
   if (process.env.PISA_USERS) cfg.whitelist.users = process.env.PISA_USERS.split(",").map((s) => s.trim()).filter(Boolean);
   if (process.env.PISA_STATE_DIR) cfg.stateDir = resolve(process.env.PISA_STATE_DIR);
-  return cfg;
+  // 提示词覆盖与配置文件同目录；未知键、空正文、缺版本号在这里抛错，启动即失败
+  return { ...cfg, prompts: loadPrompts(abs) };
 }
 
 /** 从 start 向上查找配置文件；找不到时回落到 start 下的默认文件名 */
@@ -360,7 +364,8 @@ export type CommandKind =
   | "verbose"
   | "gc"
   | "reconcile"
-  | "policy";
+  | "policy"
+  | "prompts";
 
 /** 帮助分组：派活（新任务与续跑）、查询（状态与用法）、维护（改撤合）、集成（不经 IM 的入口） */
 export type HelpGroup = "派活" | "查询" | "维护" | "集成";
@@ -387,6 +392,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   { command: "schedules", alias: "定时", description: "查看定时任务", group: "查询", menu: true },
   { command: "examples", alias: "示例", description: "查看可直接照抄的场景", group: "查询", menu: true },
   { command: "policy", alias: "策略", description: "查看来源准入策略与版本", group: "查询", menu: true },
+  { command: "prompts", alias: "提示词", description: "查看提示词版本、覆盖与 diff", args: "[diff [键]]", group: "查询", menu: true },
   { command: "verbose", alias: "进度", description: "过程消息开关（on/off）", args: "[on|off]", group: "查询", menu: true },
   { command: "gc", alias: "清理", description: "清理已结束任务的分支/工作副本/PR", args: "[天数] [--dry]", group: "维护", menu: true },
   { command: "reconcile", alias: "对账", description: "对比任务记录与分支/工作副本/PR", args: "[任务号] [--fix]", group: "维护", menu: true },

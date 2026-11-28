@@ -163,7 +163,7 @@ export class GithubWatcher {
         channel: "github",
         chatId,
         userId,
-        text: prefix + buildReviewPrompt(repo, pr, diff.value),
+        text: prefix + buildReviewPrompt(repo, pr, diff.value, this.deps.cfg.prompts),
         mode: "review",
         replyRepo: repo,
         replyPr: pr.number,

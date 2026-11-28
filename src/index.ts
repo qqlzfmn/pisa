@@ -9,6 +9,7 @@ import {
   type WebConfig,
 } from "./config";
 import { Store } from "./store";
+import { BUILTIN_PROMPTS, promptsLabel } from "./prompts";
 import { Router } from "./router";
 import { Worker, workerEnv } from "./worker";
 import { GitDeliverer } from "./deliver";
@@ -27,6 +28,10 @@ import type { ChannelAdapter } from "./types";
 async function main(): Promise<void> {
   const configPath = resolveConfigPath();
   const cfg = loadConfig(configPath);
+  const prompts = cfg.prompts ?? BUILTIN_PROMPTS;
+  console.log(
+    `[pisa] 提示词 ${promptsLabel(prompts)} · 覆盖 ${prompts.overridden.length} 段${prompts.path ? ` · ${prompts.path}` : ""}`,
+  );
   const wantCli = process.argv.includes("--channel") && process.argv[process.argv.indexOf("--channel") + 1] === "cli";
   // `--web` 强制开启控制台；没有可用通道时回落到 CLI 通道，只当服务宿主
   const web: WebConfig = { ...(cfg.web ?? DEFAULT_WEB), enabled: cfg.web?.enabled === true || process.argv.includes("--web") };
@@ -74,7 +79,7 @@ async function main(): Promise<void> {
     router = new Router({
       cfg,
       store,
-      worker: new Worker(cfg.worker, cfg.stateDir),
+      worker: new Worker(cfg.worker, cfg.stateDir, cfg.prompts),
       deliverer: new GitDeliverer(cfg),
       channel: bus,
     });
@@ -86,7 +91,7 @@ async function main(): Promise<void> {
     router = new Router({
       cfg,
       store,
-      worker: new Worker(cfg.worker, cfg.stateDir),
+      worker: new Worker(cfg.worker, cfg.stateDir, cfg.prompts),
       deliverer: new GitDeliverer(cfg),
       channel,
     });

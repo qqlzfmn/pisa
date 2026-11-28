@@ -3,6 +3,7 @@ import { mkdirSync, statSync } from "node:fs";
 import { DEFAULT_ENV_ALLOW, type Config } from "./config";
 import type { Task, WorkerResult } from "./types";
 import { redact } from "./log";
+import { BUILTIN_PROMPTS, type Prompts } from "./prompts";
 import { getAdapter, type WorkerAdapter } from "./adapters";
 
 /**
@@ -38,6 +39,7 @@ export class Worker implements WorkerRunner {
   constructor(
     private cfg: Config["worker"],
     private stateDir = ".pisa",
+    private prompts: Prompts = BUILTIN_PROMPTS,
   ) {
     this.adapter = getAdapter(cfg.adapter ?? "omp");
   }
@@ -59,6 +61,7 @@ export class Worker implements WorkerRunner {
       extensionPath,
       progressFile: join(progressDir, `${task.id}.jsonl`),
       cfg: this.cfg,
+      prompts: this.prompts,
       resume,
       resumeSessionId: resume ? task.sessionId : null,
     };
