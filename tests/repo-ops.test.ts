@@ -26,10 +26,20 @@ describe("CI", () => {
     const step = (cmd: string) => new RegExp(`^ +run: ${cmd}$`, "m");
     const install = yml.search(step("bun install --frozen-lockfile"));
     const testRun = yml.search(step("bun test"));
-    const typecheck = yml.search(step("bunx tsc --noEmit"));
+    const typecheck = yml.search(step("bun run typecheck"));
     expect(install).toBeGreaterThanOrEqual(0);
     expect(testRun).toBeGreaterThan(install);
     expect(typecheck).toBeGreaterThan(testRun);
+  });
+
+  test("类型闸门检查未使用的局部变量与参数", () => {
+    const tsconfig: { compilerOptions: Record<string, unknown> } = JSON.parse(read("tsconfig.json"));
+    const pkg: { scripts: Record<string, string> } = JSON.parse(read("package.json"));
+    const script = pkg.scripts["typecheck"] ?? "";
+    for (const flag of ["noUnusedLocals", "noUnusedParameters"]) {
+      expect(tsconfig.compilerOptions[flag]).toBe(true);
+      expect(script).toContain(`--${flag}`);
+    }
   });
 
   test("bun 版本固定，不在运行侧浮动", () => {

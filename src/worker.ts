@@ -5,7 +5,6 @@ import type { Task, WorkerResult } from "./types";
 import {
   capabilityEnv,
   resolveCapabilities,
-  type Capabilities,
   type CapabilityViolation,
 } from "./capabilities";
 import { redact } from "./log";
@@ -261,6 +260,3 @@ export class Worker implements WorkerRunner {
     return { ok: true, summary: summary || "（Worker 未返回文字摘要）", exitCode, violations, capabilities };
   }
 }
-
-/** 兼容旧名字 */
-export const OmpWorker = Worker;

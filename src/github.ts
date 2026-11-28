@@ -188,6 +188,7 @@ function listThreadBodies(runner: Runner, repo: string, n: number): GhResult<str
   return { ok: true, value: bodies };
 }
 
+/** 只供 postReplyOnce 使用的底层发帖；路由层直接调会绕开幂等标记，造成重复评论 */
 export function postComment(runner: Runner, repo: string, pr: number, body: string): GhResult {
   const res = runner(["gh", "pr", "comment", String(pr), "--repo", repo, "--body", body]);
   if (res.code !== 0) return { ok: false, error: res.err || res.out || `gh 退出码 ${res.code}` };
