@@ -1,9 +1,9 @@
-import { describe, expect, test, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { describe, expect, test, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, cpSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/store";
-import { Router, formatDuration } from "../src/router";
+import { Router, formatDuration, type RouterIntervals } from "../src/router";
 import { formatStatusBoard } from "../src/status";
 import { GitDeliverer, type Deliverer } from "../src/deliver";
 import { parseCommand, taskGuard, type Config } from "../src/config";
@@ -26,12 +26,22 @@ class FakeChannel implements ChannelAdapter {
   async stop(): Promise<void> {}
 }
 
+/** 建仓夹具：模板仓只造一次，每个用例复制一份，省掉 4 次 git 子进程 */
+let repoTemplate = "";
+
+beforeAll(() => {
+  repoTemplate = mkdtempSync(join(tmpdir(), "pisa-repo-template-"));
+  sh(["git", "init", "-q", "-b", "main"], repoTemplate);
+  writeFileSync(join(repoTemplate, "README.md"), "hello\n");
+  sh(["git", "-C", repoTemplate, "add", "-A"]);
+  sh(["git", "-C", repoTemplate, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+});
+
+afterAll(() => rmSync(repoTemplate, { recursive: true, force: true }));
+
 function makeRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), "pisa-repo-"));
-  sh(["git", "init", "-q", "-b", "main"], dir);
-  writeFileSync(join(dir, "README.md"), "hello\n");
-  sh(["git", "-C", dir, "add", "-A"]);
-  sh(["git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+  cpSync(repoTemplate, dir, { recursive: true });
   return dir;
 }
 
@@ -150,8 +160,18 @@ describe("Router", () => {
     rmSync(stateDir, { recursive: true, force: true });
   });
 
-  function build(worker: WorkerRunner, now?: () => number) {
-    return new Router({ cfg, store, worker, deliverer: new GitDeliverer(cfg), channel, now });
+  function build(worker: WorkerRunner, now?: () => number, intervals?: RouterIntervals) {
+    return new Router({ cfg, store, worker, deliverer: new GitDeliverer(cfg), channel, now, intervals });
+  }
+
+  /** 等真实事件（轮询写入的可见副作用），避免按固定时长猜测 */
+  async function waitFor(pred: () => boolean, ms = 2000): Promise<boolean> {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (pred()) return true;
+      await Bun.sleep(10);
+    }
+    return pred();
   }
 
   /** 直接落一条任务，用于构造续跑/占用场景 */
@@ -544,9 +564,9 @@ describe("Router", () => {
         return { ok: true, summary: "ok", exitCode: 0 };
       },
     };
-    const router = build(blocked);
+    const router = build(blocked, undefined, { fillMs: 10 });
     const longStarted = signals.next();
-    router.start(10);
+    router.start();
     try {
       await router.handle(msg("/pisa 长任务"));
       await longStarted;
@@ -598,7 +618,7 @@ describe("Router", () => {
         return { ok: true, summary: "ok", exitCode: 0 };
       },
     };
-    const router = build(blocked);
+    const router = build(blocked, undefined, { fillMs: 10 });
 
     await router.handle(msg("/pisa 中断任务"));
     const paused = store.recentTasks().find((t) => t.prompt === "中断任务")!;
@@ -610,7 +630,7 @@ describe("Router", () => {
     expect(store.transition(paused.id, "paused")).toBe(true);
 
     const longStarted = signals.next();
-    router.start(10);
+    router.start();
     try {
       await router.handle(msg("/pisa 长任务"));
       await longStarted;
@@ -1040,7 +1060,7 @@ describe("Router", () => {
           return { ok: true, summary: "继续完成", exitCode: 0 };
         },
       };
-      const router = build(holding);
+      const router = build(holding, undefined, { progressMs: 20, effectsMs: 20 });
       await router.handle(msg("/pisa 恢复中的任务"));
       const task = store.recentTasks()[0]!;
       const branch = `pisa/${task.id}`;
@@ -1064,16 +1084,17 @@ describe("Router", () => {
       );
 
       await router.handle(msg(`/pisa resume ${task.id}`));
-      await Bun.sleep(4200); // 两个 tick
-      expect(channel.sent.some((s) => /old-bash-1|old-edit-2|old-bash-3/.test(s.text))).toBe(false);
 
-      // 新一轮追加一行：6 秒内只应多出这一条
+      // 新一轮追加一行：旧行不重放，新行只转发一次
       writeFileSync(
         progress,
         (await Bun.file(progress).text()) + '{"type":"tool","tool":"bash","detail":"new-line-4"}\n',
       );
-      await Bun.sleep(6000);
+      expect(await waitFor(() => channel.sent.some((s) => s.text.includes("new-line-4")))).toBe(true);
+      // 再跑几个轮询周期确认同一行不再重复
+      await Bun.sleep(100);
       expect(channel.sent.filter((s) => s.text.includes("new-line-4")).length).toBe(1);
+      expect(channel.sent.some((s) => /old-bash-1|old-edit-2|old-bash-3/.test(s.text))).toBe(false);
 
       gate.resolve();
       await router.drainOnce();
@@ -1128,12 +1149,15 @@ describe("Router", () => {
         return { ok: true, summary: "ok", exitCode: 0 };
       },
     };
-    const router = build(worker);
+    const router = build(worker, undefined, { progressMs: 20, effectsMs: 20 });
     await router.handle(msg("/pisa 静默执行"));
     const task = store.recentTasks()[0]!;
     const drain = router.drainOnce();
     await started.promise;
-    await Bun.sleep(2500); // 一个轮询周期
+    // 会话 id 由轮询落库；等到它就证明轮询跑过
+    expect(await waitFor(() => store.get(task.id)!.sessionId === "s1")).toBe(true);
+    // 再跑几个轮询周期确认不转发（否定断言需要一段观察窗口）
+    await Bun.sleep(100);
     expect(channel.sent.some((s) => s.text.includes("🛠 git status"))).toBe(false);
     expect(store.get(task.id)!.sessionId).toBe("s1");
     gate.resolve();
@@ -1157,12 +1181,14 @@ describe("Router", () => {
         return { ok: true, summary: "ok", exitCode: 0 };
       },
     };
-    const router = build(worker);
+    const router = build(worker, undefined, { progressMs: 20, effectsMs: 20 });
     await router.handle(msg("/pisa 有声执行"));
     const task = store.recentTasks()[0]!;
     const drain = router.drainOnce();
     await started.promise;
-    await Bun.sleep(4200); // 两个轮询周期，同一行只转发一次
+    expect(await waitFor(() => channel.sent.some((s) => s.text.includes("🛠 git status")))).toBe(true);
+    // 再跑几个轮询周期：同一行只转发一次
+    await Bun.sleep(100);
     expect(channel.sent.filter((s) => s.text.includes("🛠 git status")).length).toBe(1);
     expect(store.get(task.id)!.sessionId).toBe("s1");
     gate.resolve();
@@ -1706,8 +1732,8 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
     async stop(): Promise<void> {}
   }
 
-  function build(channel: ChannelAdapter, worker: WorkerRunner = okWorker) {
-    return new Router({ cfg, store, worker, deliverer: new GitDeliverer(cfg), channel, effects: queue, now });
+  function build(channel: ChannelAdapter, worker: WorkerRunner = okWorker, intervals?: RouterIntervals) {
+    return new Router({ cfg, store, worker, deliverer: new GitDeliverer(cfg), channel, effects: queue, now, intervals });
   }
 
   beforeEach(() => {
@@ -1837,13 +1863,13 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
         return { ok: true, summary: "ok", exitCode: 0 };
       },
     };
-    const router = build(channel, worker);
+    const router = build(channel, worker, { progressMs: 20 });
     await router.handle(msg("/pisa 有声执行"));
     const task = store.recentTasks(1)[0]!;
     const drain = router.drainOnce();
 
     const deadline = Date.now() + 8000;
-    while (!channel.sent.some((t) => t.includes("🛠 git status")) && Date.now() < deadline) await Bun.sleep(200);
+    while (!channel.sent.some((t) => t.includes("🛠 git status")) && Date.now() < deadline) await Bun.sleep(20);
     gate.resolve();
     await drain;
 
