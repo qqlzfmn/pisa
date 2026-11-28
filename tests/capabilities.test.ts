@@ -10,7 +10,7 @@ import {
   type Capabilities,
 } from "../src/capabilities";
 import { DEFAULT_ENV_ALLOW, type Config } from "../src/config";
-import { DEFAULT_GUARD_POLICY, parseGuardPolicy } from "../extensions/guard";
+import { parseGuardPolicy } from "../extensions/guard";
 import { Store } from "../src/store";
 import type { Task } from "../src/types";
 import { readViolations } from "../src/worker";

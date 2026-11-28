@@ -259,7 +259,6 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
   }
 
-  const QUEUE_PRIORITIES: readonly TaskQueuePriority[] = ["high", "normal", "low"];
   const HISTORY_STATUSES = new Set<TaskStatus>(["queued", "running", "paused", "succeeded", "failed", "cancelled", "rewound"]);
 
   function queuePriority(value: unknown, fallback: TaskQueuePriority): TaskQueuePriority {

@@ -17,15 +17,13 @@ import type { EffectRow, Store } from "./store";
 import { workerEnv, type WorkerRunner } from "./worker";
 import { resolveCapabilities } from "./capabilities";
 import type { Deliverer } from "./deliver";
-import { EffectQueue, type CommentPayload, type NotifyPayload, type PrPayload, type PushPayload } from "./effects";
+import { EffectQueue, type CommentPayload, type NotifyPayload } from "./effects";
 import { createWorktree, currentBranch, deleteBranch, isGitRepo, listWorktrees, localBranches, remoteBranches, remoteUrl, removeWorktree, sh } from "./git";
 import {
   defaultRunner,
   formatReply,
   githubRepoSlug,
   listOpenPrs,
-  postComment,
-  postIssueComment,
   postReplyOnce,
   prNumberFromIssueUrl,
   prStatus,
@@ -492,7 +490,7 @@ export class Router {
 
   /** 处理一条入口消息；幂等、鉴权、建任务都在这里 */
   async handle(msg: IncomingMessage): Promise<void> {
-    const { cfg, store, channel } = this.deps;
+    const { cfg, store } = this.deps;
 
     msg = this.routeByAlias(msg);
 
@@ -1056,7 +1054,7 @@ export class Router {
 
   /** 自举：把已完成任务的分支验证后合入主干 */
   private async handleMerge(msg: IncomingMessage, body: string): Promise<void> {
-    const { cfg, store, channel } = this.deps;
+    const { cfg, store } = this.deps;
     const force = /(^|\s)--force\s*$/.test(body);
     const id = body.replace(/(^|\s)--force\s*$/, "").trim();
     const task = id ? store.get(id) : null;
@@ -1604,7 +1602,7 @@ export class Router {
       await this.runReviewTask(task);
       return;
     }
-    const { cfg, store, channel, worker, deliverer } = this.deps;
+    const { cfg, store, worker, deliverer } = this.deps;
     const branch = task.branch ?? `pisa/${task.id}`;
     const repo = repoByAlias(cfg, task.repo);
     if (!repo) {
