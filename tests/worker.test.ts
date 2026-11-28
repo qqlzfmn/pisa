@@ -1,10 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_CONFIG, DEFAULT_ENV_ALLOW, loadConfig } from "../src/config";
+import { DEFAULT_CONFIG, DEFAULT_ENV_ALLOW, loadConfig, type Config } from "../src/config";
+import { GitDeliverer } from "../src/deliver";
+import { sh } from "../src/git";
+import { Router } from "../src/router";
+import { Store } from "../src/store";
+import type { ChannelAdapter, IncomingMessage, Task, WorkerResult } from "../src/types";
 import { Worker, workerEnv } from "../src/worker";
-import type { Task } from "../src/types";
 
 const task: Task = {
   id: "t_env",
@@ -169,4 +173,227 @@ describe("Worker.run · 能力清单", () => {
       else process.env.GH_TOKEN = saved.gh;
     }
   });
+});
+
+/** 父进程再起一个每 100ms 追加 marker 的孙进程；两者都不会自己退出，只有整组被杀才停 */
+function treeScript(dir: string, marker: string, pidFile: string): string {
+  const script = join(dir, "parent.sh");
+  writeFileSync(
+    script,
+    `#!/bin/sh\n( while :; do echo tick >> '${marker}'; sleep 0.1; done ) &\necho $! > '${pidFile}'\nsleep 300\n`,
+  );
+  chmodSync(script, 0o755);
+  return script;
+}
+
+function markerLines(file: string): number {
+  try {
+    return readFileSync(file, "utf8").split("\n").filter(Boolean).length;
+  } catch {
+    return 0;
+  }
+}
+
+async function waitFor(what: string, ok: () => boolean, timeoutMs = 5000): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  while (!ok()) {
+    if (Date.now() >= until) throw new Error(`等不到：${what}`);
+    await Bun.sleep(20);
+  }
+}
+
+/** 0 号信号探活：还在返回 null，已经退出返回错误码（正常退出为 ESRCH） */
+function probe(pid: number): string | null {
+  try {
+    process.kill(pid, 0);
+    return null;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code ?? "?";
+  }
+}
+
+function readPid(file: string): number {
+  return Number(readFileSync(file, "utf8").trim());
+}
+
+/** 断言失败时也别把孙进程留在机器上 */
+function killGroup(file: string): void {
+  if (!existsSync(file)) return;
+  try {
+    process.kill(-readPid(file), "SIGKILL");
+  } catch {
+    /* 已经没了 */
+  }
+}
+
+describe("Worker.run · 取消与超时结束整个进程树", () => {
+  test(
+    "取消后孙进程停止写 marker 并退出进程表",
+    async () => {
+      const dir = tempDir();
+      const marker = join(dir, "marker.txt");
+      const pidFile = join(dir, "grandchild.pid");
+      const worker = new Worker(
+        { adapter: "omp", command: treeScript(dir, marker, pidFile), timeoutSec: 30, extraArgs: [], concurrency: 1 },
+        join(dir, "state"),
+      );
+      let cancelled = false;
+      try {
+        const run = worker.run(task, dir, () => {}, () => cancelled);
+        await waitFor("marker 开始增长", () => markerLines(marker) >= 2);
+        const pid = readPid(pidFile);
+        cancelled = true;
+
+        const result = await run;
+        expect(result.error).toBe("任务已取消");
+
+        const stopped = markerLines(marker);
+        // 真实时钟：验收要看「进程死后 1.5s 内文件不再增长」，假的时钟推不动别的进程。
+        await Bun.sleep(1500);
+        expect(markerLines(marker)).toBe(stopped);
+        expect(probe(pid)).toBe("ESRCH");
+      } finally {
+        cancelled = true;
+        killGroup(pidFile);
+      }
+    },
+    15_000,
+  );
+
+  test(
+    "超时后孙进程停止写 marker 并退出进程表",
+    async () => {
+      const dir = tempDir();
+      const marker = join(dir, "marker.txt");
+      const pidFile = join(dir, "grandchild.pid");
+      const worker = new Worker(
+        { adapter: "omp", command: treeScript(dir, marker, pidFile), timeoutSec: 1, extraArgs: [], concurrency: 1 },
+        join(dir, "state"),
+      );
+      try {
+        const run = worker.run(task, dir, () => {}, () => false);
+        await waitFor("marker 开始增长", () => markerLines(marker) >= 1);
+        const pid = readPid(pidFile);
+
+        const result = await run;
+        expect(result.error).toBe("执行超时（1s）");
+
+        const stopped = markerLines(marker);
+        // 真实时钟：验收要看「进程死后 1.5s 内文件不再增长」，假的时钟推不动别的进程。
+        await Bun.sleep(1500);
+        expect(markerLines(marker)).toBe(stopped);
+        expect(probe(pid)).toBe("ESRCH");
+      } finally {
+        killGroup(pidFile);
+      }
+    },
+    15_000,
+  );
+});
+
+class RecordingChannel implements ChannelAdapter {
+  name = "fake";
+  sent: string[] = [];
+  async start(): Promise<void> {}
+  async send(_chatId: string, text: string): Promise<{ messageId: string }> {
+    this.sent.push(text);
+    return { messageId: String(this.sent.length) };
+  }
+  async stop(): Promise<void> {}
+}
+
+function makeRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), "pisa-repo-"));
+  sh(["git", "init", "-q", "-b", "main"], dir);
+  writeFileSync(join(dir, "README.md"), "hello\n");
+  sh(["git", "-C", dir, "add", "-A"]);
+  sh(["git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+  return dir;
+}
+
+describe("Worker.run · 收尾顺序", () => {
+  test(
+    "取消时先停写，再删工作副本",
+    async () => {
+      const repo = makeRepo();
+      const stateDir = tempDir();
+      const marker = join(tempDir(), "marker.txt");
+      const pidFile = join(tempDir(), "grandchild.pid");
+      const cfg: Config = {
+        trigger: "/pisa",
+        dmWithoutTrigger: true,
+        whitelist: { users: ["u1"], repos: ["demo"] },
+        repos: [{ alias: "demo", path: repo, baseBranch: "main" }],
+        worker: {
+          adapter: "omp",
+          command: treeScript(tempDir(), marker, pidFile),
+          timeoutSec: 30,
+          extraArgs: [],
+          concurrency: 1,
+        },
+        delivery: { push: false, pr: false, commitName: "pisa", commitEmail: "pisa@localhost" },
+        channels: { cli: true },
+        stateDir,
+      };
+      const store = new Store(":memory:");
+      const channel = new RecordingChannel();
+      const router = new Router({
+        cfg,
+        store,
+        worker: new Worker(cfg.worker, stateDir),
+        deliverer: new GitDeliverer(cfg),
+        channel,
+      });
+      try {
+        const message: IncomingMessage = {
+          eventId: "evt-order",
+          channel: "fake",
+          chatId: "c1",
+          userId: "u1",
+          text: "/pisa 取消顺序",
+        };
+        await router.handle(message);
+        const t = store.recentTasks()[0]!;
+        const workdir = join(stateDir, "worktrees", t.id);
+        const drain = router.drainOnce();
+
+        await waitFor("marker 开始增长", () => markerLines(marker) >= 2);
+        const pid = readPid(pidFile);
+        store.requestCancel(t.id);
+
+        // 同一循环里观察两件事：marker 何时最后一次增长，工作副本何时消失
+        let lines = markerLines(marker);
+        let grewAt = 0;
+        let goneAt = 0;
+        let atRemoval = 0;
+        for (let tick = 1; goneAt === 0; tick += 1) {
+          if (tick > 750) throw new Error("15 秒内工作副本没有消失");
+          await Bun.sleep(20);
+          const now = markerLines(marker);
+          if (now > lines) {
+            lines = now;
+            grewAt = tick;
+          }
+          if (!existsSync(workdir)) {
+            goneAt = tick;
+            atRemoval = now;
+          }
+        }
+        await drain;
+
+        expect(store.get(t.id)?.status).toBe("cancelled");
+        expect(grewAt).toBeGreaterThan(0);
+        expect(goneAt).toBeGreaterThan(grewAt);
+        // 真实时钟：删除工作副本后再看半秒，确认没有残留进程往 marker 里补写。
+        await Bun.sleep(500);
+        expect(markerLines(marker)).toBe(atRemoval);
+        expect(probe(pid)).toBe("ESRCH");
+      } finally {
+        store.close();
+        rmSync(repo, { recursive: true, force: true });
+        killGroup(pidFile);
+      }
+    },
+    20_000,
+  );
 });

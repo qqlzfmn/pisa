@@ -113,7 +113,7 @@ interface Deliverer {
 
 | 场景 | 处理 |
 | --- | --- |
-| Worker 超时（默认 60 min） | SIGTERM → 10s 后 SIGKILL，任务 `failed` |
+| Worker 超时（默认 60 min） | 对整个进程组 SIGTERM → 10s 后 SIGKILL；直接子进程退出后再收尾组内孙进程，任务 `failed` |
 | Worker 非零退出 | 取最后 20 行 stderr 作为原因 |
 | Router 崩溃 | 启动时把 `running` 且无存活 PID 的任务标 `failed`，并回执「进程中断」 |
 | 推送失败 | 保留本地分支，回执附本地路径与失败原因 |

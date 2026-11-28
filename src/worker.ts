@@ -55,6 +55,62 @@ export function readViolations(file: string): CapabilityViolation[] {
   return out;
 }
 
+/** Windows 没有进程组语义，退回只终止直接子进程 */
+const GROUP_SIGNALS = process.platform !== "win32";
+
+/** 结束子进程所在的整个进程组；POSIX 下 detached 的子进程是组长，负 pid 覆盖它派生的孙进程 */
+function terminate(pid: number, sig: NodeJS.Signals, child: { kill(signal: NodeJS.Signals): void }): void {
+  if (!GROUP_SIGNALS) {
+    child.kill(sig);
+    return;
+  }
+  try {
+    process.kill(-pid, sig);
+  } catch (err) {
+    // 组里已经没有进程是正常收尾；其它错误退回只杀直接子进程
+    if ((err as NodeJS.ErrnoException).code !== "ESRCH") child.kill(sig);
+  }
+}
+
+/** 组里是否还有活进程；EPERM 表示存在但无权发信号，同样算活着 */
+function treeAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function waitTreeGone(pid: number, ms: number): Promise<boolean> {
+  const until = Date.now() + ms;
+  while (treeAlive(pid)) {
+    if (Date.now() >= until) return false;
+    await Bun.sleep(50);
+  }
+  return true;
+}
+
+/**
+ * 子进程退出不等于任务结束：组里可能还有孙进程在写工作副本或跑工具。
+ * 先 SIGTERM，1 秒不退就 SIGKILL，等组真正消失再返回，之后 Router 才清理工作副本。
+ */
+async function reapTree(pid: number): Promise<void> {
+  if (!GROUP_SIGNALS || !treeAlive(pid)) return;
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    /* 组刚空 */
+  }
+  if (await waitTreeGone(pid, 1000)) return;
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    /* 组刚空 */
+  }
+  await waitTreeGone(pid, 2000);
+}
+
 export interface WorkerRunner {
   run(
     task: Task,
@@ -105,6 +161,8 @@ export class Worker implements WorkerRunner {
       cwd: workdir,
       stdout: "pipe",
       stderr: "pipe",
+      // 自成进程组：取消/超时时用负 pid 结束孙进程，而不是只杀直接子进程
+      detached: GROUP_SIGNALS,
       // 只继承能力清单里的变量；清单本身与适配器注入的 PISA_* 始终放行
       env: {
         ...workerEnv(capabilities.envAllow, process.env),
@@ -117,11 +175,16 @@ export class Worker implements WorkerRunner {
     let idleTimedOut = false;
     let cancelled = false;
     let lastActivity = Date.now();
+    // 停止请求只排一次 SIGKILL 升级；进程退出后清掉，避免杀掉已复用的 pid
+    let escalating: Timer | undefined;
+    const stop = (graceMs: number) => {
+      terminate(proc.pid, "SIGTERM", proc);
+      if (!escalating) escalating = setTimeout(() => terminate(proc.pid, "SIGKILL", proc), graceMs);
+    };
     const idleMs = Math.max(60, this.cfg.idleTimeoutSec ?? 900) * 1000;
     const killTimer = setTimeout(() => {
       timedOut = true;
-      proc.kill("SIGTERM");
-      setTimeout(() => proc.kill("SIGKILL"), 10_000);
+      stop(10_000);
     }, Math.max(1, this.cfg.timeoutSec) * 1000);
 
     // 卡死检测：进度文件与输出都长时间没变化就杀掉，避免任务永久 running
@@ -134,8 +197,7 @@ export class Worker implements WorkerRunner {
       }
       if (Date.now() - lastActivity > idleMs) {
         idleTimedOut = true;
-        proc.kill("SIGTERM");
-        setTimeout(() => proc.kill("SIGKILL"), 10_000);
+        stop(10_000);
         clearInterval(idleTimer);
       }
     }, 30_000);
@@ -143,8 +205,7 @@ export class Worker implements WorkerRunner {
     const cancelPoll = setInterval(() => {
       if (isCancelled() && !cancelled) {
         cancelled = true;
-        proc.kill("SIGTERM");
-        setTimeout(() => proc.kill("SIGKILL"), 5_000);
+        stop(5_000);
       }
     }, 2000);
 
@@ -179,15 +240,20 @@ export class Worker implements WorkerRunner {
       if (buf.trim()) rawTail.push(buf.trim());
     };
 
-    const [exitCode] = await Promise.all([
-      proc.exited,
-      pump(proc.stdout as ReadableStream<Uint8Array>, "out"),
-      pump(proc.stderr as ReadableStream<Uint8Array>, "err"),
-    ]);
+    const outPump = pump(proc.stdout as ReadableStream<Uint8Array>, "out");
+    const errPump = pump(proc.stderr as ReadableStream<Uint8Array>, "err");
+    const exitCode = await proc.exited;
 
+    // 定时器到此为止，退出后只剩收尾
     clearTimeout(killTimer);
     clearInterval(idleTimer);
     clearInterval(cancelPoll);
+    clearTimeout(escalating);
+
+    // 直接子进程退出不代表任务结束：组里的孙进程可能还在写工作副本或跑工具。
+    // 先清掉整个进程组，再等输出流关闭；之后 Router 才会删工作副本、删分支。
+    await reapTree(proc.pid);
+    await Promise.all([outPump, errPump]);
 
     // guard 把拒绝写进进度文件；不论成败都把越界记录带回给 Router 落库
     const violations = readViolations(input.progressFile);

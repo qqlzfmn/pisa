@@ -23,6 +23,8 @@
 
 ### 修复
 
+- 取消/超时结束整个进程树：Worker 子进程在 POSIX 下用 `detached` 自成进程组，`SIGTERM`/`SIGKILL` 用负 pid 发给整组，`Worker.run` 等组消失才返回；此前只杀直接子进程，父进程死后孙进程仍写工作副本、跑工具、占着输出管道，`run` 甚至不返回，Router 却已删掉工作副本与分支。Router 的 `dropWorktree`/`cleanupBranch` 仍在 `await worker.run` 之后，顺序不变（`src/worker.ts`、`tests/worker.test.ts`）
+
 - 恢复前重校验：`/pisa resume` 按任务记录的来源与原发起人用当前策略重判，并重跑白名单与仓库检查；降权、名单外或来源关闭时拒绝恢复并回 `旧版本 → 当前版本`（此前被降权的用户仍能拉起中断任务）
 - 探针告警跨重启幂等：失败签名与触发时间写入 `meta` 的 `probe:<jobId>`，`eventId` 由签名与冷却窗口推导；崩溃循环重启不再为同一故障重复开单、重复提 PR
 - webhook 事件号越界占用：`eventId` 必须以 `webhook:` 开头，`cron:` / `github:comment:` / `telegram:` 等通道命名空间返回 400，避免持有 webhook token 的一方先占定时任务与评论派活的键；token 改常量时间比较（长度不等 403），正文上限 64 KiB（413）
