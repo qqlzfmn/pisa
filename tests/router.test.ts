@@ -1710,6 +1710,49 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
     expect(store.effectRow("notify", `${task.id}:done:0`)?.status).toBe("done");
   });
 
+  /** 命中 hangText 的第一次发送永不返回：模拟网络半开时回执挂住 */
+  class HangChannel implements ChannelAdapter {
+    name = "hang";
+    sent: string[] = [];
+    hangText: string | null = null;
+    private gate = Promise.withResolvers<{ messageId: string }>();
+    async start(): Promise<void> {}
+    async send(_chatId: string, text: string): Promise<{ messageId: string }> {
+      if (this.hangText && text.includes(this.hangText)) {
+        this.hangText = null;
+        return this.gate.promise;
+      }
+      this.sent.push(text);
+      return { messageId: `m${this.sent.length}` };
+    }
+    async stop(): Promise<void> {}
+  }
+
+  test("回执处理器永挂：任务在截止时间内收尾、槽位释放、下一轮照常领新任务", async () => {
+    queue = new EffectQueue(store, { now, onError: () => {}, handlerTimeoutMs: 50 });
+    const channel = new HangChannel();
+    channel.hangText = "完成";
+    const router = build(channel);
+
+    const t0 = Date.now();
+    await router.handle(msg("/pisa 新建 out.txt"));
+    const task = store.recentTasks(1)[0]!;
+    await router.drainOnce();
+
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(store.get(task.id)?.status).toBe("succeeded");
+    expect(router.slots().used).toBe(0);
+    // 回执留在 outbox 等退避重试，没有把任务槽位一起占死
+    const row = store.effectRow("notify", `${task.id}:done:0`)!;
+    expect(row.status).toBe("pending");
+    expect(row.attempts).toBe(1);
+
+    await router.handle(msg("/pisa 再建 out.txt"));
+    await router.drainOnce();
+    expect(store.recentTasks(1)[0]!.status).toBe("succeeded");
+    expect(router.slots().used).toBe(0);
+  });
+
   test("过程消息不进队列：outbox 只有生命周期回执，总消息条数不变", async () => {
     cfg.notifications = { progress: true };
     const channel = new LossyChannel();

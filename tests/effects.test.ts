@@ -143,6 +143,58 @@ describe("EffectQueue", () => {
     }
   });
 
+  test("处理器永挂：flush 在截止时间内收口，行记一次失败等退避", async () => {
+    const store = new Store(":memory:");
+    let clock = 1_000;
+    const queue = new EffectQueue(store, { now: () => clock, onError: () => {}, handlerTimeoutMs: 50 });
+    queue.register("notify", () => Promise.withResolvers<{ messageId: string | null }>().promise);
+    store.enqueueEffect({
+      kind: "notify",
+      key: "k",
+      taskId: "t1",
+      payload: JSON.stringify({ taskId: "t1", chatId: "c", text: "x" }),
+      at: 0,
+    });
+
+    const t0 = Date.now();
+    expect(await queue.flush()).toEqual({ done: 0, failed: 1 });
+    expect(Date.now() - t0).toBeLessThan(100);
+
+    const row = store.effectRow("notify", "k")!;
+    expect(row.status).toBe("pending");
+    expect(row.attempts).toBe(1);
+    expect(row.nextAt).toBe(clock + effectBackoff(1));
+    expect(row.lastError).toContain("没有返回");
+    store.close();
+  });
+
+  test("挂住的行不拖死队列：同批其它行照常执行，退避到期后仍会重试", async () => {
+    const store = new Store(":memory:");
+    let clock = 1_000;
+    const queue = new EffectQueue(store, { now: () => clock, onError: () => {}, handlerTimeoutMs: 50 });
+    const hang = Promise.withResolvers<{ messageId: string | null }>();
+    queue.register("notify", (p) => (p.taskId === "hang" ? hang.promise : Promise.resolve({ messageId: "m1" })));
+    for (const id of ["hang", "ok"]) {
+      store.enqueueEffect({
+        kind: "notify",
+        key: id,
+        taskId: id,
+        payload: JSON.stringify({ taskId: id, chatId: "c", text: id }),
+        at: 0,
+      });
+    }
+
+    expect(await queue.flush()).toEqual({ done: 1, failed: 1 });
+    expect(store.effectRow("notify", "ok")?.status).toBe("done");
+    expect(store.effectRow("notify", "hang")?.attempts).toBe(1);
+
+    // flush 锁已经放开：退避到期的那一行还能再跑一轮
+    clock += effectBackoff(1);
+    expect(await queue.flush()).toEqual({ done: 0, failed: 1 });
+    expect(store.effectRow("notify", "hang")?.attempts).toBe(2);
+    store.close();
+  });
+
   test("cancelTask 丢弃未完成的行，已完成的行保留", async () => {
     const store = new Store(":memory:");
     const queue = new EffectQueue(store, { now: () => 1_000 });
@@ -174,6 +226,8 @@ describe("EffectQueue", () => {
 
       queue.start(10);
       await promise;
+      // 处理器返回后 flush 还要落库：排空微任务再断言（有上限，坏掉时按断言失败而不是卡死）
+      for (let i = 0; i < 10 && store.effectRow("push", "k")?.status === "pending"; i += 1) await Promise.resolve();
       queue.stop();
       expect(store.effectRow("push", "k")?.status).toBe("done");
 

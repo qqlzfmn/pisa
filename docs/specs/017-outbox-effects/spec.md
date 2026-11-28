@@ -52,6 +52,8 @@
 | FR-010 | 任务失败或取消时丢弃它未完成的 effect，避免对已删除工作副本重试 |
 | FR-011 | 回帖失败不改变任务终态：任务按现状成功，effect 留在队列，日志注明入队重试 |
 | FR-012 | 建 PR 失败回退 `compare` 链接的既有行为不变：任务成功，effect 继续重试；成功后回填 `pr_url` |
+| FR-013 | 单个处理器有执行上限（`EFFECT_HANDLER_TIMEOUT_MS`，30s，可注入 `handlerTimeoutMs`）：到点按失败收口——`attempts+1`、`next_at` 按退避前移、释放 `inFlight` 与 `flushing` 锁。挂住的行不再拖死队列，同批其它行照常执行，后续 `flush` 照常重试 |
+| FR-014 | 通道侧为请求加 `AbortSignal` 截止：`TelegramChannel.api` 默认 30s，`getUpdates` 长轮询 45s，半开连接会真正释放，而不是只让调用方单方面放弃等待 |
 
 ## 5. 非目标
 
@@ -66,4 +68,6 @@
 3. 新建 `EffectQueue`（模拟重启）、同一数据库，`flush` 能继续执行 pending 行
 4. gh 故障时任务仍然 `succeeded`，effect 留在队列；恢复后 `flush` 补发回帖并写账本
 5. 任务失败或取消后，它的未完成 effect 不再被执行
-6. `bun test` 与 `bunx tsc --noEmit` 通过
+6. 处理器永不 resolve 时，`flush` 在截止时间内返回 `{done, failed}`，该行 `attempts+1`、`next_at` 前移；同批另一条到期行仍被执行，下一轮 `flush` 仍能重试该行
+7. 回执处理器永挂时，`runTask` 在截止时间内结束、`active` 清空，下一轮仍能领取并完成任务
+8. `bun test` 与 `bunx tsc --noEmit` 通过

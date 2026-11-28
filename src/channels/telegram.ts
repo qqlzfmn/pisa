@@ -3,6 +3,9 @@ import type { ChannelAdapter, DeliveryReceipt, IncomingMessage } from "../types"
 type Handler = (m: IncomingMessage) => Promise<void> | void;
 
 const API = "https://api.telegram.org";
+/** 单次调用上限：网络半开时不能让请求永远挂着；getUpdates 是长轮询，单独放宽 */
+const CALL_TIMEOUT_MS = 30_000;
+const POLL_TIMEOUT_MS = 45_000;
 
 interface TgMessage {
   message_id: number;
@@ -48,11 +51,15 @@ export class TelegramChannel implements ChannelAdapter {
     let backoff = 1000;
     while (!this.stopped) {
       try {
-        const data = await this.api<TgUpdate[]>("getUpdates", {
-          offset: this.offset,
-          timeout: 30,
-          allowed_updates: ["message", "edited_message"],
-        });
+        const data = await this.api<TgUpdate[]>(
+          "getUpdates",
+          {
+            offset: this.offset,
+            timeout: 30,
+            allowed_updates: ["message", "edited_message"],
+          },
+          POLL_TIMEOUT_MS,
+        );
         backoff = 1000;
         for (const u of data.result ?? []) {
           this.offset = Math.max(this.offset, u.update_id + 1);
@@ -104,11 +111,16 @@ export class TelegramChannel implements ChannelAdapter {
     await this.api("setMyCommands", { commands });
   }
 
-  private async api<T = unknown>(method: string, body: Record<string, unknown>): Promise<{ ok: boolean; result?: T }> {
+  private async api<T = unknown>(
+    method: string,
+    body: Record<string, unknown>,
+    timeoutMs = CALL_TIMEOUT_MS,
+  ): Promise<{ ok: boolean; result?: T }> {
     const res = await fetch(`${API}/bot${this.token}/${method}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
       ...(this.proxy ? { proxy: this.proxy } : {}),
     } as RequestInit);
     const json = (await res.json()) as { ok: boolean; result?: T; description?: string; parameters?: { retry_after?: number } };

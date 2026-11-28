@@ -60,6 +60,22 @@ const BACKOFF_MAX_MS = 60_000;
 const MAX_ATTEMPTS = 10;
 /** 单轮最多执行的行数，避免一次 flush 长时间占用 */
 const FLUSH_BATCH = 20;
+/**
+ * 单个处理器的执行上限：网络半开时处理器可能永不 settle。
+ * 挂住的行必须按失败收口，否则 inFlight 与 flush 锁会把整个队列和任务槽位一起拖死。
+ */
+export const EFFECT_HANDLER_TIMEOUT_MS = 30_000;
+
+/** 到点放弃等待：挂住的 Promise 取消不了，行按失败记一次，退避后重试（动作需自身幂等） */
+async function withDeadline<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  const { promise: timeout, reject } = Promise.withResolvers<T>();
+  const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** 第 n 次失败后的等待时间：2s、4s、8s、16s、32s、60s、60s… */
 export function effectBackoff(attempts: number): number {
@@ -70,6 +86,8 @@ export interface EffectQueueDeps {
   now?: () => number;
   /** 后台重试失败回调；默认打一行日志 */
   onError?: (row: EffectRow, err: unknown) => void;
+  /** 单个处理器的执行上限，默认 EFFECT_HANDLER_TIMEOUT_MS */
+  handlerTimeoutMs?: number;
 }
 
 /** 行已终止（重试次数耗尽）：调用方据此把「交付未完成」落到任务记录上 */
@@ -81,7 +99,7 @@ export class EffectTerminalError extends Error {}
 /**
  * 外部动作的 outbox：动作先写 effects 行再执行，同一 (kind, key) 只执行一次；
  * 失败按指数退避留在库里，进程重启后由 flush 继续。
- * 外部动作本身仍需幂等：崩溃在「动作成功、标记完成」之间时同一行会再执行一次。
+ * 外部动作本身仍需幂等：崩溃在「动作成功、标记完成」之间、或处理器超时之后行会重试，同一动作可能做第二次。
  */
 export class EffectQueue {
   private readonly handlers = new Map<OutboxKind, (payload: unknown) => Promise<unknown>>();
@@ -90,11 +108,14 @@ export class EffectQueue {
   /** 正在执行的行：exec 与 flush 撞上同一行时共用一个结果，不重复动作 */
   private readonly inFlight = new Map<string, Promise<unknown>>();
   private readonly terminalHandlers: TerminalHandler[] = [];
+  private readonly handlerTimeoutMs: number;
 
   constructor(
     private readonly store: Store,
     private readonly deps: EffectQueueDeps = {},
-  ) {}
+  ) {
+    this.handlerTimeoutMs = deps.handlerTimeoutMs ?? EFFECT_HANDLER_TIMEOUT_MS;
+  }
 
   private now(): number {
     return this.deps.now ? this.deps.now() : Date.now();
@@ -127,7 +148,10 @@ export class EffectQueue {
     return (await this.dispatch(kind, row)) as OutboxResults[K];
   }
 
-  /** 执行所有到期且已注册处理器的未完成行 */
+  /**
+   * 执行所有到期且已注册处理器的未完成行。
+   * 单个处理器超过 handlerTimeoutMs 就算这一行失败（退避后重试），不阻塞其它行与后续 flush。
+   */
   async flush(): Promise<{ done: number; failed: number }> {
     if (this.flushing) return { done: 0, failed: 0 };
     const kinds = [...this.handlers.keys()];
@@ -183,7 +207,11 @@ export class EffectQueue {
     const handler = this.handlers.get(kind);
     if (!handler) throw new Error(`没有注册 ${kind} 处理器`);
     try {
-      const result = await handler(JSON.parse(row.payload));
+      const result = await withDeadline(
+        handler(JSON.parse(row.payload)),
+        this.handlerTimeoutMs,
+        `动作 ${kind}:${row.key} ${this.handlerTimeoutMs}ms 内没有返回`,
+      );
       this.store.completeEffect(kind, row.key, JSON.stringify(result ?? null), this.now());
       return result;
     } catch (err) {

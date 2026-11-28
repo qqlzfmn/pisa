@@ -26,6 +26,21 @@ describe("TelegramChannel.setCommands", () => {
   });
 });
 
+describe("TelegramChannel 请求截止", () => {
+  test("单次调用带 AbortSignal：网络半开时连接不会一直挂着", async () => {
+    const signals: Array<AbortSignal | null | undefined> = [];
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      signals.push(init?.signal);
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    }) as typeof fetch;
+
+    expect(await new TelegramChannel("tok").send("1", "hi")).toEqual({ messageId: "1" });
+    expect(signals).toHaveLength(1);
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(signals[0]!.aborted).toBe(false);
+  });
+});
+
 describe("TelegramChannel.send 限流", () => {
   test("429 冷却期内抛错而不是静默丢弃，冷却结束后照常发出", async () => {
     let now = 1_000_000;
