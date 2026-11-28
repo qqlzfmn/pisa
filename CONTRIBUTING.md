@@ -23,7 +23,7 @@ bun run src/index.ts --channel cli             # CLI 通道，不需要 token
 ```bash
 bun test                         # 全量
 bun test tests/guard.test.ts     # 定向，改哪块先跑哪块
-bunx tsc --noEmit                # 类型检查
+bun run typecheck                # 类型检查（tsc + noUnusedLocals/noUnusedParameters）
 ```
 
 两条都在 CI 里强制（`.github/workflows/ci.yml`，push 到 main 与任意 PR 触发）。本地绿了再推，省一轮来回。
@@ -66,7 +66,7 @@ specify → plan → tasks → implement → converge
 ## 提交前检查清单
 
 - [ ] 定向测试与 `bun test` 全量通过
-- [ ] `bunx tsc --noEmit` 无错误
+- [ ] `bun run typecheck` 无错误
 - [ ] 新增行为有测试；修改行为同步更新了规格与相关文档
 - [ ] 面向使用者的变更写进了 [CHANGELOG.md](./CHANGELOG.md) 的 `Unreleased` 段
 - [ ] 没有 token、`pisa.config.json`、数据库文件、日志

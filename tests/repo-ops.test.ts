@@ -26,7 +26,7 @@ describe("CI", () => {
     const step = (cmd: string) => new RegExp(`^ +run: ${cmd}$`, "m");
     const install = yml.search(step("bun install --frozen-lockfile"));
     const testRun = yml.search(step("bun test"));
-    const typecheck = yml.search(step("bunx tsc --noEmit"));
+    const typecheck = yml.search(step("bun run typecheck"));
     expect(install).toBeGreaterThanOrEqual(0);
     expect(testRun).toBeGreaterThan(install);
     expect(typecheck).toBeGreaterThan(testRun);
@@ -34,6 +34,17 @@ describe("CI", () => {
 
   test("bun 版本固定，不在运行侧浮动", () => {
     expect(yml).toMatch(/bun-version: \d+\.\d+\.\d+/);
+  });
+});
+
+describe("类型检查", () => {
+  test("未使用变量与参数是错误，本地与 CI 同一份命令", () => {
+    const tsconfig = JSON.parse(read("tsconfig.json")) as { compilerOptions: Record<string, unknown> };
+    expect(tsconfig.compilerOptions["noUnusedLocals"]).toBe(true);
+    expect(tsconfig.compilerOptions["noUnusedParameters"]).toBe(true);
+    const pkg = JSON.parse(read("package.json")) as { scripts: Record<string, string> };
+    expect(pkg.scripts["typecheck"]).toContain("--noUnusedLocals");
+    expect(pkg.scripts["typecheck"]).toContain("--noUnusedParameters");
   });
 });
 
@@ -67,14 +78,14 @@ describe("PR 模板", () => {
 
   test("要求两条验证命令", () => {
     expect(pr).toContain("`bun test` 通过");
-    expect(pr).toContain("`bunx tsc --noEmit` 通过");
+    expect(pr).toContain("`bun run typecheck` 通过");
   });
 });
 
 describe("贡献与安全文档", () => {
   test("CONTRIBUTING 给出可执行的流程与提交规范", () => {
     const doc = read("CONTRIBUTING.md");
-    for (const needle of ["bun test", "bunx tsc --noEmit", "docs/specs/", "Conventional Commits", "AGENTS.md"]) {
+    for (const needle of ["bun test", "bun run typecheck", "docs/specs/", "Conventional Commits", "AGENTS.md"]) {
       expect(doc).toContain(needle);
     }
   });

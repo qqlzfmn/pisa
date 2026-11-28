@@ -265,7 +265,7 @@ Worker 只拿到运行能力清单里的环境变量：`worker.envAllow`（默�
 
 ```bash
 bun test              # 单元与集成测试
-bunx tsc --noEmit     # 类型检查
+bun run typecheck     # 类型检查
 ```
 
 分支、提交与评审规范见 [CONTRIBUTING.md](./CONTRIBUTING.md)；部署前先读 [SECURITY.md](./SECURITY.md) 的信任边界，漏洞不要开公开 Issue；版本变更见 [CHANGELOG.md](./CHANGELOG.md)。
