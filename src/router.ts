@@ -73,6 +73,18 @@ export interface RouterDeps {
   effects?: EffectQueue;
   /** 注入以便测试 */
   now?: () => number;
+  /** 各后台轮询周期；测试注入短周期，避免按真实时间窗口等待 */
+  intervals?: RouterIntervals;
+}
+
+/** 后台轮询周期（毫秒）：调度、进度文件、外部动作各自独立 */
+export interface RouterIntervals {
+  /** 调度轮询，默认 800 */
+  fillMs?: number;
+  /** 进度文件轮询，默认 2000 */
+  progressMs?: number;
+  /** 外部动作重放，默认 1000 */
+  effectsMs?: number;
 }
 
 /** 单英文词任务的待确认正文，10 分钟过期 */
@@ -153,12 +165,14 @@ export class Router {
   private readonly effects: EffectQueue;
   /** 启动时解析一次的准入策略：改配置要重启，重启后旧任务按新版本重校验 */
   private readonly policy: Policy;
+  private readonly intervals: Required<RouterIntervals>;
 
   constructor(private deps: RouterDeps) {
     this.now = deps.now ?? Date.now;
     this.progressOn = deps.cfg.notifications?.progress ?? false;
     this.effects = deps.effects ?? new EffectQueue(deps.store, { now: this.now });
     this.policy = resolvePolicy(deps.cfg);
+    this.intervals = { fillMs: 800, progressMs: 2000, effectsMs: 1000, ...deps.intervals };
     this.registerEffects(deps.deliverer);
     this.effects.onTerminal((row, err) => this.deliveryFailed(row, err));
   }
@@ -253,10 +267,10 @@ export class Router {
     return Promise.resolve(res.value);
   }
 
-  start(intervalMs = 800): void {
+  start(): void {
     if (this.timer) return;
     this.deps.store.beat();
-    this.effects.start();
+    this.effects.start(this.intervals.effectsMs);
     this.timer = setInterval(() => {
       this.deps.store.beat();
       if (this.now() - this.lastReconcile > 5000) {
@@ -264,7 +278,7 @@ export class Router {
         this.reconcileOrphans();
       }
       void this.fill();
-    }, intervalMs);
+    }, this.intervals.fillMs);
   }
 
   /**
@@ -1501,7 +1515,7 @@ export class Router {
 
     const timer = setInterval(() => {
       size = this.readProgress(task.id, size, (o) => this.progressLine(task, o, push));
-    }, 2000);
+    }, this.intervals.progressMs);
 
     return () => clearInterval(timer);
   }

@@ -290,6 +290,7 @@ interface ChannelAdapter {
 - `RouterDeps.ghRunner` 与 `DelivererDeps.createPr/hasGh`：测试替换 `gh`，生产不联网。
 - `RewindProbes`（`src/rewind.ts`）：撤销计划只依赖探测接口，测试用假探测验证分支/PR 各状态组合。
 - `now()`：时间注入，测试里控制冷却与超时。
+- `RouterDeps.intervals`（`src/router.ts`）：调度（`fillMs`，默认 800）、进度文件轮询（`progressMs`，默认 2000）、外部动作重放（`effectsMs`，默认 1000）的周期。测试注入短周期，用真实事件（转发了一行、会话 id 落库）推进断言，不等秒级时间窗。
 
 ## 5. 失败模式与已知限制
 
