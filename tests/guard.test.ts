@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
 import { blockBash, blockToolCall, outsideWorkdir, type GuardPolicy } from "../extensions/guard";
 
 const WORKDIR = "/work/repo";
@@ -183,6 +185,61 @@ describe("blockBash · 能力清单", () => {
   test("不带 policy 时保持旧行为", () => {
     expect(blockBash("echo x > /etc/passwd", WORKDIR)).toBeNull();
     expect(blockBash("curl https://evil.example", WORKDIR)).toBeNull();
+  });
+});
+
+describe("blockBash · 凭据路径", () => {
+  const policy = (patch: Partial<GuardPolicy> = {}): GuardPolicy => ({
+    readDirs: [],
+    writeDirs: [],
+    domains: [],
+    gui: false,
+    blockedCommands: [],
+    ...patch,
+  });
+  const withPolicy = (cmd: string, patch: Partial<GuardPolicy> = {}) => blockBash(cmd, WORKDIR, policy(patch));
+
+  test("凭据目录与文件一律拦截，与读写无关", () => {
+    expect(withPolicy("cat ~/.ssh/id_rsa")).toContain("凭据");
+    expect(withPolicy("base64 ~/.netrc")).toContain("凭据");
+    expect(withPolicy("tar czf x.tgz ~/.ssh")).toContain("凭据");
+    expect(withPolicy("cp ~/.netrc .")).toContain("凭据");
+    expect(withPolicy("grep -r key ~/.aws")).toContain("凭据");
+    expect(withPolicy("cat ~/.gnupg/secring.gpg")).toContain("凭据");
+    expect(withPolicy("cat ~/.docker/config.json")).toContain("凭据");
+    expect(withPolicy("cat ~/.config/gh/hosts.yml")).toContain("凭据");
+    expect(withPolicy("cat ~/.npmrc")).toContain("凭据");
+    expect(withPolicy("cat /etc/shadow")).toContain("凭据");
+    expect(withPolicy("cat $HOME/.git-credentials")).toContain("凭据");
+    expect(withPolicy("cat \"$HOME/.kube/config\"")).toContain("凭据");
+  });
+
+  test("先打包或复制进工作副本也拦截", () => {
+    expect(withPolicy("tar czf dump.tgz ~/.aws")).toContain("凭据");
+    expect(withPolicy("cp ~/.config/gh/hosts.yml .")).toContain("凭据");
+    expect(withPolicy("echo x > out.tgz && tar czf out.tgz ~/.kube")).toContain("凭据");
+    expect(withPolicy("tee /dev/null < ~/.ssh/id_rsa")).toContain("凭据");
+  });
+
+  test("相对路径按工作目录解析后比对", () => {
+    expect(blockBash("cat ../.ssh/id_rsa", resolve(homedir(), "repo"))).toContain("凭据");
+    expect(blockBash("cat ../.netrc", resolve(homedir(), "repo"))).toContain("凭据");
+  });
+
+  test("不带 policy 时也拒绝", () => {
+    expect(blocked("cat ~/.ssh/id_rsa")).toContain("凭据");
+  });
+
+  test("readDirs 显式列出即放行", () => {
+    expect(withPolicy("cat ~/.ssh/id_rsa", { readDirs: ["$HOME/.ssh"] })).toBeNull();
+    expect(withPolicy("cat ~/.ssh/id_rsa", { readDirs: [resolve(homedir(), ".ssh")] })).toBeNull();
+    expect(withPolicy("cat ~/.aws/credentials", { readDirs: ["$HOME/.ssh"] })).toContain("凭据");
+  });
+
+  test("普通路径仍放行", () => {
+    expect(withPolicy("cat /etc/hosts")).toBeNull();
+    expect(withPolicy("cat README.md")).toBeNull();
+    expect(withPolicy("cp src/a.ts src/b.ts")).toBeNull();
   });
 });
 

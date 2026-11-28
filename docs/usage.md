@@ -69,6 +69,7 @@ Worker 在独立 git worktree 里跑 agent。扩展按任务的运行能力清�
 
 - 未写的项默认拒绝：目录只有工作副本与临时目录，环境变量只有 `worker.envAllow`（默认 PATH、HOME、LANG、LC_ALL、TERM、TMPDIR、SHELL、USER），域名全部拒绝，GUI 关闭
 - `readDirs` / `writeDirs` 相对路径按任务工作副本解析；`domains` 写 `github.com` 同时匹配子域，`["*"]` 关闭域名校验
+- 凭据路径无论读写一律拒绝：命令里出现 `~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.docker/config.json`、`~/.config/gh`、`~/.netrc`、`~/.npmrc`、`~/.git-credentials`、`/etc/shadow`（`~`、`$HOME`、相对路径先解析）即拦，防止先把密钥复制进工作副本再随分支交付；确实要读就在 `readDirs` 里显式列出该目录
 - 域名只检查命令文本里的 URL 与 `git@host:`；`gh`、`git` 的远端别名不在检查范围，不是防火墙
 - 被拒绝的调用写进 `task_violations`，最终回执提示「能力越界 N 次」
 - 启动日志逐个仓库打印生效清单；任务不能自己声明能力，改配置后重启生效

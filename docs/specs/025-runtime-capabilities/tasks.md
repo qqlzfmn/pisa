@@ -4,6 +4,7 @@
 - [x] `src/capabilities.ts`：`resolveCapabilities`、`capabilityEnv`、`formatCapabilityBrief`、启动日志格式化
 - [x] `src/types.ts`：`Task.capabilities`、`WorkerResult.violations`
 - [x] `extensions/guard.ts`：`parseGuardPolicy`、`outsideAllowed`、`blockToolCall`、`blockBash` 能力判定
+- [x] `extensions/guard.ts`：凭据路径黑名单（`~/.ssh` 等 10 项），解析 `~`/`$HOME`/相对路径，`readDirs` 显式列出才放行
 - [x] `extensions/pisa-worker.ts`：读 `PISA_CAPABILITIES`，路径与 GUI 判定改用 `blockToolCall`
 - [x] `src/worker.ts`：按能力清单构造继承环境、注入 `PISA_CAPABILITIES`、提取越界记录
 - [x] `src/router.ts`：执行前快照能力清单，执行后写越界记录，回执提示

@@ -79,6 +79,7 @@ DEFAULT_CONFIG.worker 没有 capabilities 字段
 | FR-006 | 每次拒绝 emit `type=blocked`（含 tool、detail、reason）；`Worker.run` 结束时从进度文件提取越界记录放进 `WorkerResult.violations`，Router 写入 `task_violations` |
 | FR-007 | 未配置 `capabilities` 时行为是「只有工作副本、只有基础环境变量、只有基础 denylist、无域名、无 GUI」，即新的默认就是最紧的清单 |
 | FR-008 | 域名只对命令文本里出现的 URL / `git@host:` 生效；`gh`、`git` 的远端别名不在检查范围（无沙箱，见非目标） |
+| FR-009 | `blockBash` 判定凭据路径：命令里任何词（含重定向目标）解析 `~`、`$HOME`、`${HOME}` 与相对路径后，落在 `~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.docker/config.json`、`~/.config/gh`、`~/.netrc`、`~/.npmrc`、`~/.git-credentials`、`/etc/shadow` 内即拒绝，与命令是读还是写、清单是否给出无关；`readDirs` 显式列出该目录时放行 |
 
 ## 5. 验收
 
@@ -89,11 +90,12 @@ DEFAULT_CONFIG.worker 没有 capabilities 字段
 5. 真实 `Worker.run`：声明的密钥进子进程，未声明的不进；进度文件里的 blocked 变成 `WorkerResult.violations`
 6. 任务记录：`tasks.capabilities` 有快照，`task_violations` 有每条越界（任务 id、工具、原因）
 7. 启动日志列出每个仓库的能力清单
-8. `bun test` 与 `bunx tsc --noEmit` 通过
+8. 凭据路径：`cat ~/.ssh/id_rsa`、`grep -r key ~/.aws`、`cp ~/.netrc .`、`tar czf x.tgz ~/.ssh` 均拒绝；`readDirs` 含 `$HOME/.ssh` 时同一条命令放行；`cat /etc/hosts`、`cat README.md` 仍放行
+9. `bun test` 与 `bunx tsc --noEmit` 通过
 
 ## 6. 非目标
 
-- 文件系统沙箱：bash 的读越界（`cat /etc/passwd`）、解释器内写文件、网络连接本身都无法可靠拦截；`domains` 只检查命令文本，不是防火墙
+- 文件系统沙箱：bash 的通用读越界（`cat /etc/passwd`）、解释器内写文件、网络连接本身都无法可靠拦截；凭据黑名单（FR-009）只是命令文本上的路径比对，换个写法或换解释器就绕得过去。`domains` 同样只检查命令文本，不是防火墙
 - 任务级自定义能力（只有配置文件的 `default` 与 `repos` 两层）
 - 对能力清单做签名或远程下发
 - 把 GUI 工具按具体应用再细分

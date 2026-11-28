@@ -4,17 +4,18 @@
 import { homedir, tmpdir } from "node:os";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 
+/** p 等于 dir 或落在 dir 内（都须是解析后的绝对路径） */
+function inside(p: string, dir: string): boolean {
+  const rel = relative(dir, p);
+  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
+}
+
 /** path 解析后落在 workdir 之外时返回原因，否则 null */
 export function outsideWorkdir(p: string, workdir: string): string | null {
   if (!workdir) return `工作目录未知，无法校验路径：${p}`;
   const root = resolve(workdir);
   const abs = isAbsolute(p) ? resolve(p) : resolve(root, p);
-  const rel = relative(root, abs);
-  if (rel === "" || rel === ".") return null;
-  if (isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
-    return `路径在工作目录之外：${p}`;
-  }
-  return null;
+  return inside(abs, root) ? null : `路径在工作目录之外：${p}`;
 }
 
 /**
@@ -81,8 +82,7 @@ export function outsideAllowed(p: string, workdir: string, extraDirs: readonly s
   if (!workdir) return base;
   const abs = isAbsolute(p) ? resolve(p) : resolve(resolve(workdir), p);
   for (const dir of extraDirs) {
-    const rel = relative(resolve(dir), abs);
-    if (rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`))) return null;
+    if (inside(abs, resolve(dir))) return null;
   }
   return base;
 }
@@ -347,6 +347,47 @@ function writeTargetReason(token: string, workdir: string, policy: GuardPolicy):
   return reason ? `写入目录不在能力清单内：${raw}` : null;
 }
 
+/** 本机凭据：出现在命令里一律拒绝，与命令是读还是写无关（`cp ~/.netrc .` 也算） */
+const HOME_CREDENTIALS = [
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".docker/config.json",
+  ".config/gh",
+  ".netrc",
+  ".npmrc",
+  ".git-credentials",
+];
+const SYSTEM_CREDENTIALS = ["/etc/shadow"];
+
+/** `~`、`$HOME`、`${HOME}` 前缀展开为家目录；相对路径留给调用方按 workdir 解析 */
+function expandHome(raw: string): string {
+  const home = resolve(homedir());
+  if (raw === "~" || raw === "$HOME" || raw === "${HOME}") return home;
+  return raw.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/)/, () => home);
+}
+
+/**
+ * 凭据路径判定：解析 `~`/`$HOME` 与相对路径后与黑名单比对。
+ * 不看能力清单是否给出——缺清单时 readDirs 为空，等于全部拒绝；
+ * 逃生门是 readDirs 里显式列出该目录（写进配置即明示）。
+ */
+function credentialReason(token: string, workdir: string, readDirs: readonly string[]): string | null {
+  const raw = token.replace(/^['"]|['"]$/g, "");
+  if (!raw) return null;
+  const candidates = raw.includes("=") ? [raw, raw.slice(raw.indexOf("=") + 1)] : [raw];
+  const allow = readDirs.map((dir) => resolve(workdir, expandHome(dir)));
+  const home = resolve(homedir());
+  const blacklist = [...HOME_CREDENTIALS.map((entry) => resolve(home, entry)), ...SYSTEM_CREDENTIALS];
+  for (const candidate of candidates) {
+    const abs = resolve(workdir, expandHome(candidate));
+    if (!blacklist.some((dir) => inside(abs, dir))) continue;
+    if (outsideAllowed(abs, workdir, allow)) return `凭据路径不在能力清单内：${raw}`;
+  }
+  return null;
+}
+
 function checkSegment(tokens: string[], workdir: string, depth: number, policy?: GuardPolicy): string | null {
   let at = 0;
   while (
@@ -372,6 +413,13 @@ function checkSegment(tokens: string[], workdir: string, depth: number, policy?:
   if (head === "git") {
     const hit = checkGit(args, workdir);
     if (hit) return hit;
+  }
+
+  // 凭据路径与读写能力无关；重定向目标同样要查
+  const readDirs = policy?.readDirs ?? [];
+  for (const target of [...tokens, ...redirectTargets(tokens)]) {
+    const reason = credentialReason(target, workdir, readDirs);
+    if (reason) return reason;
   }
 
   if (policy) {
