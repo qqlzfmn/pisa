@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Store } from "../src/store";
 import { Router, formatDuration } from "../src/router";
 import { formatStatusBoard } from "../src/status";
-import { GitDeliverer } from "../src/deliver";
+import { GitDeliverer, type Deliverer } from "../src/deliver";
 import { parseCommand, taskGuard, type Config } from "../src/config";
 import type { ChannelAdapter, IncomingMessage, Task, WorkerResult } from "../src/types";
 import type { WorkerRunner } from "../src/worker";
@@ -1376,15 +1376,16 @@ describe("交付未完成：超时、入队重试与对账", () => {
     for (const bare of bares) rmSync(bare, { recursive: true, force: true });
   });
 
-  /** 本地裸仓库当 origin：推送要真的落地才能算交付完成 */
-  function withRemote(): void {
+  /** 本地裸仓库当 origin：推送要真的落地才能算交付完成；返回裸仓库路径 */
+  function withRemote(): string {
     const bare = mkdtempSync(join(tmpdir(), "pisa-delivery-bare-"));
     bares.push(bare);
     expect(sh(["git", "init", "--bare", "-q", bare]).code).toBe(0);
     expect(sh(["git", "-C", repo, "remote", "add", "origin", bare]).code).toBe(0);
+    return bare;
   }
 
-  function build(deliverer: GitDeliverer, queue: EffectQueue) {
+  function build(deliverer: Deliverer, queue: EffectQueue) {
     return new Router({ cfg, store, worker: okWorker, deliverer, channel, effects: queue, now });
   }
 
@@ -1470,6 +1471,80 @@ describe("交付未完成：超时、入队重试与对账", () => {
     );
     expect(text).toContain(task.id);
     expect(text).toContain(`${cfg.trigger} retry ${task.id}`);
+  });
+
+  test("进入交付前取消：不推送、不建 PR、远端无新分支", async () => {
+    const bare = withRemote();
+    cfg.delivery.pr = true;
+    let prCalls = 0;
+    const inner = new GitDeliverer(cfg, {
+      push: () => ({ code: 0, out: "", err: "" }),
+      findPr: () => ({ code: 1, out: "", err: "" }),
+      hasGh: () => true,
+      createPr: () => {
+        prCalls += 1;
+        return { code: 0, out: "https://github.com/o/r/pull/1", err: "" };
+      },
+    });
+    const deliverer: Deliverer = {
+      effectHandlers: () => inner.effectHandlers(),
+      async deliver(task, workdir, repoCfg, effects, opts) {
+        // 用户在交付开始时点了取消：这一轮不许再往外推
+        store.requestCancel(task.id);
+        return inner.deliver(task, workdir, repoCfg, effects, opts);
+      },
+    };
+    const queue = new EffectQueue(store, { now, onError: () => {} });
+    const router = build(deliverer, queue);
+
+    await router.handle(msg("/pisa 改一下 out.txt"));
+    await router.drainOnce();
+
+    const task = store.recentTasks(1)[0]!;
+    expect(task.status).toBe("cancelled");
+    expect(store.effectsOf(task.id).filter((e) => e.kind === "push" || e.kind === "pr")).toEqual([]);
+    expect(store.effectRow("push", `${task.id}:pisa/${task.id}`)).toBeNull();
+    expect(store.effectRow("pr", `${task.id}:pisa/${task.id}`)).toBeNull();
+    expect(prCalls).toBe(0);
+    expect(sh(["git", "--git-dir", bare, "rev-parse", "--verify", `pisa/${task.id}`]).code).not.toBe(0);
+  });
+
+  test("推送挂起期间取消：解析成功后不建 PR，任务为 cancelled", async () => {
+    withRemote();
+    cfg.delivery.pr = true;
+    cfg.delivery.timeoutSec = 5;
+    cfg.repos[0]!.remote = "git@github.com:o/r.git";
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<ExecResult>();
+    let prCalls = 0;
+    const deliverer = new GitDeliverer(cfg, {
+      push: () => {
+        started.resolve();
+        return release.promise;
+      },
+      findPr: () => ({ code: 1, out: "", err: "" }),
+      hasGh: () => true,
+      createPr: () => {
+        prCalls += 1;
+        return { code: 0, out: "https://github.com/o/r/pull/1", err: "" };
+      },
+    });
+    const queue = new EffectQueue(store, { now, onError: () => {} });
+    const router = build(deliverer, queue);
+
+    await router.handle(msg("/pisa 改一下 out.txt"));
+    const run = router.drainOnce();
+    await started.promise;
+    const id = store.recentTasks(1)[0]!.id;
+    await router.handle(msg(`${cfg.trigger} cancel ${id}`));
+    expect(channel.sent.at(-1)?.text).toContain("取消中");
+
+    release.resolve({ code: 0, out: "", err: "" });
+    await run;
+
+    expect(prCalls).toBe(0);
+    expect(store.effectRow("pr", `${id}:pisa/${id}`)).toBeNull();
+    expect(store.get(id)?.status).toBe("cancelled");
   });
 
   test("/pisa retry 补做终止的推送并清掉交付标记", async () => {

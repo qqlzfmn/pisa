@@ -1694,7 +1694,10 @@ export class Router {
 
     let delivery;
     try {
-      delivery = await deliverer.deliver({ ...task, branch }, workdir, repo, this.effects);
+      delivery = await deliverer.deliver({ ...task, branch }, workdir, repo, this.effects, {
+        // 交付阶段也要看取消标志：用户点取消后不许再 push / 建 PR
+        isCancelled: () => store.isCancelRequested(task.id),
+      });
     } catch (err) {
       log.write("deliver", (err as Error).message);
       this.dropWorktree(repo.path, task, workdir);
@@ -1702,6 +1705,17 @@ export class Router {
       this.effects.cancelTask(task.id);
       store.transition(task.id, "failed", { error: (err as Error).message, endedAt: this.now() });
       await this.lifecycle(task.id, task.chatId, "failed", `失败 · ${task.id}\n${(err as Error).message.slice(0, 800)}`);
+      return;
+    }
+
+    // 交付途中取消：已发生的动作收不回来，没发生的不再做；按取消收尾
+    if (delivery.cancelled) {
+      log.write("cancelled", "交付阶段发现取消，停止外推");
+      this.dropWorktree(repo.path, task, workdir);
+      this.cleanupBranch(repo.path, task, branch);
+      this.effects.cancelTask(task.id);
+      store.transition(task.id, "cancelled", { endedAt: this.now() });
+      await this.lifecycle(task.id, task.chatId, "cancelled", `已取消 · ${task.id}`);
       return;
     }
 

@@ -167,6 +167,8 @@ export interface DeliveryResult {
   blocked: string[];
   /** 推送/建 PR 未完成（已入队重试）：任务照常成功，但交付还没落地 */
   deliveryError?: string;
+  /** 交付途中发现取消：任务转 cancelled，不再往外推 */
+  cancelled?: boolean;
 }
 
 /** 状态机允许的跃迁，唯一事实源 */

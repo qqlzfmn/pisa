@@ -21,9 +21,21 @@ export interface DeliveryHandlers {
 }
 
 export interface Deliverer {
-  deliver(task: Task, workdir: string, repo: RepoConfig, effects: EffectQueue): Promise<DeliveryResult>;
+  deliver(
+    task: Task,
+    workdir: string,
+    repo: RepoConfig,
+    effects: EffectQueue,
+    opts?: DeliverOptions,
+  ): Promise<DeliveryResult>;
   /** 推送与建 PR 的 outbox handler：先落库再由 EffectQueue 执行，失败退避重试 */
   effectHandlers(): DeliveryHandlers;
+}
+
+/** 交付阶段的实时上下文：取消意图只看调用方传进来的查询 */
+export interface DeliverOptions {
+  /** 每个外部动作之前都会问一次；为真则不再往外推 */
+  isCancelled?: () => boolean;
 }
 
 /** 审核与交付：PR 正文带上任务号与需求；Issue 来源追加 Closes 关联 */
@@ -98,7 +110,17 @@ export class GitDeliverer implements Deliverer {
     };
   }
 
-  async deliver(task: Task, workdir: string, repo: RepoConfig, effects: EffectQueue): Promise<DeliveryResult> {
+  async deliver(
+    task: Task,
+    workdir: string,
+    repo: RepoConfig,
+    effects: EffectQueue,
+    opts: DeliverOptions = {},
+  ): Promise<DeliveryResult> {
+    const cancelled = () => opts.isCancelled?.() === true;
+    // 取消即否决：进了交付阶段也不提交、不推送
+    if (cancelled()) return { files: [], blocked: [], pushed: false, cancelled: true };
+
     const changes = changedFiles(workdir);
     const base = repo.baseBranch ?? "main";
     const branch = task.branch ?? `pisa/${task.id}`;
@@ -115,6 +137,9 @@ export class GitDeliverer implements Deliverer {
         : commitAll(workdir, `${title}\n\n任务: ${task.id}`, this.cfg.delivery.commitName, this.cfg.delivery.commitEmail, timeoutMs);
     if (commit && commit.code !== 0) throw new Error(`提交失败: ${commit.err || commit.out}`);
     const { files, blocked } = commit ?? { files: [], blocked: [] };
+
+    // 提交期间取消：本地提交随工作副本一起丢弃，不去认领 PR
+    if (cancelled()) return { files, blocked, pushed: false, cancelled: true };
 
     // 没有可交付的改动：续跑既有 PR 时也要保住绑定；上次建好 PR 却没记账时按分支认领
     if (files.length === 0) {
@@ -139,6 +164,9 @@ export class GitDeliverer implements Deliverer {
 
     // 推送没落地就不建 PR、也不给分支链接：链接必须指向真的存在的东西
     if (deliveryError) return { branch, files, pushed, blocked, deliveryError };
+
+    // 推送等待期间用户取消：已发生的推送收不回来，但不再建 PR
+    if (cancelled()) return { branch, files, pushed, blocked, cancelled: true };
 
     // 已有 PR：分支推送即更新 PR，不再新建；远端同 head 的 PR 说明上次建好没记账，认领它
     const existing = task.prUrl ?? (prReady && pushed ? this.claimPr(repo.path, branch) : undefined);

@@ -305,6 +305,86 @@ describe("交付超时与入队重试", () => {
     }
   });
 
+  test("进入交付前取消：不提交、不入队 push/pr，远端无新分支", async () => {
+    const bare = bareRemote();
+    const workdir = setup();
+    writeFileSync(join(workdir, "a.txt"), "changed\n");
+    const cfg = makeCfg(repo, stateDir, true);
+    const store = new Store(":memory:");
+    const deliverer = new GitDeliverer(cfg);
+    const handlers = deliverer.effectHandlers();
+    const queue = new EffectQueue(store).register("push", handlers.push).register("pr", handlers.pr);
+
+    try {
+      const res = await deliverer.deliver(
+        { ...baseTask, id: "t_cancel", branch: "pisa/parent" },
+        workdir,
+        cfg.repos[0]!,
+        queue,
+        { isCancelled: () => true },
+      );
+
+      expect(res.cancelled).toBe(true);
+      expect(res.pushed).toBe(false);
+      expect(res.files).toEqual([]);
+      expect(store.effectRow("push", "t_cancel:pisa/parent")).toBeNull();
+      expect(store.effectRow("pr", "t_cancel:pisa/parent")).toBeNull();
+      expect(sh(["git", "-C", workdir, "rev-list", "--count", "HEAD"]).out).toBe("1");
+      expect(sh(["git", "--git-dir", bare, "rev-parse", "--verify", "pisa/parent"]).code).not.toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("推送挂起期间取消：解析成功后不建 PR", async () => {
+    bareRemote();
+    const workdir = setup();
+    writeFileSync(join(workdir, "a.txt"), "changed\n");
+    const cfg = makeCfg(repo, stateDir, true);
+    cfg.delivery.pr = true;
+    cfg.delivery.timeoutSec = 5;
+    cfg.repos[0]!.remote = "git@github.com:o/r.git";
+    let cancelled = false;
+    let prCalls = 0;
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<ExecResult>();
+    const deliverer = new GitDeliverer(cfg, {
+      push: () => {
+        started.resolve();
+        return release.promise;
+      },
+      findPr: () => ({ code: 1, out: "", err: "" }),
+      hasGh: () => true,
+      createPr: () => {
+        prCalls += 1;
+        return { code: 0, out: "https://github.com/o/r/pull/9", err: "" };
+      },
+    });
+    const store = new Store(":memory:");
+    const handlers = deliverer.effectHandlers();
+    const queue = new EffectQueue(store, { onError: () => {} })
+      .register("push", handlers.push)
+      .register("pr", handlers.pr);
+
+    try {
+      const run = deliverer.deliver({ ...baseTask, id: "t_mid", branch: "pisa/parent" }, workdir, cfg.repos[0]!, queue, {
+        isCancelled: () => cancelled,
+      });
+      await started.promise;
+      cancelled = true;
+      release.resolve({ code: 0, out: "", err: "" });
+
+      const res = await run;
+      expect(res.cancelled).toBe(true);
+      expect(res.pushed).toBe(true);
+      expect(prCalls).toBe(0);
+      expect(res.prUrl).toBeUndefined();
+      expect(store.effectRow("pr", "t_mid:pisa/parent")).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
   test("推送首轮抛错：不向上抛，行留在队列等重试", async () => {
     bareRemote();
     const workdir = setup();
