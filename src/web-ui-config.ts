@@ -2,9 +2,7 @@
  * 配置中心的 HTML 与脚本片段，拼进 WEB_UI 的同一个 IIFE，共用 api/el/cell/toast 等辅助函数。
  * 脚本刻意不用模板字符串：它本身是模板字符串的内容，反引号与 ${ 会打断拼接。
  */
-export const CONFIG_HTML = `  <section id="config">
-    <h2>配置中心 <span id="config-path" class="muted"></span></h2>
-    <div class="muted" id="config-note">保存只改文件，重启 pisa 后生效；token/secret 只填环境变量名，页面不读取也不显示值。</div>
+export const CONFIG_HTML = `    <div class="muted" id="config-note">保存只改文件，重启 pisa 后生效；token/secret 只填环境变量名，页面不读取也不显示值。</div>
 
     <h3>基础</h3>
     <div class="form-grid">
@@ -122,8 +120,7 @@ export const CONFIG_HTML = `  <section id="config">
       <div class="spacer"></div>
       <code id="config-restart-command"></code>
       <button id="restart-pisa" class="danger">重启 pisa</button>
-    </div>
-  </section>`;
+    </div>`;
 
 export const CONFIG_SCRIPT = `
   var config = { repos: [], schedules: [], githubRepos: [], restart: null };
@@ -473,7 +470,7 @@ export const CONFIG_SCRIPT = `
       toast(res.message || '已保存，重启后生效');
       await loadConfigForm();
       renderRestart(res.restart, res.message);
-      await loadAudit();
+      if (modalAudit.isOpen()) await loadAudit();
     } catch (err) {
       showConfigErrors((err.data && err.data.errors) || [err.message]);
       toast(err.message, true);
@@ -488,7 +485,7 @@ export const CONFIG_SCRIPT = `
     try {
       var res = await api('/api/restart', { method: 'POST', body: JSON.stringify({ confirm: true }) });
       toast(res.message || '正在重启');
-      setTimeout(function () { loadBoard(); loadAudit(); }, 3000);
+      setTimeout(function () { loadBoard(); if (modalAudit.isOpen()) loadAudit(); }, 3000);
     } catch (err) {
       toast(err.message, true);
     } finally {
@@ -519,5 +516,4 @@ export const CONFIG_SCRIPT = `
   field('load-config').addEventListener('click', loadConfigForm);
   field('save-config').addEventListener('click', saveConfig);
   field('restart-pisa').addEventListener('click', restartPisa);
-  loadConfigForm();
 `;

@@ -895,6 +895,26 @@ describe("web 控制台", () => {
       expect(used.size).toBeGreaterThan(20);
       expect([...used].filter((id) => !ids.has(id))).toEqual([]);
     });
+
+    test("主页面只留概览与三组列表，细节收进弹框", async () => {
+      const html = await (await call("/ui", { headers: auth })).text();
+      const main = html.slice(html.indexOf("<main>"), html.indexOf("</main>"));
+      const headings = [...main.matchAll(/<h2>([\s\S]*?)<\/h2>/g)].map((match) =>
+        (match[1] as string).replace(/<[^>]+>/g, "").trim(),
+      );
+      expect(headings).toEqual(["概览", "运行中", "排队", "最近任务"]);
+      expect(main).not.toContain("配置中心");
+      expect(main).not.toContain('id="detail"');
+
+      for (const id of ["dialog-task", "dialog-dispatch", "dialog-config", "dialog-audit"]) {
+        expect(html).toContain(`<dialog id="${id}" class="modal`);
+      }
+      for (const id of ["open-dispatch", "open-config", "open-audit", "task-close", "config-close", "audit-close", "dispatch-close"]) {
+        expect(html).toContain(`id="${id}"`);
+      }
+      expect(html).toContain("body.modal-open { overflow: hidden; }");
+      expect(html).toContain("@media (max-width: 640px)");
+    });
   });
 
 

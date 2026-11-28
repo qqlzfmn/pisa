@@ -4,6 +4,7 @@
  * 配置中心体积较大，HTML 与脚本片段拆在 web-ui-config.ts。
  */
 import { CONFIG_HTML, CONFIG_SCRIPT } from "./web-ui-config";
+import { MODAL_FACTORY } from "./web-ui-modal";
 
 export const WEB_UI = `<!doctype html>
 <html lang="zh-CN">
@@ -50,7 +51,23 @@ export const WEB_UI = `<!doctype html>
   dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 12px; font-size: 13px; }
   dt { color: var(--muted); }
   dd { margin: 0; word-break: break-all; }
-  #detail { border-color: var(--accent); }
+  body.modal-open { overflow: hidden; }
+  dialog.modal { width: min(960px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: inherit; overflow: hidden; }
+  dialog.modal[open] { display: flex; flex-direction: column; }
+  dialog.modal::backdrop { background: rgba(0, 0, 0, .45); }
+  dialog.modal.wide { width: min(1200px, calc(100vw - 32px)); }
+  .modal-head { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  .modal-head h2 { margin: 0; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .modal-close { margin-left: auto; flex: none; font-size: 15px; line-height: 1; padding: 4px 8px; }
+  .modal-body { padding: 12px 16px 16px; overflow: auto; }
+  @media (max-width: 640px) {
+    dialog.modal, dialog.modal.wide { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; }
+    dialog.modal[open] { height: 100dvh; }
+  }
+  .stats { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); margin-bottom: 12px; }
+  .stat { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+  .stat-value { font-size: 18px; font-weight: 600; }
+  .stat-label { font-size: 12px; color: var(--muted); }
   .charts { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
   .chart { border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
   .chart h3 { margin: 0 0 4px; }
@@ -75,56 +92,85 @@ export const WEB_UI = `<!doctype html>
   <span id="daemon" class="muted">连接中…</span>
   <div class="spacer"></div>
   <label class="muted">仓库 <select id="repo"><option value="">全部</option></select></label>
+  <button id="open-dispatch" class="primary">派活</button>
+  <button id="open-config">配置</button>
+  <button id="open-audit">审计</button>
   <button id="refresh">刷新</button>
 </header>
 <main>
+  <section id="overview">
+    <h2>概览 <span id="metrics-range" class="badge"></span></h2>
+    <div class="stats" id="stats"></div>
+    <div class="charts" id="charts"></div>
+  </section>
+
   <section>
-    <h2>派活</h2>
+    <h2>运行中 <span id="count-running" class="badge"></span></h2>
+    <table><thead><tr><th>任务号</th><th>仓库</th><th>状态</th><th>耗时</th><th>内容</th></tr></thead><tbody id="rows-running"></tbody></table>
+  </section>
+
+  <section>
+    <h2>排队 <span id="count-queued" class="badge"></span></h2>
+    <table><thead><tr><th>任务号</th><th>仓库</th><th>状态</th><th>耗时</th><th>内容</th></tr></thead><tbody id="rows-queued"></tbody></table>
+  </section>
+
+  <section>
+    <h2>最近任务 <span id="count-finished" class="badge"></span></h2>
+    <table><thead><tr><th>任务号</th><th>仓库</th><th>状态</th><th>耗时</th><th>内容</th></tr></thead><tbody id="rows-finished"></tbody></table>
+  </section>
+</main>
+
+<dialog id="dialog-task" class="modal" aria-labelledby="task-title">
+  <div class="modal-head">
+    <h2 id="task-title">任务</h2>
+    <button id="task-close" class="modal-close" aria-label="关闭">✕</button>
+  </div>
+  <div class="modal-body" id="task-body"></div>
+</dialog>
+
+<dialog id="dialog-dispatch" class="modal" aria-labelledby="dispatch-title">
+  <div class="modal-head">
+    <h2 id="dispatch-title">派活</h2>
+    <button id="dispatch-close" class="modal-close" aria-label="关闭">✕</button>
+  </div>
+  <div class="modal-body" id="dispatch-body">
     <textarea id="prompt" placeholder="描述要做的事；Enter 提交，Shift+Enter 换行"></textarea>
     <div class="row">
       <span id="dispatch-msg" class="muted"></span>
       <div class="spacer"></div>
       <button id="send" class="primary">派活</button>
     </div>
-  </section>
+  </div>
+</dialog>
 
-  <section>
-    <h2>趋势 <span id="metrics-range" class="badge"></span></h2>
-    <div class="charts" id="charts"></div>
-  </section>
-
-  <section>
-    <h2>运行中 <span id="count-running" class="badge"></span></h2>
-    <table><thead><tr><th>任务号</th><th>仓库</th><th>状态</th><th>阶段</th><th>耗时</th><th>内容</th><th>分支</th><th>PR</th></tr></thead><tbody id="rows-running"></tbody></table>
-  </section>
-
-  <section>
-    <h2>排队 <span id="count-queued" class="badge"></span></h2>
-    <table><thead><tr><th>任务号</th><th>仓库</th><th>状态</th><th>阶段</th><th>耗时</th><th>内容</th><th>分支</th><th>PR</th></tr></thead><tbody id="rows-queued"></tbody></table>
-  </section>
-
-  <section>
-    <h2>最近完成 <span id="count-finished" class="badge"></span></h2>
-    <table><thead><tr><th>任务号</th><th>仓库</th><th>状态</th><th>阶段</th><th>耗时</th><th>内容</th><th>分支</th><th>PR</th></tr></thead><tbody id="rows-finished"></tbody></table>
-  </section>
-
-  <section id="detail" hidden></section>
-
+<dialog id="dialog-config" class="modal wide" aria-labelledby="config-title">
+  <div class="modal-head">
+    <h2 id="config-title">配置中心 <span id="config-path" class="muted"></span></h2>
+    <button id="config-close" class="modal-close" aria-label="关闭">✕</button>
+  </div>
+  <div class="modal-body" id="config-body">
 ${CONFIG_HTML}
+  </div>
+</dialog>
 
-  <section>
-    <h2>审计 <span id="audit-path" class="muted"></span></h2>
+<dialog id="dialog-audit" class="modal wide" aria-labelledby="audit-title">
+  <div class="modal-head">
+    <h2 id="audit-title">审计 <span id="audit-path" class="muted"></span></h2>
+    <button id="audit-close" class="modal-close" aria-label="关闭">✕</button>
+  </div>
+  <div class="modal-body" id="audit-body">
     <table><thead><tr><th>时间</th><th>动作</th><th>对象</th><th>结果</th><th>详情</th></tr></thead><tbody id="rows-audit"></tbody></table>
-  </section>
-</main>
+  </div>
+</dialog>
 <div id="toast" hidden></div>
 
 <script>
 (function () {
   'use strict';
-  var state = { repo: '', busy: false, detail: null };
+  var state = { repo: '', busy: false, detail: null, board: null, metrics: null };
   var token = new URLSearchParams(location.search).get('token');
   if (token) history.replaceState(null, '', location.pathname);
+${MODAL_FACTORY}
 
   function el(tag, cls, text) {
     var node = document.createElement(tag);
@@ -172,29 +218,31 @@ ${CONFIG_HTML}
     if (placeholder) input.placeholder = placeholder;
     return input;
   }
-  function taskRow(task, index) {
+  function modalFor(dialogId, titleId, bodyId, closeId, dynamic) {
+    return createModal(document, window, {
+      dialog: document.getElementById(dialogId),
+      title: document.getElementById(titleId),
+      body: document.getElementById(bodyId),
+      close: document.getElementById(closeId),
+      dynamic: dynamic === true
+    });
+  }
+  var modalTask = modalFor('dialog-task', 'task-title', 'task-body', 'task-close', true);
+  var modalDispatch = modalFor('dialog-dispatch', 'dispatch-title', 'dispatch-body', 'dispatch-close');
+  var modalConfig = modalFor('dialog-config', 'config-title', 'config-body', 'config-close');
+  var modalAudit = modalFor('dialog-audit', 'audit-title', 'audit-body', 'audit-close');
+  function taskRow(task) {
     var row = el('tr');
     var idBtn = el('button', 'link', task.id);
-    idBtn.title = '查看详情';
+    idBtn.title = '打开任务详情';
     idBtn.addEventListener('click', function () { openDetail(task.id); });
     cell(row, idBtn, 'num');
     cell(row, el('span', null, task.repo));
     cell(row, el('span', task.status === 'failed' ? 'bad' : (task.status === 'succeeded' ? 'ok' : null), task.statusLabel));
-    cell(row, el('span', null, task.stage + '（' + task.stageLabel + '）'), 'num');
     cell(row, el('span', null, task.duration), 'num');
     var prompt = el('div', 'prompt', task.prompt);
     prompt.title = task.prompt;
     cell(row, prompt, 'prompt');
-    cell(row, el('span', null, task.branch || '-'));
-    if (task.prUrl) {
-      var link = el('a', null, 'PR');
-      link.href = task.prUrl;
-      link.target = '_blank';
-      link.rel = 'noopener';
-      cell(row, link);
-    } else {
-      cell(row, el('span', 'muted', '-'));
-    }
     return row;
   }
   function fillRows(id, tasks) {
@@ -203,7 +251,7 @@ ${CONFIG_HTML}
     if (!tasks.length) {
       var row = el('tr');
       var td = el('td', 'muted', '（空）');
-      td.colSpan = 8;
+      td.colSpan = 5;
       row.appendChild(td);
       body.appendChild(row);
       return;
@@ -211,6 +259,7 @@ ${CONFIG_HTML}
     tasks.forEach(function (task, index) { body.appendChild(taskRow(task, index)); });
   }
   function renderBoard(data) {
+    state.board = data;
     var daemon = document.getElementById('daemon');
     daemon.className = data.daemon.alive ? 'muted' : 'muted bad';
     daemon.textContent = '守护进程' + (data.daemon.alive ? '在线' : '离线') +
@@ -231,6 +280,7 @@ ${CONFIG_HTML}
     fillRows('rows-running', data.running);
     fillRows('rows-queued', data.queued);
     fillRows('rows-finished', data.finished);
+    renderStats();
   }
   async function loadBoard() {
     try {
@@ -247,6 +297,27 @@ ${CONFIG_HTML}
   }
   function fmtRate(rate) {
     return rate === null || rate === undefined ? '-' : Math.round(rate * 100) + '%';
+  }
+  function renderStats() {
+    var box = document.getElementById('stats');
+    box.textContent = '';
+    var board = state.board;
+    var summary = state.metrics ? state.metrics.summary : null;
+    var items = [
+      { label: '运行中', value: board ? board.counts.running : '-' },
+      { label: '排队', value: board ? board.counts.queued : '-' },
+      { label: '中断', value: board ? board.counts.paused : '-' },
+      { label: '24h 完成', value: summary ? summary.finished : '-' },
+      { label: '成功率', value: summary ? fmtRate(summary.successRate) : '-' },
+      { label: 'P50', value: summary ? fmtMs(summary.p50Ms) : '-' },
+      { label: 'P95', value: summary ? fmtMs(summary.p95Ms) : '-' }
+    ];
+    items.forEach(function (item) {
+      var card = el('div', 'stat');
+      card.appendChild(el('div', 'stat-value', item.value));
+      card.appendChild(el('div', 'stat-label', item.label));
+      box.appendChild(card);
+    });
   }
   function hourLabel(ts) {
     var d = new Date(ts);
@@ -312,7 +383,9 @@ ${CONFIG_HTML}
   }
   async function loadMetrics() {
     try {
-      renderMetrics(await api('/api/metrics?hours=24'));
+      state.metrics = await api('/api/metrics?hours=24');
+      renderMetrics(state.metrics);
+      renderStats();
     } catch (err) {
       toast('指标加载失败：' + err.message, true);
     }
@@ -357,32 +430,10 @@ ${CONFIG_SCRIPT}
     if (value instanceof Node) dd.appendChild(value); else dd.textContent = value === null || value === undefined || value === '' ? '-' : String(value);
     dl.appendChild(dd);
   }
-  function renderDetail(data) {
+  function renderTaskDetail(data) {
     state.detail = data.task;
-    var box = document.getElementById('detail');
+    var box = document.getElementById('task-body');
     box.textContent = '';
-    box.hidden = false;
-    var head = el('h2');
-    head.appendChild(el('span', null, '任务 ' + data.task.id));
-    var headSpacer = el('span', 'spacer');
-    head.appendChild(headSpacer);
-    var copy = el('button', null, '复制任务号');
-    copy.addEventListener('click', async function () {
-      try {
-        await navigator.clipboard.writeText(data.task.id);
-        toast('已复制 ' + data.task.id);
-      } catch (err) {
-        toast('复制失败，请手动选择', true);
-      }
-    });
-    var reload = el('button', null, '刷新');
-    reload.addEventListener('click', function () { openDetail(data.task.id); });
-    var close = el('button', null, '关闭');
-    close.addEventListener('click', function () { box.hidden = true; state.detail = null; });
-    head.appendChild(copy);
-    head.appendChild(reload);
-    head.appendChild(close);
-    box.appendChild(head);
 
     var dl = el('dl');
     detailRow(dl, '状态', data.task.statusLabel);
@@ -407,6 +458,17 @@ ${CONFIG_SCRIPT}
     box.appendChild(dl);
 
     var actions = el('div', 'row');
+    var copy = el('button', null, '复制任务号');
+    copy.addEventListener('click', async function () {
+      try {
+        await navigator.clipboard.writeText(data.task.id);
+        toast('已复制 ' + data.task.id);
+      } catch (err) {
+        toast('复制失败，请手动选择', true);
+      }
+    });
+    var reload = el('button', null, '刷新');
+    reload.addEventListener('click', function () { openDetail(data.task.id); });
     var cancel = el('button', 'danger', '取消任务');
     var cancellable = data.task.status === 'queued' || data.task.status === 'running' || data.task.status === 'paused';
     cancel.disabled = !cancellable;
@@ -436,29 +498,36 @@ ${CONFIG_SCRIPT}
         toast(res.message);
         await loadBoard();
         await openDetail(data.task.id);
-        await loadAudit();
+        if (modalAudit.isOpen()) await loadAudit();
       } catch (err) {
         toast(err.message, true);
       } finally {
         state.busy = false;
       }
     });
+    actions.appendChild(copy);
+    actions.appendChild(reload);
     actions.appendChild(cancel);
     actions.appendChild(merge);
     actions.appendChild(rewind);
     box.appendChild(actions);
 
-    box.appendChild(el('h2', null, 'Prompt'));
-    var prompt = el('pre', null, data.task.prompt);
-    box.appendChild(prompt);
-    box.appendChild(el('h2', null, '日志尾部（最后 ' + data.logTail.length + ' 行）'));
+    box.appendChild(el('h3', null, 'Prompt'));
+    box.appendChild(el('pre', null, data.task.prompt));
+    box.appendChild(el('h3', null, '日志尾部（最后 ' + data.logTail.length + ' 行）'));
     box.appendChild(el('pre', null, data.logTail.length ? data.logTail.join('\\n') : '（还没有日志）'));
   }
   async function openDetail(id) {
+    modalTask.open({
+      title: '任务 ' + id,
+      render: function (box) { box.appendChild(el('div', 'muted', '加载中…')); },
+      onClose: function () { state.detail = null; }
+    });
     try {
-      renderDetail(await api('/api/tasks/' + encodeURIComponent(id)));
+      renderTaskDetail(await api('/api/tasks/' + encodeURIComponent(id)));
     } catch (err) {
       toast(err.message, true);
+      modalTask.close();
     }
   }
   async function writeAction(path, body, doneText) {
@@ -474,8 +543,8 @@ ${CONFIG_SCRIPT}
       state.busy = false;
       document.body.style.cursor = '';
       await loadBoard();
-      if (state.detail) await openDetail(state.detail.id);
-      await loadAudit();
+      if (state.detail && modalTask.isOpen()) await openDetail(state.detail.id);
+      if (modalAudit.isOpen()) await loadAudit();
     }
   }
   async function dispatch() {
@@ -497,7 +566,7 @@ ${CONFIG_SCRIPT}
       msg.textContent = '已接单 · ' + (res.taskId || '');
       msg.className = 'ok';
       await loadBoard();
-      await loadAudit();
+      if (modalAudit.isOpen()) await loadAudit();
     } catch (err) {
       msg.textContent = err.message;
       msg.className = 'bad';
@@ -509,12 +578,23 @@ ${CONFIG_SCRIPT}
   function refreshAll() {
     loadBoard();
     loadMetrics();
-    loadAudit();
+    if (modalAudit.isOpen()) loadAudit();
   }
   document.getElementById('refresh').addEventListener('click', refreshAll);
   document.getElementById('repo').addEventListener('change', function (event) {
     state.repo = event.target.value;
     loadBoard();
+  });
+  document.getElementById('open-dispatch').addEventListener('click', function () {
+    modalDispatch.open({});
+  });
+  document.getElementById('open-config').addEventListener('click', function () {
+    modalConfig.open({});
+    loadConfigForm();
+  });
+  document.getElementById('open-audit').addEventListener('click', function () {
+    modalAudit.open({});
+    loadAudit();
   });
   document.getElementById('send').addEventListener('click', dispatch);
   document.getElementById('prompt').addEventListener('keydown', function (event) {
@@ -525,7 +605,6 @@ ${CONFIG_SCRIPT}
   });
   loadBoard();
   loadMetrics();
-  loadAudit();
   setInterval(function () {
     if (!state.busy && !document.hidden) refreshAll();
   }, 5000);
