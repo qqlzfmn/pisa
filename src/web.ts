@@ -23,9 +23,9 @@ import { HttpError, readJson, safeEqual } from "./http";
 export const WEB_COOKIE = "pisa_web";
 /** 详情面板展示的日志行数 */
 const LOG_TAIL_LINES = 200;
-const TASK_ROUTE = /^\/api\/tasks\/([\w-]+)(?:\/(cancel|merge|rewind|priority|requeue|start))?$/;
+const TASK_ROUTE = /^\/api\/tasks\/([\w-]+)(?:\/([\w-]+))?$/;
 /** 管理 API 的票据路由；ticket 就是 pisa 的任务，路径按对外契约使用 tickets */
-const TICKET_ROUTE = /^\/tickets\/([\w-]+)(?:\/(retry|stop|merge|rewind|priority|requeue|start))?$/;
+const TICKET_ROUTE = /^\/tickets\/([\w-]+)(?:\/([\w-]+))?$/;
 /** 趋势图默认看 24 小时，最多一周 */
 const METRICS_HOURS_MAX = 168;
 
@@ -112,6 +112,12 @@ export interface WebRouter {
   startTask(id: string): Promise<{ ok: boolean; status: TaskStatus | null; message: string }>;
   setTaskPriority(id: string, priority: TaskQueuePriority): { ok: boolean; status: TaskStatus | null; message: string };
   pump(): Promise<void>;
+}
+
+/** 单个任务动作：表里一项就是一份实现；`confirm` 是 POST 前唯一的确认策略 */
+interface TaskAction {
+  confirm: boolean;
+  handler: (id: string, req: Request, body: Record<string, unknown>) => Promise<Response>;
 }
 
 function json(value: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -490,28 +496,74 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     return json({ ok: true, status: "queued", priority, message: `已更新排队顺序 · ${id}` }, 200);
   }
 
-  /** 单个任务的三个新动作：优先级、放回队列、立刻启动 */
-  async function taskAction(id: string, action: string, req: Request): Promise<Response> {
+  /** 停止：cancel 与 stop 是同一语义的两个名字，都落到这里 */
+  async function stopResponse(id: string, req: Request): Promise<Response> {
     if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
-    const body = await readJson(req);
-    if (body.confirm !== true) throw new HttpError(400, "任务操作需要二次确认（confirm: true）");
-    if (action === "priority") {
-      const priority = body.priority;
-      if (priority !== "high" && priority !== "normal" && priority !== "low") {
-        return json({ ok: false, error: "priority 必须是 high/normal/low" }, 400);
-      }
-      const result = router.setTaskPriority(id, priority);
-      record("priority", id, result.ok, `${priority}${result.ok ? "" : ` ${result.message}`}`.slice(0, 200));
-      return json(result, result.ok ? 200 : result.status === null ? 404 : 409);
+    const result = await router.stopTask(id);
+    record("cancel", id, result.ok, result.message.slice(0, 200));
+    return json(result, result.status === null ? 404 : result.ok ? 200 : 409);
+  }
+
+  /** 重试：只对中断任务生效，准入与工作副本校验由 Router 负责 */
+  async function retryResponse(id: string, req: Request): Promise<Response> {
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
+    const result = await router.retryTask(id);
+    record("retry", id, result.ok, result.message.slice(0, 200));
+    return json(result, result.status === null ? 404 : result.ok ? 200 : 409);
+  }
+
+  /** 优先级：只影响之后领取，任意状态可改 */
+  async function priorityResponse(id: string, req: Request, body: Record<string, unknown>): Promise<Response> {
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
+    const priority = body.priority;
+    if (priority !== "high" && priority !== "normal" && priority !== "low") {
+      return json({ ok: false, error: "priority 必须是 high/normal/low" }, 400);
     }
-    if (action === "requeue") {
-      const result = await router.requeueTask(id);
-      record("requeue", id, result.ok, result.message.slice(0, 200));
-      return json(result, result.ok ? 200 : result.status === null ? 404 : 409);
-    }
+    const result = router.setTaskPriority(id, priority);
+    record("priority", id, result.ok, `${priority}${result.ok ? "" : ` ${result.message}`}`.slice(0, 200));
+    return json(result, result.ok ? 200 : result.status === null ? 404 : 409);
+  }
+
+  /** 放回队列：终结态拒绝，运行中先登记停止请求 */
+  async function requeueResponse(id: string, req: Request): Promise<Response> {
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
+    const result = await router.requeueTask(id);
+    record("requeue", id, result.ok, result.message.slice(0, 200));
+    return json(result, result.ok ? 200 : result.status === null ? 404 : 409);
+  }
+
+  /** 立刻启动：排队任务提到队首，中断任务复用 retry */
+  async function startResponse(id: string, req: Request): Promise<Response> {
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
     const result = await router.startTask(id);
     record("start", id, result.ok, result.message.slice(0, 200));
     return json(result, result.ok ? 200 : result.status === null ? 404 : 409);
+  }
+
+  /**
+   * 单个任务的动作表：`/api/tasks/:id/<action>` 与 `/tickets/:id/<action>` 共用，
+   * 一个动作只有一份实现与一套确认策略；新增动作只改这里。
+   */
+  const ACTIONS: Record<string, TaskAction> = {
+    cancel: { confirm: true, handler: stopResponse },
+    stop: { confirm: true, handler: stopResponse },
+    retry: { confirm: true, handler: retryResponse },
+    merge: { confirm: true, handler: mergeResponse },
+    rewind: { confirm: true, handler: (id, req) => rewindResponse(id, req) },
+    priority: { confirm: true, handler: priorityResponse },
+    requeue: { confirm: true, handler: requeueResponse },
+    start: { confirm: true, handler: startResponse },
+  };
+
+  /** 动作分派：先查表，再按表里的确认策略拦 POST，最后把解析好的请求体交给动作 */
+  async function actionResponse(id: string, action: string, req: Request): Promise<Response> {
+    const entry = ACTIONS[action];
+    if (!entry) return json({ ok: false, error: `不支持的动作 ${action}`, actions: Object.keys(ACTIONS) }, 405);
+    const body = req.method === "POST" ? await readJson(req) : {};
+    if (req.method === "POST" && entry.confirm && body.confirm !== true) {
+      throw new HttpError(400, "任务操作需要二次确认（confirm: true）");
+    }
+    return entry.handler(id, req, body);
   }
 
   // 写操作串行：回执总线按 chatId 收集，并发派活会互相偷走回复；合并也需要独占仓库
@@ -571,7 +623,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
   }
 
   /** 任务详情：`/api/tasks/:id` 用 task，管理 API 用 ticket，字段完全一致 */
-  function ticketResponse(id: string, key: "task" | "ticket"): Response {
+  function detailResponse(id: string, key: "task" | "ticket"): Response {
     const task = store.get(id);
     if (!task) return json({ ok: false, error: "找不到任务" }, 404);
     const at = now();
@@ -591,19 +643,11 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     );
   }
 
-  /** 撤销：预览只读，执行与 IM 共用同一份计划逻辑；管理 API 不要求浏览器式二次确认 */
-  async function rewindResponse(
-    id: string,
-    method: string,
-    req: Request,
-    requireConfirm: boolean,
-  ): Promise<Response> {
+  /** 撤销：GET 预览、POST 执行，confirmed 由 ACTIONS 表统一校验 */
+  async function rewindResponse(id: string, req: Request): Promise<Response> {
+    const method = req.method;
     if (method !== "GET" && method !== "POST") {
       return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST" });
-    }
-    if (method === "POST" && requireConfirm) {
-      const body = await readJson(req);
-      if (body.confirm !== true) throw new HttpError(400, "撤销需要二次确认（confirm: true）");
     }
     const preview = router.rewindPreview(id);
     if (!preview.ok) {
@@ -650,7 +694,8 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
   }
 
   /** 合并：复用 IM 的验证与快进逻辑；成功后需要重启守护进程才能生效 */
-  async function mergeResponse(id: string): Promise<Response> {
+  async function mergeResponse(id: string, req: Request): Promise<Response> {
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
     const result = await run(webMessage(cfg, web, "merge", id));
     const task = store.get(id);
     const done = Boolean(task && store.effectsOf(id).some((e) => e.kind === "merge"));
@@ -817,25 +862,13 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
 
     const ticketMatch = TICKET_ROUTE.exec(url.pathname);
     if (ticketMatch) {
-      const [, rawId, action] = ticketMatch;
-      const id = rawId as string;
+      const id = ticketMatch[1] as string;
+      const action = ticketMatch[2];
       if (!action) {
         if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
-        return ticketResponse(id, "ticket");
+        return detailResponse(id, "ticket");
       }
-      if (action === "priority" || action === "requeue" || action === "start") {
-        return taskAction(id, action, req);
-      }
-      if (action === "rewind") return rewindResponse(id, req.method, req, false);
-      if (action === "merge") {
-        if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
-        return mergeResponse(id);
-      }
-      if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
-      const result = action === "retry" ? await router.retryTask(id) : await router.stopTask(id);
-      record(action === "retry" ? "retry" : "cancel", id, result.ok, result.message.slice(0, 200));
-      const status = result.status === null ? 404 : result.ok ? 200 : 409;
-      return json(result, status);
+      return actionResponse(id, action, req);
     }
 
     if (req.method === "GET" && url.pathname === "/ui") {
@@ -901,96 +934,15 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST" });
     }
 
-    const match = TASK_ROUTE.exec(url.pathname);
-    if (match) {
-      const [, rawId, action] = match;
-      const id = rawId as string;
-
+    const taskMatch = TASK_ROUTE.exec(url.pathname);
+    if (taskMatch) {
+      const id = taskMatch[1] as string;
+      const action = taskMatch[2];
       if (!action) {
         if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
-        const task = store.get(id);
-        if (!task) return json({ ok: false, error: "找不到任务" }, 404);
-        const at = now();
-        return json(
-          {
-            ok: true,
-            task: boardTask(task, at),
-            effects: store.effectsOf(task.id).map((e) => ({ kind: e.kind, target: e.target, detail: e.detail, createdAt: e.createdAt })),
-            logTail: tailLog(cfg, task.id),
-          },
-          200,
-        );
+        return detailResponse(id, "task");
       }
-
-      if (action === "priority" || action === "requeue" || action === "start") {
-        return taskAction(id, action, req);
-      }
-      if (action === "rewind") {
-        if (req.method !== "GET" && req.method !== "POST") {
-          return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST" });
-        }
-        if (req.method === "POST") {
-          const body = await readJson(req);
-          if (body.confirm !== true) throw new HttpError(400, "撤销需要二次确认（confirm: true）");
-        }
-        const preview = router.rewindPreview(id);
-        if (!preview.ok) {
-          // 预览是只读动作，只在真正执行时留痕
-          if (req.method === "POST") record("rewind", id, false, preview.error);
-          return json({ ok: false, error: preview.error }, 409);
-        }
-        if (req.method === "GET") {
-          return json(
-            {
-              ok: true,
-              merge: preview.plan.merge,
-              actions: preview.plan.actions.map((a) => ({ kind: a.kind, label: a.label })),
-              irreversible: preview.plan.irreversible,
-              notes: preview.plan.notes,
-              text: formatRewindPlan(preview.plan, cfg.trigger),
-            },
-            200,
-          );
-        }
-        // 撤销要删分支、推远端，和其它写操作一样独占
-        const exec = await serialize(async () => router.rewindExecute(preview.plan));
-        const failed = exec.results.filter((r) => !r.ok).length;
-        record(
-          "rewind",
-          id,
-          exec.rewound,
-          exec.results.length === 0 ? "没有需要执行的撤销动作" : `${exec.results.length - failed}/${exec.results.length} 成功`,
-        );
-        const message =
-          exec.results.length === 0
-            ? exec.rewound
-              ? "已标记撤销，没有需要执行的撤销动作。"
-              : "未完成撤销：PR 状态无法确认。"
-            : formatRewindResult(preview.plan, exec.results);
-        return json(
-          {
-            ok: exec.rewound,
-            status: store.get(id)?.status ?? null,
-            results: exec.results.map((r) => ({ label: r.label, ok: r.ok, error: r.error ?? null })),
-            message,
-          },
-          exec.rewound ? 200 : 409,
-        );
-      }
-
-      if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
-      const body = await readJson(req);
-      if (body.confirm !== true) {
-        throw new HttpError(400, action === "merge" ? "合并需要二次确认（confirm: true）" : "取消需要二次确认（confirm: true）");
-      }
-      const result = await run(webMessage(cfg, web, action as "cancel" | "merge", id));
-      const task = store.get(id);
-      const done =
-        action === "cancel"
-          ? Boolean(task && (task.status === "cancelled" || store.isCancelRequested(task.id)))
-          : store.effectsOf(id).some((e) => e.kind === "merge");
-      record(action as AuditEntry["action"], id, result.ok && done, result.message.slice(0, 200));
-      return json({ ok: result.ok && done, status: task?.status ?? null, message: result.message }, result.ok && done ? 200 : 409);
+      return actionResponse(id, action, req);
     }
 
     return json({ ok: false, error: "未找到" }, 404);

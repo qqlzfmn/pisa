@@ -52,8 +52,8 @@ pisa run t_xxx
 | FR-001 | 管理 API 复用 Web 控制台的本地 HTTP 服务：只监听 `127.0.0.1`，用 `x-pisa-token` 或 `Authorization: Bearer` 鉴权；缺失或错误返回 401 |
 | FR-002 | `GET /state` 返回 `daemon`、`executor`、`slots`、`counts`、`total`、`running`、`queued`、`finished`、`last24h`、`repos` |
 | FR-003 | `GET /tickets/:id` 返回单个任务投影、副作用与日志尾部；不存在返回 404 |
-| FR-004 | `POST /tickets/:id/retry` 只对 `paused` 任务生效，复用工作副本、会话与恢复前的策略/白名单校验；状态不允许返回 409 |
-| FR-005 | `POST /tickets/:id/stop`：queued/paused 直接取消，running 登记取消请求，终态返回 409 |
+| FR-004 | `POST /tickets/:id/retry` 只对 `paused` 任务生效，复用工作副本、会话与恢复前的策略/白名单校验；状态不允许返回 409；请求体要求 `confirm: true`（与 `/api/tasks/:id/retry` 同一张动作表，见 036） |
+| FR-005 | `POST /tickets/:id/stop`：queued/paused 直接取消，running 登记取消请求，终态返回 409；请求体要求 `confirm: true` |
 | FR-006 | `POST /executor/pause` 与 `POST /executor/resume` 持久化调度开关；暂停时不再领取新的 queued 任务 |
 | FR-007 | `GET /settings` 返回可编辑配置投影；`POST /settings` 校验并原子写回，返回 `restartRequired: true` |
 | FR-008 | CLI 新增 `run`、`stop`、`merge`、`rewind`、`settings`；`status`、`logs` 支持 `--json`；管理命令通过本地管理 API 执行 |

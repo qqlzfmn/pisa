@@ -280,8 +280,8 @@ PISA_WEB_TOKEN=<自定义 token> bun run web
 ```bash
 curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/state
 curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/tickets/t_20261128_ab12cd
-curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/tickets/t_20261128_ab12cd/retry
-curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/tickets/t_20261128_ab12cd/stop
+curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" -d '{"confirm":true}' http://127.0.0.1:8787/tickets/t_20261128_ab12cd/retry
+curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" -d '{"confirm":true}' http://127.0.0.1:8787/tickets/t_20261128_ab12cd/stop
 curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/executor/pause
 curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/executor/resume
 curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/settings
@@ -294,12 +294,13 @@ curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" -d '{"confirm":true,"id":"t_x
 
 - `ticket` 就是 pisa 的任务；`/state` 与 `pisa status --json` 同一份投影，额外给出 `executor.paused`
 - `retry` 只对 `paused` 任务生效；`stop` 对 queued/paused 直接取消、running 登记取消请求；终态返回 409
+- `/api/tasks/:id/<动作>` 与 `/tickets/:id/<动作>` 共用同一张动作表：`cancel` 与 `stop` 同义，`retry`、`merge`、`rewind`、`priority`、`requeue`、`start` 两处行为一致；所有动作都要求 `confirm: true`（`rewind` 的 GET 预览除外），未知动作返回 405 与 `actions` 允许列表
 - `executor/pause` 只停止领取新任务，执行中的任务照常收尾；状态落库，重启后仍生效
 - `/settings`（等价 `/api/config`）返回配置中心同一份投影；保存要求 `confirm: true`，补丁可按段提交（省略的段保持原值），成功返回 `restartRequired`、`backup` 与重启命令
 - `POST /restart`（等价 `/api/restart`）要求 `confirm: true`；看护模式（`PISA_SUPERVISED=1`）下退出 75 由看护拉起，否则 409
 - `GET /api/service` 返回 Web/守护进程/执行器状态与启动/停止/重启命令；`POST /api/service/stop` 只接受本机 Host、要求 `confirm: true`，响应后退出 0；`POST /api/service/start` 仅在守护进程心跳失效且看护模式可用时退出 75
 - `POST /api/queue` 要求 `confirm: true`：`zone=running` 把排队任务置顶并补槽位，`zone=queued` 把运行中任务先停止再保留分支/工作副本/会话回队，或按 `before` 重排排队顺序
-- `POST /api/tasks/:id/priority`（`high|normal|low`）、`POST /api/tasks/:id/requeue`、`POST /api/tasks/:id/start`；管理 API 的 `/tickets/:id/...` 同义
+- `POST /api/tasks/:id/priority`（`high|normal|low`）、`POST /api/tasks/:id/requeue`、`POST /api/tasks/:id/start`；管理 API 的 `/tickets/:id/...` 同义，确认策略与响应字段完全相同（见 036）
 - `GET /api/history` 支持 `status`（逗号分隔）、`repo`、`from`、`to`、`q`、`page`、`pageSize`，返回 `items`、`total`、`counts` 与 `summary`（成功率/P50/P95/样本）
 - `GET/POST /api/repos` 与 `DELETE /api/repos/:alias`：新增校验别名唯一、路径是 git 仓库、remote 可达；移除只改配置与白名单，不删除文件
 - `GET /api/improve`、`POST /api/improve/start|pause|stop|direction`：循环状态、方向与间隔，写操作要求 `confirm: true`

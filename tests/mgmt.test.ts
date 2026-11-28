@@ -185,33 +185,44 @@ describe("管理 API", () => {
     mkdirSync(join(stateDir, "worktrees", "t_retry"), { recursive: true });
     seedTask(store, { id: "t_retry", mode: "review", status: "paused", sessionId: "s1" });
 
-    const res = await post("/tickets/t_retry/retry");
+    const res = await post("/tickets/t_retry/retry", { confirm: true });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { ok: boolean; status: string; message: string };
     expect(body.ok).toBe(true);
     expect(body.status).toBe("running");
     expect(["running", "succeeded"]).toContain(store.get("t_retry")!.status);
 
-    const again = await post("/tickets/t_retry/retry");
+    const again = await post("/tickets/t_retry/retry", { confirm: true });
     expect(again.status).toBe(409);
-    expect((await post("/tickets/t_missing/retry")).status).toBe(404);
+    expect((await post("/tickets/t_missing/retry", { confirm: true })).status).toBe(404);
 
     seedTask(store, { id: "t_no_wt", status: "paused", sessionId: "s2" });
-    const noWorktree = await post("/tickets/t_no_wt/retry");
+    const noWorktree = await post("/tickets/t_no_wt/retry", { confirm: true });
     expect(noWorktree.status).toBe(409);
     expect(((await noWorktree.json()) as { message: string }).message).toContain("工作副本");
   });
 
   test("停止排队任务，终态任务返回冲突", async () => {
     seedTask(store, { id: "t_stop" });
-    const res = await post("/tickets/t_stop/stop");
+    const res = await post("/tickets/t_stop/stop", { confirm: true });
     expect(res.status).toBe(200);
     expect(((await res.json()) as { status: string }).status).toBe("cancelled");
     expect(store.get("t_stop")!.status).toBe("cancelled");
 
     seedTask(store, { id: "t_done", status: "succeeded" });
-    expect((await post("/tickets/t_done/stop")).status).toBe(409);
-    expect((await post("/tickets/t_missing/stop")).status).toBe(404);
+    expect((await post("/tickets/t_done/stop", { confirm: true })).status).toBe(409);
+    expect((await post("/tickets/t_missing/stop", { confirm: true })).status).toBe(404);
+  });
+
+  test("单任务动作与 Web 同一套确认策略", async () => {
+    // 管理 API 与 /api/tasks 是同一条链路：retry/stop/merge/rewind 都要求 confirm
+    seedTask(store, { id: "t_gate" });
+    for (const action of ["retry", "stop", "merge", "rewind"]) {
+      const res = await post(`/tickets/t_gate/${action}`);
+      expect(res.status).toBe(400);
+    }
+    expect(store.get("t_gate")!.status).toBe("queued");
+    expect((await post("/tickets/t_gate/stop", { confirm: true })).status).toBe(200);
   });
 
   test("settings 读取与保存走同一鉴权", async () => {

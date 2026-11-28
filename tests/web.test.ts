@@ -545,10 +545,10 @@ describe("web 控制台", () => {
       expect(store.get("t_other_user")!.status).toBe("cancelled");
     });
 
-    test("任务不存在返回冲突", async () => {
+    test("任务不存在返回 404", async () => {
       const res = await post("/api/tasks/t_missing/cancel", { confirm: true });
       const body = (await res.json()) as ActionResponse;
-      expect(res.status).toBe(409);
+      expect(res.status).toBe(404);
       expect(body.ok).toBe(false);
       expect(body.message).toContain("找不到任务");
     });
@@ -1016,6 +1016,105 @@ describe("web 控制台", () => {
       const res = await call("/api/tasks/t_rew_running/rewind", { headers: auth });
       expect(res.status).toBe(409);
       expect(((await res.json()) as RewindPreviewResponse).error).toContain("还没结束");
+    });
+  });
+
+  describe("任务动作：两个前缀同一张表", () => {
+    interface Probe {
+      status: number;
+      keys: string[];
+    }
+
+    async function probe(prefix: string, action: string, id: string, method: "GET" | "POST", body: unknown): Promise<Probe> {
+      const res =
+        method === "GET" ? await call(`${prefix}/${id}/${action}`, { headers: auth }) : await post(`${prefix}/${id}/${action}`, body);
+      const payload = (await res.json()) as Record<string, unknown>;
+      return { status: res.status, keys: Object.keys(payload).sort() };
+    }
+
+    const cases: Array<{
+      action: string;
+      status: number;
+      method: "GET" | "POST";
+      body: unknown;
+      seed: (id: string) => Partial<Task> & { id: string };
+    }> = [
+      { action: "cancel", status: 200, method: "POST", body: { confirm: true }, seed: (id) => ({ id, status: "queued" }) },
+      { action: "stop", status: 200, method: "POST", body: { confirm: true }, seed: (id) => ({ id, status: "queued" }) },
+      {
+        action: "retry",
+        status: 409,
+        method: "POST",
+        body: { confirm: true },
+        seed: (id) => ({ id, status: "succeeded", endedAt: 1000 }),
+      },
+      { action: "merge", status: 409, method: "POST", body: { confirm: true }, seed: (id) => ({ id, status: "queued" }) },
+      {
+        action: "rewind",
+        status: 200,
+        method: "GET",
+        body: undefined,
+        seed: (id) => ({ id, status: "succeeded", endedAt: 1000 }),
+      },
+      {
+        action: "rewind",
+        status: 400,
+        method: "POST",
+        body: {},
+        seed: (id) => ({ id, status: "succeeded", endedAt: 1000 }),
+      },
+      {
+        action: "priority",
+        status: 200,
+        method: "POST",
+        body: { confirm: true, priority: "high" },
+        seed: (id) => ({ id, status: "queued" }),
+      },
+      { action: "requeue", status: 200, method: "POST", body: { confirm: true }, seed: (id) => ({ id, status: "paused" }) },
+      {
+        action: "start",
+        status: 409,
+        method: "POST",
+        body: { confirm: true },
+        seed: (id) => ({ id, status: "succeeded", endedAt: 1000 }),
+      },
+    ];
+
+    for (const item of cases) {
+      test(`${item.method} ${item.action} → ${item.status}：两个前缀同码同字段`, async () => {
+        const suffix = item.method.toLowerCase();
+        const apiId = `t_api_${item.action}_${suffix}`;
+        const ticketId = `t_ticket_${item.action}_${suffix}`;
+        seedTask(item.seed(apiId));
+        seedTask(item.seed(ticketId));
+
+        const api = await probe("/api/tasks", item.action, apiId, item.method, item.body);
+        const ticket = await probe("/tickets", item.action, ticketId, item.method, item.body);
+        expect(api.status).toBe(item.status);
+        expect(ticket.status).toBe(item.status);
+        expect(ticket.keys).toEqual(api.keys);
+      });
+    }
+
+    test("未知动作 405、给出允许列表且不动任务", async () => {
+      seedTask({ id: "t_unknown", status: "queued" });
+      for (const prefix of ["/api/tasks", "/tickets"]) {
+        const res = await post(`${prefix}/t_unknown/bogus`, { confirm: true });
+        expect(res.status).toBe(405);
+        const body = (await res.json()) as { ok: boolean; actions: string[] };
+        expect(body.ok).toBe(false);
+        expect([...body.actions].sort()).toEqual(["cancel", "merge", "priority", "requeue", "retry", "rewind", "start", "stop"]);
+        expect(store.get("t_unknown")!.status).toBe("queued");
+      }
+    });
+
+    test("缺少 confirm 时两个前缀都 400", async () => {
+      for (const prefix of ["/api/tasks", "/tickets"]) {
+        seedTask({ id: `t_no_confirm_${prefix.split("/")[1]}`, status: "queued" });
+        const id = `t_no_confirm_${prefix.split("/")[1]}`;
+        expect((await post(`${prefix}/${id}/stop`, {})).status).toBe(400);
+        expect(store.get(id)!.status).toBe("queued");
+      }
     });
   });
 });

@@ -110,6 +110,11 @@ function textField(body: Record<string, unknown>, key: string): string | undefin
   return typeof value === "string" ? value : undefined;
 }
 
+/** 任务动作的写请求：服务端对两个前缀用同一张表，缺 confirm 一律 400 */
+function confirmed(): RequestInit {
+  return { method: "POST", body: JSON.stringify({ confirm: true }) };
+}
+
 function boolField(body: Record<string, unknown>, key: string): boolean {
   return body[key] === true;
 }
@@ -508,7 +513,7 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
         const id = args.positional[1];
         if (!id) throw new UsageError(`用法：pisa ${command} <任务号> [--json]`);
         const action = command === "run" ? "retry" : "stop";
-        const body = await mgmtCall(cfg, `/tickets/${encodeURIComponent(id)}/${action}`, { method: "POST" });
+        const body = await mgmtCall(cfg, `/tickets/${encodeURIComponent(id)}/${action}`, confirmed());
         if (args.flags.get("json")) json(io, body);
         else io.out(textField(body, "message") ?? `${command === "run" ? "已重试" : "已停止"}：${id}`);
         return MGMT_EXIT.ok;
@@ -517,7 +522,7 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
       case "merge": {
         const id = args.positional[1];
         if (!id) throw new UsageError("用法：pisa merge <任务号> [--json]");
-        const body = await mgmtCall(cfg, `/tickets/${encodeURIComponent(id)}/merge`, { method: "POST" });
+        const body = await mgmtCall(cfg, `/tickets/${encodeURIComponent(id)}/merge`, confirmed());
         if (args.flags.get("json")) json(io, body);
         else io.out(textField(body, "message") ?? `已合并：${id}`);
         return body.restartRequired === true ? MGMT_EXIT.restart : MGMT_EXIT.ok;
@@ -527,11 +532,7 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
         const id = args.positional[1];
         if (!id) throw new UsageError("用法：pisa rewind <任务号> [--yes] [--json]");
         const yes = Boolean(args.flags.get("yes"));
-        const body = await mgmtCall(
-          cfg,
-          `/tickets/${encodeURIComponent(id)}/rewind`,
-          yes ? { method: "POST" } : {},
-        );
+        const body = await mgmtCall(cfg, `/tickets/${encodeURIComponent(id)}/rewind`, yes ? confirmed() : {});
         if (args.flags.get("json")) json(io, body);
         else io.out(yes ? (textField(body, "message") ?? `已撤销：${id}`) : (textField(body, "text") ?? "(没有可显示的预览)"));
         return MGMT_EXIT.ok;
