@@ -18,14 +18,14 @@
 | 续跑绑定 | `IncomingMessage` 增加可选 `continueFrom`（父任务号）与 `replyPr`（回帖目标）；Router 复用 `continue` 的分支/上下文构造 | 不另开任务创建路径；`continue` 命令路径与 PR 评论路径共用同一段父任务校验与上下文格式（FR-006） |
 | 权限 | PR 评论以配置的 `userId` 投递，因此不走「只有原请求者可以续跑」；IM 的 `continue` 仍保留该校验 | 评论作者是 GitHub 身份，与 IM 白名单无对应关系（spec 非目标） |
 | 工作线去重 | `Store.activeTaskByPr(pr, repo)` 按 `reply_pr` 与未结束状态取最新一条；Watcher 优先用它作为 `continueFrom`；Router 续跑段落对「PR 评论 + 父任务未结束」不建任务，先 `claimEvent` 再回提示，重复投递静默 | 同一 PR 上另开任务会从 base 开新分支、完成后多出一个 PR；改成复用分支又会撞 `runTask` 的「分支已占用」。守卫只作用于 PR 评论路径：只有它复用父任务分支，IM 的 `continue` 自建分支，保持原行为（FR-016） |
-| 回帖 | `Task.replyPr` 落库（tasks 表新增 `reply_pr INTEGER`，含轻量迁移）；`runTask` 在写 `succeeded` 后调用 `postComment`，正文由 `formatReply(summary)` 生成（截 3000 字） | 回帖是任务收尾动作，放在状态写入之后；失败只 `TaskLogger.write`，不改状态（FR-008/FR-009） |
+| 回帖 | `Task.replyPr` 落库（tasks 表新增 `reply_pr INTEGER`，含轻量迁移）；回帖由 outbox 的 comment effect 调 `postReplyOnce`（唯一出口，内部才用 `postComment` / `postIssueComment`），正文由 `formatReply(summary)` 生成（截 3000 字） | 回帖是任务收尾动作，放在状态写入之后；失败只 `TaskLogger.write`，不改状态（FR-008/FR-009） |
 | 回帖幂等 | `replyMarker(taskId, purpose)` 生成隐藏注释，`postReplyOnce` 先查讨论串（`repos/<repo>/issues/<n>/comments`，`--jq '.[]'` 逐行取正文）再发；已有标记返回 `skipped`，检查失败返回错误且不发 | 幂等键用任务号：任务收尾只会发生一次，重跑复用同一号；检查失败时漏发可重跑补救，重复发不可撤销（FR-014/FR-015） |
 | 装配 | `index.ts` 创建 watcher，`enqueue = (m) => router.handle(m)`；shutdown 里 `watcher.stop()` | 与 `Proactive` 的装配方式一致（FR-011） |
 
 ## 2. 影响面
 
 - `src/config.ts`：`Config.github` 可选段
-- `src/github.ts`（新）：`Runner`、`listComments`、`postComment`、`postReplyOnce`、`replyMarker`、`prNumberFromIssueUrl`、`formatReply`
+- `src/github.ts`（新）：`Runner`、`listComments`、`postReplyOnce`、`replyMarker`、`prNumberFromIssueUrl`、`formatReply`；`postComment` / `postIssueComment` 不导出，只由 `postReplyOnce` 调用
 - `src/github-watcher.ts`（新）：`GithubWatcher`
 - `src/types.ts`：`IncomingMessage.continueFrom` / `replyPr`，`Task.replyPr`
 - `src/store.ts`：`reply_pr` 列与迁移、`taskByPr`
@@ -46,5 +46,5 @@
 ## 4. 风险
 
 - `gh api --paginate --jq` 的行为依赖 gh 版本；解析失败会记为错误并保留原输出，不会误建任务
-- `postComment` 是同步子进程调用，阻塞事件循环数十到数百毫秒；单任务收尾时发生，可接受
+- `gh` 回帖是同步子进程调用，阻塞事件循环数十到数百毫秒；单任务收尾时发生，可接受
 - 评论作者不做鉴权：能评论仓库的人都能触发任务，前提是仓库权限本身已受限（spec 非目标）

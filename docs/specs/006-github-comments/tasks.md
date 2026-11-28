@@ -2,8 +2,8 @@
 
 - [x] T1 `Config.github` 可选段与示例配置 (FR-001)
       验证: `tsc --noEmit`；`pisa.config.example.json` 含 github 段
-- [x] T2 `src/github.ts`：`prNumberFromIssueUrl` / `listComments` / `postComment` / `formatReply`，`Runner` 可注入，错误走结果对象 (FR-002/FR-004/FR-008)
-      验证: `bun test tests/github-comments.test.ts`（`prNumberFromIssueUrl`、`listComments / postComment`、`formatReply` 三组）
+- [x] T2 `src/github.ts`：`prNumberFromIssueUrl` / `listComments` / `postReplyOnce` / `formatReply`，`Runner` 可注入，错误走结果对象 (FR-002/FR-004/FR-008)
+      验证: `bun test tests/github-comments.test.ts`（`prNumberFromIssueUrl`、`listComments`、`postReplyOnce`、`formatReply` 四组）
 - [x] T3 `Task.replyPr` + `reply_pr` 列与轻量迁移 + `taskByPr` (FR-006/FR-008)
       验证: `bun test tests/github-comments.test.ts`（去重/续跑用例建库即走迁移）
 - [x] T4 Router：`continueFrom` / `replyPr` 入参，复用 continue 的分支与上下文构造 (FR-006/FR-007)

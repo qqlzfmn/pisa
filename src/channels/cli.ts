@@ -5,7 +5,6 @@ type Handler = (m: IncomingMessage) => Promise<void> | void;
 /** 本地通道：stdin 一行一条消息，stdout 打回执 */
 export class CliChannel implements ChannelAdapter {
   name = "cli";
-  private stopped = false;
 
   constructor(private userId = process.env.USER ?? "local") {}
 
@@ -40,7 +39,6 @@ export class CliChannel implements ChannelAdapter {
     process.stdout.write(text + "\n");
   }
 
-  async stop(): Promise<void> {
-    this.stopped = true;
-  }
+  /** stdin 随进程退出而关闭，没有需要释放的资源 */
+  async stop(): Promise<void> {}
 }
