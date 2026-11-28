@@ -79,6 +79,89 @@ export function isSensitivePath(path: string): boolean {
   );
 }
 
+/**
+ * 凭据特征：私钥块、云与聊天平台的 token、JWT。只看本次新增行，
+ * 历史里的样例文本不参与判定；改名或内联进普通文件都能命中。
+ */
+const CREDENTIAL_PATTERNS: RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/,
+  /\bsk-[A-Za-z0-9]{20,}/,
+  /\bsk-(?:proj|ant)-[A-Za-z0-9_-]{20,}/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
+];
+
+export function hasCredential(line: string): boolean {
+  return CREDENTIAL_PATTERNS.some((re) => re.test(line));
+}
+
+/** diff 的 `+++ ` 行：默认输出带引号与八进制转义，先还原成真实路径 */
+function diffPath(raw: string): string {
+  if (!raw.startsWith('"')) return raw.replace(/^b\//, "");
+  const bytes: number[] = [];
+  for (let i = 1; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch === '"') break;
+    if (ch !== "\\") {
+      bytes.push(...Buffer.from(ch, "utf8"));
+      continue;
+    }
+    const esc = raw[++i] ?? "";
+    if (esc === "t") bytes.push(9);
+    else if (esc === "n") bytes.push(10);
+    else if (esc === "r") bytes.push(13);
+    else if (esc === '"') bytes.push(34);
+    else if (esc === "\\") bytes.push(92);
+    else if (esc >= "0" && esc <= "7") {
+      bytes.push(parseInt(raw.slice(i, i + 3), 8));
+      i += 2;
+    } else bytes.push(...Buffer.from(esc, "utf8"));
+  }
+  return Buffer.from(bytes).toString("utf8").replace(/^b\//, "");
+}
+
+/** 索引新增行命中凭据特征的文件；`-U0` 只看新增行，二进制文件读不到内容即跳过 */
+function contentBlocked(workdir: string, staged: string[], timeoutMs?: number): Set<string> | null {
+  if (staged.length === 0) return new Set();
+  const diff = sh(
+    ["git", "-C", workdir, "diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-textconv"],
+    undefined,
+    { timeoutMs },
+  );
+  if (diff.code !== 0) return null;
+  const blocked = new Set<string>();
+  let file: string | null = null;
+  let minus = false;
+  let plus = false;
+  for (const line of diff.out.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      file = null;
+      minus = true;
+      plus = false;
+      continue;
+    }
+    if (minus && line.startsWith("--- ")) {
+      minus = false;
+      plus = true;
+      continue;
+    }
+    if (plus && line.startsWith("+++ ")) {
+      plus = false;
+      const raw = line.slice(4);
+      file = raw === "/dev/null" ? null : diffPath(raw);
+      continue;
+    }
+    if (line.startsWith("+") && file && hasCredential(line)) {
+      blocked.add(file);
+      file = null;
+    }
+  }
+  return blocked;
+}
+
 /** 索引里的全部路径：`git add -A` 之后按文件展开，未跟踪目录不会折叠成一条 */
 function stagedFiles(workdir: string, timeoutMs?: number): string[] | null {
   const p = Bun.spawnSync(["git", "-C", workdir, "diff", "--cached", "--name-only", "-z"], {
@@ -125,7 +208,9 @@ export function commitAll(
 
   const staged = stagedFiles(workdir, timeoutMs);
   if (!staged) return { code: -1, out: "", err: "读取索引失败", timedOut: false, files: [], blocked: [] };
-  const blocked = staged.filter(isSensitivePath);
+  const flagged = contentBlocked(workdir, staged, timeoutMs);
+  if (!flagged) return { code: -1, out: "", err: "读取暂存内容失败", timedOut: false, files: [], blocked: [] };
+  const blocked = staged.filter((path) => isSensitivePath(path) || flagged.has(path));
   if (blocked.length > 0) {
     // 按 pathspec 分拣而不是信任 .gitignore：agent 可以改 .gitignore 把敏感文件放进索引
     const reset = sh(
@@ -135,7 +220,8 @@ export function commitAll(
     );
     if (reset.code !== 0) return { ...reset, files: [], blocked };
   }
-  const files = staged.filter((path) => !isSensitivePath(path));
+  const blockedSet = new Set(blocked);
+  const files = staged.filter((path) => !blockedSet.has(path));
   // 全被拦下时不产生空提交
   if (files.length === 0) return { code: 0, out: "", err: "", timedOut: false, files, blocked };
 
