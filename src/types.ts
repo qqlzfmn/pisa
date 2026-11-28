@@ -62,6 +62,12 @@ export interface IncomingMessage {
 /** work：改代码并交付；review：只读评审，不建分支、不交付 */
 export type TaskMode = "work" | "review";
 
+/**
+ * 任务通道：human 是人类追问（continue / resume / PR 评论续跑），
+ * 并发满时可占用额外保留槽位；normal 是新派活，只能使用普通槽位。
+ */
+export type TaskPriority = "normal" | "human";
+
 /** 派活时的准入凭据：来源、真实发起人、当时怎么判的；策略改版不影响已创建的任务 */
 export interface TaskMandate {
   source: string;
@@ -98,6 +104,8 @@ export interface Task {
   replyRepo: string | null;
   /** 任务类型：review 只读评审，不建分支、不交付；缺省按 work 处理 */
   mode?: TaskMode;
+  /** 任务通道；缺省按 normal 处理 */
+  priority?: TaskPriority;
   /** 派活时的准入判定；旧任务没有这条记录 */
   mandate?: TaskMandate | null;
   /** 派活时的策略版本；恢复前与当前版本比对后重校验 */

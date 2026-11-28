@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { prNumberFromIssueUrl } from "./github";
 import { makeTrigger, type Trigger, type TriggerRecord } from "./trigger";
-import type { Effect, EffectKind, Task, TaskStatus } from "./types";
+import type { Effect, EffectKind, Task, TaskPriority, TaskStatus } from "./types";
 import { canTransition } from "./types";
 
 /** 终态状态集合：看板「最近完成」与保留策略共用 */
@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   reply_issue      INTEGER,
   reply_repo       TEXT,
   mode             TEXT NOT NULL DEFAULT 'work',
+  priority         TEXT NOT NULL DEFAULT 'normal',
   mandate          TEXT,
   policy_version   TEXT,
   summary          TEXT,
@@ -165,6 +166,7 @@ interface Row {
   reply_issue: number | null;
   reply_repo: string | null;
   mode: string | null;
+  priority: string | null;
   mandate: string | null;
   policy_version: string | null;
   summary: string | null;
@@ -242,6 +244,7 @@ function toTask(r: Row): Task {
     replyIssue: r.reply_issue,
     replyRepo: r.reply_repo,
     mode: r.mode === "review" ? "review" : "work",
+    priority: r.priority === "human" ? "human" : "normal",
     mandate: parseMandate(r.mandate),
     policyVersion: r.policy_version,
     summary: r.summary,
@@ -288,6 +291,9 @@ export class Store {
     }
     if (!cols.some((c) => c.name === "mode")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'work'");
+    }
+    if (!cols.some((c) => c.name === "priority")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'");
     }
     if (!cols.some((c) => c.name === "mandate")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN mandate TEXT");
@@ -582,8 +588,8 @@ export class Store {
 
   insertTask(t: Task): void {
     this.db.run(
-      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, mandate, policy_version)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tasks (id, source, channel, chat_id, requester, repo, prompt, status, branch, pr_url, created_at, base_ref, context, reply_pr, reply_issue, reply_repo, mode, priority, mandate, policy_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         t.id,
         t.source,
@@ -602,6 +608,7 @@ export class Store {
         t.replyIssue,
         t.replyRepo,
         t.mode ?? "work",
+        t.priority ?? "normal",
         t.mandate ? JSON.stringify(t.mandate) : null,
         t.policyVersion ?? null,
       ],
@@ -655,8 +662,13 @@ export class Store {
     return rows.map(toTask).find((t) => !repo || t.replyRepo === repo) ?? null;
   }
 
-  nextQueued(): Task | null {
-    const row = this.db.query("SELECT * FROM tasks WHERE status = 'queued' ORDER BY created_at LIMIT 1").get() as Row | null;
+  /** 取排队任务；给 priority 时只看该通道，队列本身按创建时间先进先出 */
+  nextQueued(priority?: TaskPriority): Task | null {
+    const row = priority
+      ? (this.db
+          .query("SELECT * FROM tasks WHERE status = 'queued' AND priority = ? ORDER BY created_at LIMIT 1")
+          .get(priority) as Row | null)
+      : (this.db.query("SELECT * FROM tasks WHERE status = 'queued' ORDER BY created_at LIMIT 1").get() as Row | null);
     return row ? toTask(row) : null;
   }
 
@@ -677,6 +689,7 @@ export class Store {
       replyPr: "reply_pr",
       replyIssue: "reply_issue",
       replyRepo: "reply_repo",
+      priority: "priority",
       summary: "summary",
       error: "error",
       startedAt: "started_at",

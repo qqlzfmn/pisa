@@ -57,11 +57,12 @@ const TOKEN = "abc123";
 interface BoardResponse {
   ok: boolean;
   daemon: { alive: boolean; ageMs: number | null };
+  slots: { concurrency: number; humanReserve: number; capacity: number; used: number; normalUsed: number; humanUsed: number; free: number };
   counts: Record<string, number>;
   repos: string[];
   repo: string | null;
   running: Array<{ id: string; prompt: string; statusLabel: string; stage: string; stageLabel: string }>;
-  queued: Array<{ id: string; prompt: string; stage: string }>;
+  queued: Array<{ id: string; prompt: string; stage: string; queueReason: string }>;
   finished: Array<{ id: string; statusLabel: string; stage: string }>;
 }
 
@@ -283,6 +284,16 @@ describe("web 控制台", () => {
       expect(body.daemon.alive).toBe(true);
       expect(body.counts.running).toBe(1);
       expect(body.counts.queued).toBe(2);
+      expect(body.slots).toEqual({
+        concurrency: 1,
+        humanReserve: 1,
+        capacity: 2,
+        normalUsed: 1,
+        humanUsed: 0,
+        used: 1,
+        free: 1,
+      });
+      expect(body.queued.every((t) => t.queueReason === "等待普通槽位（普通 1/1 已用，人工保留 1 个）")).toBe(true);
       expect(body.running.map((t) => t.id)).toEqual(["t_run"]);
       expect(body.running[0]!.statusLabel).toBe("运行中");
       expect(body.running[0]!.stage).toBe("working");

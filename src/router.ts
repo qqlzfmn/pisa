@@ -11,7 +11,7 @@ import {
   splitRepoAlias,
   taskGuard,
 } from "./config";
-import type { ChannelAdapter, IncomingMessage, Task, WorkerResult } from "./types";
+import type { ChannelAdapter, IncomingMessage, Task, TaskPriority, WorkerResult } from "./types";
 import type { EffectRow, Store } from "./store";
 import { workerEnv, type WorkerRunner } from "./worker";
 import type { Deliverer } from "./deliver";
@@ -53,6 +53,7 @@ import { newTaskId } from "./ids";
 import { makeTrigger, threadKeyOf } from "./trigger";
 import { continuationContext } from "./task-context";
 import { formatStatusBoard } from "./status";
+import { canLaunch, slotState, type SlotState } from "./slots";
 import { decide, formatPolicy, resolvePolicy, type Policy } from "./policy";
 
 export { formatDuration } from "./status";
@@ -80,8 +81,14 @@ interface PendingTask {
   at: number;
 }
 
+/** 执行中的任务：槽位按任务通道显式计数，promise 用于关停时等待收尾 */
+interface ActiveRun {
+  task: Task;
+  done: Promise<void>;
+}
+
 export class Router {
-  private active = new Map<string, Promise<void>>();
+  private active = new Map<string, ActiveRun>();
   /** 关停中：不再调度新任务；执行中的任务完成后保持 running，交由下次启动的 recoverInterrupted 分流 */
   private stopping = false;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -169,7 +176,7 @@ export class Router {
     this.timer = null;
     const cap = Promise.withResolvers<void>();
     const capTimer = setTimeout(cap.resolve, timeoutMs);
-    await Promise.race([Promise.all([...this.active.values()]), cap.promise]);
+    await Promise.race([Promise.all([...this.active.values()].map((r) => r.done)), cap.promise]);
     clearTimeout(capTimer);
   }
 
@@ -223,20 +230,37 @@ export class Router {
     return n;
   }
 
-  /** 立即执行一个已进入 running 的任务；不等待完成 */
-  private launch(task: Task): void {
-    const p = this.runTask(task)
-      .catch(() => {})
-      .finally(() => this.active.delete(task.id));
-    this.active.set(task.id, p);
+  /** 当前槽位视图：按任务通道显式计数，fill 与状态看板共用 */
+  slots(): SlotState {
+    return slotState(Math.max(1, this.deps.cfg.worker.concurrency ?? 1), [...this.active.values()].map((r) => r.task));
   }
 
-  /** 按并发上限补位；不等待任务完成 */
+  /** 立即执行一个已进入 running 的任务；不等待完成 */
+  private launch(task: Task): void {
+    const done = this.runTask(task)
+      .catch(() => {})
+      .finally(() => this.active.delete(task.id));
+    this.active.set(task.id, { task, done });
+  }
+
+  /**
+   * 两个通道各取队首：普通任务只能用到普通上限，人类追问可用保留槽位。
+   * 两边都能进时按创建时间取早的，保持整体先进先出；普通任务永远不能插队到保留槽位。
+   */
+  private nextLaunchable(slots: SlotState): Task | null {
+    const normal = canLaunch(slots, "normal") ? this.deps.store.nextQueued("normal") : null;
+    const human = canLaunch(slots, "human") ? this.deps.store.nextQueued("human") : null;
+    if (normal && human) return normal.createdAt <= human.createdAt ? normal : human;
+    return normal ?? human;
+  }
+
+  /** 按槽位补空缺；不等待任务完成 */
   private async fill(): Promise<void> {
     if (this.stopping) return;
-    const limit = Math.max(1, this.deps.cfg.worker.concurrency ?? 1);
-    while (this.active.size < limit) {
-      const task = this.deps.store.nextQueued();
+    while (true) {
+      const slots = this.slots();
+      if (slots.free <= 0) break;
+      const task = this.nextLaunchable(slots);
       if (!task) break;
       // 评审任务不建分支：branch 保持 null，执行路径也不会碰 git
       const branch = task.branch ?? (task.mode === "review" ? null : `pisa/${task.id}`);
@@ -431,7 +455,7 @@ export class Router {
     }
 
     if (cmd.kind === "status") {
-      await this.reply(msg.chatId, formatStatusBoard(this.deps.store, this.now()));
+      await this.reply(msg.chatId, formatStatusBoard(this.deps.store, this.slots(), this.now()));
       return;
     }
 
@@ -443,12 +467,16 @@ export class Router {
     let prompt = cmd.body;
     let baseRef: string | null = null;
     let context: string | null = null;
+    /** 续跑是人类追问：并发满时可用保留槽位 */
+    let priority: TaskPriority = "normal";
     /** PR 评论续跑：直接落在父任务的分支与原 PR 上 */
     let branch: string | null = null;
     let prUrl: string | null = null;
 
     // 续跑：命令式 `/pisa continue <任务号> <新要求>`，或 PR 评论直接指定父任务
     if (cmd.kind === "continue" || msg.continueFrom) {
+      // 续跑属于人类追问：并发满时进入保留槽位，新派活不能占用
+      priority = "human";
       const words = cmd.kind === "continue" ? prompt.split(/\s+/) : [];
       const parentId = cmd.kind === "continue" ? (words[0] ?? "") : msg.continueFrom!;
       const parent = store.get(parentId);
@@ -560,6 +588,7 @@ export class Router {
       replyIssue: msg.replyIssue ?? null,
       replyRepo: msg.replyRepo ?? null,
       mode: msg.mode,
+      priority,
       mandate: admission.mandate,
       policyVersion: admission.policyVersion,
       summary: null,
@@ -1094,19 +1123,21 @@ export class Router {
       await this.reply(msg.chatId, `任务 ${id} 的工作副本已不存在，无法恢复。`);
       return;
     }
-    const limit = Math.max(1, cfg.worker.concurrency ?? 1);
-    if (this.active.size >= limit) {
-      await this.reply(msg.chatId, `当前并发已满（${limit}），稍后再恢复 ${id}。`);
+    // 恢复是人类追问：普通槽位已满时仍可进入保留槽位
+    const slots = this.slots();
+    if (!canLaunch(slots, "human")) {
+      await this.reply(msg.chatId, `当前槽位已满（${slots.used}/${slots.capacity}），稍后再恢复 ${id}。`);
       return;
     }
 
     const startedAt = this.now();
-    if (!store.transition(id, "running", { startedAt, error: null })) {
+    const running: Task = { ...task, status: "running", startedAt, priority: "human" };
+    if (!store.transition(id, "running", { startedAt, error: null, priority: "human" })) {
       await this.reply(msg.chatId, `恢复失败 · ${id}`);
       return;
     }
     await this.reply(msg.chatId, `恢复执行 · ${id}\n分支 ${task.branch ?? `pisa/${id}`}`, id);
-    this.launch({ ...task, status: "running", startedAt });
+    this.launch(running);
   }
 
   /** 取一个排队任务执行；返回是否真的执行了 */
@@ -1117,7 +1148,7 @@ export class Router {
       await this.fill();
       if (this.active.size === 0) break;
       started = true;
-      await Promise.all([...this.active.values()]);
+      await Promise.all([...this.active.values()].map((r) => r.done));
       if (!this.deps.store.nextQueued()) break;
     }
     return started;

@@ -64,6 +64,7 @@ interface TaskJson {
   prUrl: string | null;
   baseRef: string | null;
   context: string | null;
+  queueReason?: string;
   message?: string;
 }
 
@@ -247,6 +248,7 @@ describe("pisa continue", () => {
     expect(child.prUrl).toBe(parent.prUrl);
     expect(child.context).toContain(parent.id);
     expect(child.context).toContain("上一轮请求：种子任务");
+    expect(child.priority).toBe("human");
     store.close();
   });
 
@@ -266,22 +268,37 @@ describe("查询与操作", () => {
     expect(text.code).toBe(0);
     expect(text.out).toContain("排队（1）");
     expect(text.out).toContain("working/queued（等空闲槽位）");
+    expect(text.out).toContain("槽位：已用 0/2（普通 0/1 · 人工 0/1）");
     expect(text.out).toContain("最近 24h：无完成");
     expect(text.out).toContain("守护进程：未运行");
 
     const store = new Store(join(stateDir, "pisa.db"));
     store.beat();
     store.close();
-    const body = parse<{ daemon: { alive: boolean }; total: number; queued: TaskJson[]; last24h: WindowMetrics }>(
-      await cli(...base("status", "--json")),
-    );
+    const body = parse<{
+      daemon: { alive: boolean };
+      total: number;
+      slots: { concurrency: number; humanReserve: number; capacity: number; used: number; normalUsed: number; humanUsed: number; free: number };
+      queued: TaskJson[];
+      last24h: WindowMetrics;
+    }>(await cli(...base("status", "--json")));
     expect(body.daemon.alive).toBe(true);
+    expect(body.slots).toEqual({
+      concurrency: 1,
+      humanReserve: 1,
+      capacity: 2,
+      normalUsed: 0,
+      humanUsed: 0,
+      used: 0,
+      free: 2,
+    });
     expect(body.last24h).toEqual({ finished: 0, succeeded: 0, failed: 0, successRate: null, durationSamples: 0, p50Ms: null, p95Ms: null });
     expect(body.total).toBe(1);
     expect(body.queued[0]!.prompt).toBe("排队中");
     expect(body.queued[0]!.status).toBe("queued");
     expect(body.queued[0]!.stage).toBe("working/queued");
     expect(body.queued[0]!.stageLabel).toBe("等空闲槽位");
+    expect(body.queued[0]!.queueReason).toBe("排队中");
   });
 
   test("show 与 logs", async () => {

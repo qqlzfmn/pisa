@@ -6,6 +6,7 @@ import { DEFAULT_WEB, resolveConfigPath, type Config, type WebConfig } from "./c
 import type { Store } from "./store";
 import type { ChannelAdapter, DeliveryReceipt, IncomingMessage, Task } from "./types";
 import { daemonState, taskJson, type TaskJson } from "./status";
+import { queueReason, slotState } from "./slots";
 import { computeWindowMetrics, metricHistory, METRICS_WINDOW_MS } from "./metrics";
 import { readTail, redact, tailLines } from "./log";
 import { AuditLog, type AuditEntry } from "./audit";
@@ -332,15 +333,20 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         const repo = url.searchParams.get("repo") || undefined;
         const at = now();
         const daemon = daemonState(store, at);
+        const slots = slotState(Math.max(1, cfg.worker.concurrency ?? 1), store.runningTasks());
         return json(
           {
             ok: true,
             daemon,
+            slots,
             counts: store.countByStatus(),
             repos: cfg.repos.map((r) => r.alias),
             repo: repo ?? null,
             running: store.listTasks({ repo, status: "running", limit: 50 }).map((t) => boardTask(t, at)),
-            queued: store.listTasks({ repo, status: "queued", limit: 50 }).map((t) => boardTask(t, at)),
+            queued: store.listTasks({ repo, status: "queued", limit: 50 }).map((t) => ({
+              ...boardTask(t, at),
+              queueReason: queueReason(slots, t.priority ?? "normal"),
+            })),
             finished: store.recentFinished(20, repo).map((t) => boardTask(t, at)),
           },
           200,

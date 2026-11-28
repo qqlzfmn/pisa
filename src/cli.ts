@@ -5,12 +5,13 @@ import { randomUUID } from "node:crypto";
 import { loadConfig, repoByAlias, resolveConfigPath, type Config } from "./config";
 import { Store } from "./store";
 import { isGitRepo } from "./git";
-import type { Task, TaskStatus } from "./types";
+import type { Task, TaskPriority, TaskStatus } from "./types";
 import { newTaskId } from "./ids";
 import { makeTrigger } from "./trigger";
 import { continuationContext } from "./task-context";
 import { readTail, tailLines } from "./log";
 import { daemonState, formatDuration, formatStatusBoard, preview, statusSnapshot, taskJson } from "./status";
+import { queueReason, slotState } from "./slots";
 import { windowMetrics } from "./metrics";
 import { stageText } from "./stage";
 
@@ -123,9 +124,12 @@ function cliRequester(args: ParsedArgs): string {
   return flagString(args, "requester") ?? process.env.PISA_CLI_USER ?? process.env.USER ?? "local";
 }
 
-function newCliTask(init: Pick<Task, "id" | "requester" | "repo" | "prompt" | "baseRef" | "context" | "prUrl">): Task {
+function newCliTask(
+  init: Pick<Task, "id" | "requester" | "repo" | "prompt" | "baseRef" | "context" | "prUrl"> & { priority?: TaskPriority },
+): Task {
   return {
     ...init,
+    priority: init.priority ?? "normal",
     source: "cli",
     channel: "cli",
     chatId: "cli",
@@ -309,6 +313,7 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
           baseRef: parent.branch,
           context: continuationContext(parent),
           prUrl: parent.prUrl,
+          priority: "human",
         });
         const code = enqueue(io, store, args, task);
         return code === EXIT.ok && args.flags.get("wait") ? await waitTask(io, store, args, task.id) : code;
@@ -322,20 +327,25 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
 
       case "status": {
         const daemon = daemonState(store);
+        const slots = slotState(Math.max(1, cfg.worker.concurrency ?? 1), store.runningTasks());
         if (args.flags.get("json")) {
           const snapshot = statusSnapshot(store);
           json(io, {
             daemon,
+            slots,
             counts: snapshot.counts,
             total: snapshot.total,
             running: snapshot.running.map(taskJson),
-            queued: snapshot.queued.map(taskJson),
+            queued: snapshot.queued.map((t) => ({
+              ...taskJson(t),
+              queueReason: queueReason(slots, t.priority ?? "normal"),
+            })),
             finished: snapshot.finished.map(taskJson),
             last24h: windowMetrics(store),
           });
           return EXIT.ok;
         }
-        io.out(formatStatusBoard(store));
+        io.out(formatStatusBoard(store, slots));
         const beat = daemon.ageMs === null ? "无心跳记录" : `最后心跳 ${formatDuration(daemon.ageMs)} 前`;
         io.out(`守护进程：${daemon.alive ? "运行中" : "未运行"}（${beat}）`);
         return EXIT.ok;

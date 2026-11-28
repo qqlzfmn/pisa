@@ -1,7 +1,8 @@
-import type { Task, TaskStatus } from "./types";
+import type { Task, TaskPriority, TaskStatus } from "./types";
 import type { Store } from "./store";
 import { STAGE_LABEL, stageText, taskStage, type TaskStage } from "./stage";
 import { windowMetrics, type WindowMetrics } from "./metrics";
+import { formatSlots, queueReason, type SlotState } from "./slots";
 
 /** 毫秒 → 人类可读时长：不足 1 分钟给秒，不足 1 小时给 XmYs，其余 XhYm */
 export function formatDuration(ms: number): string {
@@ -26,6 +27,8 @@ export interface TaskJson {
   /** 派生阶段：在等谁、需要什么；不写库 */
   stage: TaskStage;
   stageLabel: string;
+  /** 任务通道：human 为人类追问 */
+  priority: TaskPriority;
   repo: string;
   branch: string | null;
   prUrl: string | null;
@@ -51,6 +54,7 @@ export function taskJson(t: Task, now = Date.now()): TaskJson {
     status: t.status,
     stage,
     stageLabel: STAGE_LABEL[stage],
+    priority: t.priority ?? "normal",
     repo: t.repo,
     branch: t.branch,
     prUrl: t.prUrl,
@@ -85,20 +89,24 @@ export function statusSnapshot(store: Store): StatusSnapshot {
   };
 }
 
-/** 任务看板：运行中 / 排队 / 最近完成，末尾汇总 */
-export function formatStatusBoard(store: Store, now = Date.now()): string {
+/** 任务看板：槽位 / 运行中 / 排队 / 最近完成，末尾汇总 */
+export function formatStatusBoard(store: Store, slots: SlotState, now = Date.now()): string {
   const { running, queued, finished, counts, total } = statusSnapshot(store);
 
-  const lines = ["运行中"];
+  const lines = [formatSlots(slots), "", "运行中"];
   if (running.length === 0) lines.push("(无)");
   for (const t of running) {
     const elapsed = formatDuration(now - (t.startedAt ?? t.createdAt));
-    lines.push(`${t.id} · ${stageText(t)} · ${t.repo} · 已运行 ${elapsed} · ${preview(t.prompt, 40)}`);
+    const lane = t.priority === "human" ? "人工通道 · " : "";
+    lines.push(`${t.id} · ${lane}${stageText(t)} · ${t.repo} · 已运行 ${elapsed} · ${preview(t.prompt, 40)}`);
   }
 
   lines.push("", `排队（${queued.length}）`);
   if (queued.length === 0) lines.push("(无)");
-  for (const t of queued.slice(0, 5)) lines.push(`${t.id} · ${stageText(t)} · ${t.repo} · ${preview(t.prompt, 40)}`);
+  for (const t of queued.slice(0, 5)) {
+    const reason = queueReason(slots, t.priority ?? "normal");
+    lines.push(`${t.id} · ${stageText(t)} · ${t.repo} · ${preview(t.prompt, 40)} · ${reason}`);
+  }
 
   lines.push("", "最近完成");
   if (finished.length === 0) lines.push("(无)");

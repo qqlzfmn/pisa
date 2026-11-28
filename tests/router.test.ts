@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/store";
 import { Router, formatDuration } from "../src/router";
+import { formatStatusBoard } from "../src/status";
 import { GitDeliverer } from "../src/deliver";
 import { parseCommand, taskGuard, type Config } from "../src/config";
 import type { ChannelAdapter, IncomingMessage, Task, WorkerResult } from "../src/types";
@@ -177,6 +178,23 @@ describe("Router", () => {
     };
     store.insertTask(task);
     return task;
+  }
+
+  /** 每次 Worker 开跑时按注册顺序放行一个等待者，避免用真实时间轮询 */
+  function startSignals() {
+    const waiters: Array<() => void> = [];
+    return {
+      /** 在触发动作前注册，确保早于调度 tick */
+      next: (): Promise<void> => {
+        const d = Promise.withResolvers<void>();
+        waiters.push(d.resolve);
+        return d.promise;
+      },
+      /** Worker 入口调用 */
+      mark: (): void => {
+        waiters.shift()?.();
+      },
+    };
   }
 
   describe("能力索引", () => {
@@ -482,6 +500,100 @@ describe("Router", () => {
 
     expect(spans.length).toBe(2);
     expect(spans[1]![0]).toBeGreaterThanOrEqual(spans[0]![1] - 5);
+  });
+
+  test("槽位全满：人类追问进保留槽位，新任务继续排队", async () => {
+    cfg.worker.concurrency = 1;
+    const gate = Promise.withResolvers<void>();
+    const signals = startSignals();
+    const blocked: WorkerRunner = {
+      async run(): Promise<WorkerResult> {
+        signals.mark();
+        await gate.promise;
+        return { ok: true, summary: "ok", exitCode: 0 };
+      },
+    };
+    const router = build(blocked);
+    const longStarted = signals.next();
+    router.start(10);
+    try {
+      await router.handle(msg("/pisa 长任务"));
+      await longStarted;
+
+      const nextStart = signals.next();
+      await router.handle(msg("/pisa 新任务"));
+      await router.handle(msg(`/pisa continue ${store.recentTasks().find((t) => t.prompt === "长任务")!.id} 追问一句`));
+      await nextStart;
+
+      const follow = store.recentTasks().find((t) => t.prompt === "追问一句")!;
+      const fresh = store.recentTasks().find((t) => t.prompt === "新任务")!;
+      expect(follow.priority).toBe("human");
+      expect(follow.status).toBe("running");
+      expect(fresh.priority).toBe("normal");
+      expect(fresh.status).toBe("queued");
+      expect(router.slots()).toMatchObject({
+        concurrency: 1,
+        capacity: 2,
+        used: 2,
+        normalUsed: 1,
+        humanUsed: 1,
+        free: 0,
+      });
+
+      // 槽位全满时 status 仍立即返回，不占 Worker 槽位
+      await router.handle(msg("/pisa status"));
+      const board = channel.sent.at(-1)!.text;
+      expect(board).toContain("槽位：已用 2/2（普通 1/1 · 人工 1/1）");
+      expect(board).toContain("等待普通槽位");
+
+      const text = formatStatusBoard(store, router.slots());
+      expect(text).toContain("槽位：已用 2/2（普通 1/1 · 人工 1/1）");
+      expect(text).toContain("等待普通槽位");
+      expect(text).toContain("人工通道");
+    } finally {
+      gate.resolve();
+      await router.stop(1000);
+    }
+  });
+
+  test("槽位全满：人类恢复中断任务也用保留槽位", async () => {
+    cfg.worker.concurrency = 1;
+    const gate = Promise.withResolvers<void>();
+    const signals = startSignals();
+    const blocked: WorkerRunner = {
+      async run(): Promise<WorkerResult> {
+        signals.mark();
+        await gate.promise;
+        return { ok: true, summary: "ok", exitCode: 0 };
+      },
+    };
+    const router = build(blocked);
+
+    await router.handle(msg("/pisa 中断任务"));
+    const paused = store.recentTasks().find((t) => t.prompt === "中断任务")!;
+    const pausedBranch = `pisa/${paused.id}`;
+    expect(store.claimQueued(paused.id, Date.now(), pausedBranch)).toBe(true);
+    const pausedDir = join(stateDir, "worktrees", paused.id);
+    expect(createWorktree(repo, pausedDir, pausedBranch).code).toBe(0);
+    store.setSessionId(paused.id, "sess-1");
+    expect(store.transition(paused.id, "paused")).toBe(true);
+
+    const longStarted = signals.next();
+    router.start(10);
+    try {
+      await router.handle(msg("/pisa 长任务"));
+      await longStarted;
+
+      const resumeStart = signals.next();
+      await router.handle(msg(`/pisa resume ${paused.id}`));
+      await resumeStart;
+
+      expect(store.get(paused.id)).toMatchObject({ status: "running", priority: "human" });
+      expect(router.slots()).toMatchObject({ used: 2, humanUsed: 1, normalUsed: 1 });
+    } finally {
+      gate.resolve();
+      await router.stop(1000);
+    }
   });
 
   test("continue 继承上一个任务的会话", async () => {
