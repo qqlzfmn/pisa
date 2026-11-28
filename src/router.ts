@@ -660,6 +660,11 @@ export class Router {
     const tasks = store.terminalTasksBefore(cutoff, 300);
     const out = { tasks: tasks.length, worktrees: 0, localBranches: 0, remoteBranches: 0, prs: 0 };
     for (const t of tasks) {
+      // A successful task with a PR is waiting for review/merge, not garbage.
+      // Never auto-close or delete its branch; an explicit gc/manual decision
+      // can still handle it later.  This also keeps startup GC from blocking
+      // the event loop on hundreds of dead remote-branch deletes.
+      if (t.status === "succeeded" && t.prUrl) continue;
       const repo = repoByAlias(cfg, t.repo) ?? cfg.repos[0];
       if (!repo) continue;
       const dir = resolve(cfg.stateDir, "worktrees", t.id);
@@ -672,16 +677,18 @@ export class Router {
         if (exists) {
           if (!dry) deleteBranch(repo.path, t.branch);
           out.localBranches += 1;
-        }
-        if (repo.remote) {
-          if (!dry) sh(["git", "-C", repo.path, "push", "origin", "--delete", t.branch]);
-          out.remoteBranches += 1;
+          // Only ask the remote to delete a branch that still exists locally;
+          // otherwise every already-cleaned task costs a network round trip.
+          if (repo.remote) {
+            if (!dry) sh(["git", "-C", repo.path, "push", "origin", "--delete", t.branch], undefined, { timeoutMs: 15_000 });
+            out.remoteBranches += 1;
+          }
         }
       }
       if (t.prUrl) {
         const n = prNumberFromIssueUrl(t.prUrl);
         if (n) {
-          if (!dry) sh(["gh", "pr", "close", String(n)]);
+          if (!dry) sh(["gh", "pr", "close", String(n)], undefined, { timeoutMs: 15_000 });
           out.prs += 1;
         }
       }
