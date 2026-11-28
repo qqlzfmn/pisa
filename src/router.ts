@@ -543,7 +543,11 @@ export class Router {
           text,
           version: msg.version,
         });
-        store.attachThreadNote(trigger, open.id, `补充说明：${text}`);
+        const accepted = store.attachThreadNote(trigger, open.id, `补充说明：${text}`);
+        // 执行中的任务本轮已读过上下文，说一句免得用户以为这条已经生效
+        if (accepted === "running") {
+          await this.reply(msg.chatId, `已记下补充说明，${open.id} 这一轮看不到；中断后恢复（resume）时会带上。`);
+        }
       }
       return;
     }
