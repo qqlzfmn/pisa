@@ -23,6 +23,7 @@
 
 ### 修复
 
+- 定时任务投递失败可重试，并支持停机补跑：`enqueue` 抛错时删除该分钟的 `cron-claim` 占位，下一 tick 用同一 `eventId` 重投，最终只建一个任务；新增 `scheduler.misfire`（`skip` 默认 / `latest`），`latest` 时按 `meta` 记录的每个 job 上次 tick 时间，启动后补跑停机期间最近一次错过的触发，与原分钟共用占位，重复启动不重复建单（`src/scheduler.ts`、`src/store.ts`、`tests/scheduler.test.ts`、`docs/specs/009-scheduler/`）
 - 恢复前重校验：`/pisa resume` 按任务记录的来源与原发起人用当前策略重判，并重跑白名单与仓库检查；降权、名单外或来源关闭时拒绝恢复并回 `旧版本 → 当前版本`（此前被降权的用户仍能拉起中断任务）
 - 探针告警跨重启幂等：失败签名与触发时间写入 `meta` 的 `probe:<jobId>`，`eventId` 由签名与冷却窗口推导；崩溃循环重启不再为同一故障重复开单、重复提 PR
 - webhook 事件号越界占用：`eventId` 必须以 `webhook:` 开头，`cron:` / `github:comment:` / `telegram:` 等通道命名空间返回 400，避免持有 webhook token 的一方先占定时任务与评论派活的键；token 改常量时间比较（长度不等 403），正文上限 64 KiB（413）

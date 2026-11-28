@@ -71,6 +71,7 @@ export interface EditableGithub {
 export interface EditableScheduler {
   chatId: string;
   userId: string;
+  misfire?: "skip" | "latest";
 }
 
 export interface EditableProactive {
@@ -277,6 +278,7 @@ export function editableConfig(path: string): EditableConfig {
   const scheduler: EditableScheduler = {
     chatId: asString(schedulerRaw.chatId) ?? "",
     userId: asString(schedulerRaw.userId) ?? "",
+    misfire: schedulerRaw.misfire === "latest" ? "latest" : "skip",
   };
 
   const deliveryRaw = asObject(raw.delivery);
@@ -605,11 +607,16 @@ function validateGithub(input: unknown, errors: string[]): EditableGithub {
 
 function validateScheduler(input: unknown, errors: string[]): EditableScheduler {
   const raw = asObject(input);
-  rejectUnknown(raw, ["chatId", "userId"], "scheduler", errors);
-  return {
+  rejectUnknown(raw, ["chatId", "userId", "misfire"], "scheduler", errors);
+  const scheduler: EditableScheduler = {
     chatId: optionalText(raw.chatId, "scheduler.chatId", errors, 128),
     userId: optionalText(raw.userId, "scheduler.userId", errors, 128),
   };
+  if (raw.misfire !== undefined) {
+    if (raw.misfire === "skip" || raw.misfire === "latest") scheduler.misfire = raw.misfire;
+    else errors.push("scheduler.misfire 只能是 skip 或 latest");
+  }
+  return scheduler;
 }
 
 function validateSchedules(input: unknown, repoNames: ReadonlySet<string>, errors: string[]): EditableSchedule[] {

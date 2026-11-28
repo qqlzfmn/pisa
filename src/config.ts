@@ -208,8 +208,8 @@ export interface Config {
   policy?: PolicyConfig;
   /** 评论 → 任务 → 回帖；repo 形如 owner/repo */
   github?: GithubConfig;
-  /** 定时任务的发送方身份；缺省时 schedules 不生效 */
-  scheduler?: { chatId: string; userId: string };
+  /** 定时任务的发送方身份；缺省时 schedules 不生效。misfire 决定停机跨过触发点后是否补跑最近一次 */
+  scheduler?: { chatId: string; userId: string; misfire?: "skip" | "latest" };
   schedules?: ScheduleJob[];
   /** events 与 progress 的保留天数；≤ 0 关闭每日清理，默认 30 */
   retentionDays?: number;

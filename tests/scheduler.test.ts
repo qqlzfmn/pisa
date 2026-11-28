@@ -22,10 +22,9 @@ function cfg(over: Partial<Config> = {}): Config {
 /** 本地时间，避免时区影响 */
 const at = (y: number, m: number, d: number, h: number, min: number): Date => new Date(y, m - 1, d, h, min, 0);
 
-function makeScheduler(jobs: ScheduleJob[], over: Partial<Config> = {}) {
+function makeScheduler(jobs: ScheduleJob[], over: Partial<Config> = {}, store = new Store(":memory:"), now?: () => number) {
   const got: IncomingMessage[] = [];
-  const store = new Store(":memory:");
-  const s = new Scheduler({ cfg: cfg({ schedules: jobs, ...over }), store, enqueue: (m) => void got.push(m) });
+  const s = new Scheduler({ cfg: cfg({ schedules: jobs, ...over }), store, enqueue: (m) => void got.push(m), now });
   return { got, store, s };
 }
 
@@ -129,6 +128,57 @@ describe("定时任务调度", () => {
     s.stop();
     await s.tick(at(2026, 1, 5, 9, 0));
     expect(got.length).toBe(0);
+    store.close();
+  });
+
+  test("投递失败释放占位，下一 tick 用同一 eventId 重投且只建一个", async () => {
+    const store = new Store(":memory:");
+    const got: IncomingMessage[] = [];
+    let fail = true;
+    const s = new Scheduler({
+      cfg: cfg({ schedules: [{ id: "every", cron: "* * * * *", prompt: "巡检" }] }),
+      store,
+      enqueue: (m) => {
+        if (fail) throw new Error("boom");
+        got.push(m);
+      },
+    });
+    await s.tick(at(2026, 1, 5, 9, 0));
+    expect(got.length).toBe(0);
+    fail = false;
+    await s.tick(new Date(2026, 0, 5, 9, 0, 40));
+    expect(got.map((m) => m.eventId)).toEqual(["cron:every:2026-01-05T09:00"]);
+    await s.tick(new Date(2026, 0, 5, 9, 0, 55));
+    expect(got.length).toBe(1);
+    store.close();
+  });
+
+  test("misfire=skip：now 跨过两次触发不补跑", async () => {
+    const store = new Store(":memory:");
+    const jobs: ScheduleJob[] = [{ id: "daily", cron: "0 9 * * 1-5", prompt: "巡检" }];
+    let clock = at(2026, 1, 5, 8, 0); // 周一 08:00 进程在
+    const { got, s } = makeScheduler(jobs, {}, store, () => clock.getTime());
+    await s.tick();
+    clock = at(2026, 1, 6, 9, 5); // 周二 09:05，跨过周一、周二两次 09:00
+    await s.tick();
+    expect(got.length).toBe(0);
+    store.close();
+  });
+
+  test("misfire=latest：补跑最近一次错过的触发，重复 tick 与再次启动不重复", async () => {
+    const store = new Store(":memory:");
+    const jobs: ScheduleJob[] = [{ id: "daily", cron: "0 9 * * 1-5", prompt: "巡检" }];
+    const latest: Partial<Config> = { scheduler: { chatId: "c1", userId: "u1", misfire: "latest" } };
+    let clock = at(2026, 1, 5, 8, 0); // 周一 08:00 进程在
+    const { got, s } = makeScheduler(jobs, latest, store, () => clock.getTime());
+    await s.tick();
+    clock = at(2026, 1, 6, 9, 5); // 跨过两次 09:00，只补最近一次：周二 09:00
+    await s.tick();
+    expect(got.map((m) => m.eventId)).toEqual(["cron:daily:2026-01-06T09:00"]);
+    await s.tick(); // 同一时间重复 tick
+    const again = makeScheduler(jobs, latest, store, () => clock.getTime());
+    await again.s.tick(); // 进程重启
+    expect(got.length + again.got.length).toBe(1);
     store.close();
   });
 });

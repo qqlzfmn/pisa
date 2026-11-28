@@ -16,8 +16,12 @@ const FIELDS = [
 ] as const;
 
 const TICK_MS = 30_000;
+const MINUTE_MS = 60_000;
 
 const pad = (n: number): string => String(n).padStart(2, "0");
+
+/** 上一次 tick 的时间按 job 落在 meta：跨重启判断停机期间错过了哪些触发 */
+const seenKey = (id: string): string => `scheduler:seen:${id}`;
 
 /** 本地时间的分钟标识，用于 eventId */
 export function minuteKey(date: Date): string {
@@ -90,6 +94,16 @@ export function matches(expr: string, date: Date): boolean {
   return parseCron(expr)?.(date) ?? false;
 }
 
+/** (seen, now] 内最近一次命中的整分钟；从 now 往回找，找到即停 */
+function lastMissed(match: CronMatcher, seen: number, now: number): Date | null {
+  const first = Math.floor(seen / MINUTE_MS) * MINUTE_MS + MINUTE_MS;
+  for (let t = Math.floor(now / MINUTE_MS) * MINUTE_MS; t >= first; t -= MINUTE_MS) {
+    const at = new Date(t);
+    if (match(at)) return at;
+  }
+  return null;
+}
+
 export interface SchedulerDeps {
   cfg: Config;
   store: Store;
@@ -99,7 +113,9 @@ export interface SchedulerDeps {
 
 /**
  * 定时任务：每 30 秒 tick，命中 cron 的 job 投递一条消息，走 Router 的正常链路。
- * 同一分钟的重复触发靠 store.claimEvent 持久化占位挡住，进程重启也不会重投。
+ * 同一分钟的重复触发靠 store.claimEvent 持久化占位挡住，进程重启也不会重投；
+ * 投递失败则释放占位，下一 tick 用同一 eventId 重试。
+ * `scheduler.misfire: "latest"` 时每次 tick 按上次 tick 时间补跑区间内最近一次触发。
  */
 export class Scheduler {
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -148,28 +164,57 @@ export class Scheduler {
     this.timer = null;
   }
 
-  /** 检查当前分钟并投递；测试直接调用 */
+  /** 检查当前分钟并投递；misfire=latest 时先补上次 tick 以来最近一次错过的触发。测试直接调用 */
   async tick(at = new Date(this.now())): Promise<void> {
     const sched = this.deps.cfg.scheduler;
     if (!sched) return;
-    const stamp = minuteKey(at);
+    const now = at.getTime();
     for (const { job, match } of this.jobs) {
-      if (job.enabled === false || !match(at)) continue;
-      // 占位 key 与消息 eventId 分开：eventId 会被 Router 再占位一次
-      if (!this.deps.store.claimEvent(`cron-claim:${job.id}:${stamp}`, `cron:${job.id}`)) continue;
-      try {
-        await this.deps.enqueue({
-          eventId: `cron:${job.id}:${stamp}`,
-          channel: "cron",
-          chatId: sched.chatId,
-          userId: sched.userId,
-          text: job.prompt,
-          repo: job.repo,
-          isDirect: true,
-        });
-      } catch (e) {
-        console.warn(`[pisa] 定时任务 ${job.id} 投递失败：${String(e).slice(0, 300)}`);
+      if (job.enabled === false) {
+        // 停用期间也前移 seen：补跑只覆盖最后一次 tick 之后的区间
+        this.deps.store.setMeta(seenKey(job.id), String(now));
+        continue;
       }
+      if (sched.misfire === "latest" && !(await this.catchUpJob(job, match, now))) continue;
+      const ok = !match(at) || (await this.deliver(job, at));
+      // 未命中也要前移 seen：补跑判定以最后一次 tick 为界，而不是最后一次真正触发
+      if (ok) this.deps.store.setMeta(seenKey(job.id), String(now));
+    }
+  }
+
+  /** 补跑 (上次 tick, now] 内最近一次触发；没有基线（首次运行）或没漏时不投 */
+  private async catchUpJob(job: ScheduleJob, match: CronMatcher, now: number): Promise<boolean> {
+    const raw = this.deps.store.getMeta(seenKey(job.id));
+    if (raw === null) return true;
+    const seen = Number(raw);
+    if (!Number.isFinite(seen) || seen >= now) return true;
+    const missed = lastMissed(match, seen, now);
+    return !missed || (await this.deliver(job, missed));
+  }
+
+  /** 占位并投递；已占位视为处理完成，投递失败释放占位 */
+  private async deliver(job: ScheduleJob, at: Date): Promise<boolean> {
+    const sched = this.deps.cfg.scheduler!;
+    const stamp = minuteKey(at);
+    // 占位 key 与消息 eventId 分开：eventId 会被 Router 再占位一次
+    const claimKey = `cron-claim:${job.id}:${stamp}`;
+    if (!this.deps.store.claimEvent(claimKey, `cron:${job.id}`)) return true;
+    try {
+      await this.deps.enqueue({
+        eventId: `cron:${job.id}:${stamp}`,
+        channel: "cron",
+        chatId: sched.chatId,
+        userId: sched.userId,
+        text: job.prompt,
+        repo: job.repo,
+        isDirect: true,
+      });
+      return true;
+    } catch (e) {
+      this.deps.store.releaseEvent(claimKey);
+      console.warn(`[pisa] 定时任务 ${job.id} 投递失败：${String(e).slice(0, 300)}`);
+      return false;
     }
   }
 }
+

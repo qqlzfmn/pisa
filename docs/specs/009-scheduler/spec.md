@@ -37,13 +37,17 @@
 
 作为维护者，我发 `/pisa schedules`（私聊 `/schedules`），看到每个 job 的 id、cron、仓库和启用状态；没配置时看到怎么配。
 
+### US-6 停机后补跑巡检
+
+作为维护者，我在 `scheduler.misfire` 里设 `latest`。某天升级导致进程从 9:00 停机到 9:05，重启后当天 9:00 的巡检会补跑一次；同一分钟只补一个任务，重启多次也不会重复。设 `skip`（默认）时保持原行为：错过就错过，不补跑。
+
 ## 4. 需求
 
 配置（`pisa.config.json`）：
 
 ```json
 {
-  "scheduler": { "chatId": "<chat id>", "userId": "<user id>" },
+  "scheduler": { "chatId": "<chat id>", "userId": "<user id>", "misfire": "latest" },
   "schedules": [
     { "id": "morning", "cron": "0 9 * * 1-5", "prompt": "检查 CI 失败并修复", "repo": "pisa", "enabled": true }
   ]
@@ -63,6 +67,8 @@
 | FR-009 | `/pisa schedules`（中文别名 `定时`，私聊 `/schedules`）列出每个 job 的 id、cron、仓库（未配置显示「默认仓库」）、启用状态；`schedules` 为空时说明配置方式并给出示例 |
 | FR-010 | 帮助文本包含 `schedules` 一行 |
 | FR-011 | 定时任务纳入 shutdown：进程退出时停止 tick |
+| FR-012 | 投递抛错时在同一次 tick 内删除该分钟的占位行；下一 tick 用同一 `eventId` 重投，已建任务由 Router 的触发器去重，最终只建一个任务 |
+| FR-013 | `scheduler.misfire` 可选，取值 `skip`（默认）或 `latest`。`latest` 时每次 tick（含启动后的首次）按 `meta` 里每个 job 的上次 tick 时间补跑该区间内最近一次命中；补跑与原分钟共用 `cron-claim` 占位，正常触发与重复启动都不会重复建单。没有上次 tick 记录（首次运行）时不补跑 |
 
 ## 5. 验收
 
@@ -74,12 +80,15 @@
 6. `repo` 透传到投递消息
 7. 一个 job cron 非法时，另一个合法 job 仍然投递
 8. `id` 重复时只投递一次（第一个生效）
-9. `bun test` 与 `tsc --noEmit` 通过
+9. 投递第一次抛错后占位被删除，下一 tick 用同一 `eventId` 重投一次，再 tick 不重复
+10. 上次 tick 在周一 08:00、`now` 为周二 09:05：`misfire=skip` 建 0 个任务，`misfire=latest` 建 1 个（周二 09:00 的 `eventId`）
+11. 同一次补跑在同分钟重复 tick、以及再次启动后都不重复建单
+12. `bun test` 与 `tsc --noEmit` 通过
 
 ## 6. 非目标
 
 - 秒级 cron、`@daily` 之类的别名、`L`/`W`/`#` 等扩展语法
-- 错过的分钟补偿（进程停机期间不补跑）
+- 回放整段停机窗口：`misfire=latest` 只补最近一次，不逐个补跑错过的每次触发
 - 单个 job 的时区配置，统一用进程本地时区
 - 通过 IM 增删改定时任务（只读展示）
 - 定时任务与探针、webhook 共享配置结构
