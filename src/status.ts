@@ -1,6 +1,6 @@
 import type { Task, TaskStatus } from "./types";
 import type { Store } from "./store";
-import { STAGE_LABEL, stageText, taskStage, type TaskStage } from "./stage";
+import { STAGE_LABEL, taskStage, type TaskStage } from "./stage";
 import { windowMetrics, type WindowMetrics } from "./metrics";
 
 /** 毫秒 → 人类可读时长：不足 1 分钟给秒，不足 1 小时给 XmYs，其余 XhYm */
@@ -85,33 +85,61 @@ export function statusSnapshot(store: Store): StatusSnapshot {
   };
 }
 
-/** 任务看板：运行中 / 排队 / 最近完成，末尾汇总 */
-export function formatStatusBoard(store: Store, now = Date.now()): string {
-  const { running, queued, finished, counts, total } = statusSnapshot(store);
+/** 看板的线上形态：管理接口 `/state` 返回它就是 `BoardData`，CLI 直接渲染 */
+export interface BoardData {
+  running: TaskJson[];
+  queued: TaskJson[];
+  finished: TaskJson[];
+  counts: Record<TaskStatus, number>;
+  total: number;
+  last24h: WindowMetrics;
+}
+
+/** 看板数据：投影成 TaskJson，与 `/state` 的字段一一对应 */
+export function boardData(store: Store, now = Date.now()): BoardData {
+  const snapshot = statusSnapshot(store);
+  return {
+    running: snapshot.running.map((t) => taskJson(t, now)),
+    queued: snapshot.queued.map((t) => taskJson(t, now)),
+    finished: snapshot.finished.map((t) => taskJson(t, now)),
+    counts: snapshot.counts,
+    total: snapshot.total,
+    last24h: windowMetrics(store, now),
+  };
+}
+
+/** 任务看板：运行中 / 排队 / 最近完成，末尾汇总；IM 与 CLI 共用 */
+export function formatBoard(board: BoardData): string {
+  const { running, queued, finished, counts, total } = board;
 
   const lines = ["运行中"];
   if (running.length === 0) lines.push("(无)");
   for (const t of running) {
-    const elapsed = formatDuration(now - (t.startedAt ?? t.createdAt));
-    lines.push(`${t.id} · ${stageText(t)} · ${t.repo} · 已运行 ${elapsed} · ${preview(t.prompt, 40)}`);
+    lines.push(`${t.id} · ${t.stage}（${t.stageLabel}） · ${t.repo} · 已运行 ${t.duration} · ${preview(t.prompt, 40)}`);
   }
 
   lines.push("", `排队（${queued.length}）`);
   if (queued.length === 0) lines.push("(无)");
-  for (const t of queued.slice(0, 5)) lines.push(`${t.id} · ${stageText(t)} · ${t.repo} · ${preview(t.prompt, 40)}`);
+  for (const t of queued.slice(0, 5)) {
+    lines.push(`${t.id} · ${t.stage}（${t.stageLabel}） · ${t.repo} · ${preview(t.prompt, 40)}`);
+  }
 
   lines.push("", "最近完成");
   if (finished.length === 0) lines.push("(无)");
   for (const t of finished) {
-    const spent = formatDuration((t.endedAt ?? t.createdAt) - (t.startedAt ?? t.createdAt));
-    const parts = [FINISHED_LABEL[t.status] ?? t.status, stageText(t), spent, t.repo, preview(t.prompt, 30)];
+    const parts = [FINISHED_LABEL[t.status] ?? t.status, `${t.stage}（${t.stageLabel}）`, t.duration, t.repo, preview(t.prompt, 30)];
     if (t.prUrl) parts.push(t.prUrl);
     lines.push(parts.join(" · "));
   }
 
   lines.push("", `汇总：${total} 个任务 · 成功 ${counts.succeeded} · 失败 ${counts.failed} · 暂停 ${counts.paused}`);
-  lines.push(formatWindowMetrics(windowMetrics(store, now)));
+  lines.push(formatWindowMetrics(board.last24h));
   return lines.join("\n");
+}
+
+/** 任务看板（直连 Store 的旧入口）：IM 的 `/pisa status` 用它 */
+export function formatStatusBoard(store: Store, now = Date.now()): string {
+  return formatBoard(boardData(store, now));
 }
 
 /** 24h 指标单行：看板与 CLI 文本输出共用 */

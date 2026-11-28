@@ -123,16 +123,17 @@ git pull --ff-only
 
 ### CLI
 
-`pisa` 命令的退出码供脚本分支，语义不在版本间改动：
+`pisa` 的退出码供脚本决定下一步。`pisa status` 直接返回管理接口 `/state` 的 `exitCode`，所以 0/1/2/3 就是守护进程的状态：
 
-| CLI 退出码 | 含义 |
-| --- | --- |
-| 0 | 成功；`pisa task` 只表示已入队，不代表任务成功 |
-| 1 | `pisa wait` 等到任务最终 `failed` 或 `cancelled` |
-| 2 | 用法错误、配置无法解析、未预期的命令失败 |
-| 3 | 找不到任务 |
-| 4 | 任务不可运行（`paused`、`cancelled`、`rewound`） |
-| 5 | `pisa wait` 超时，任务仍在执行 |
+| CLI 退出码 | 含义 | 下一步 |
+| --- | --- | --- |
+| 0 | 正常 | 不用处理 |
+| 1 | 需重启：合并已生效，或配置文件在启动后变化 | 重启 pisa |
+| 2 | 部件错误：守护进程不可达、心跳过期、任务失败或操作执行失败 | 看日志排查 |
+| 3 | 待配置：缺配置、没有仓库、管理接口 token 缺失或不匹配 | 补配置 |
+| 4 | 找不到任务 | 检查任务号 |
+| 5 | 操作被拒：状态不允许、越权或用法错误 | 改参数或换时机 |
+| 6 | `pisa wait` 超时，任务仍在执行 | 用 `pisa status` 继续观察 |
 
 ### 守护进程
 
@@ -173,7 +174,8 @@ Worker 进程的退出码不会变成 pisa 的退出码：非零退出只把该�
 | `triggers.<name> 已启用，但 triggers.chatId / triggers.userId 未配置` | 触发入口没有归属身份 | 在 `triggers` 下补 `chatId`、`userId`，且身份在 `whitelist.users` 里 |
 | `文件监听路径不存在：...` | `fileWatch.paths[].path` 写错 | 改成绝对路径，或用 `$PISA_HOME` 拼出来 |
 | `[pisa] 触发适配层启动失败：...` 且带 `EADDRINUSE` | 端口被占 | 运行 `lsof -nP -iTCP:8790 -sTCP:LISTEN` 找进程，改 `triggers.http.port` 或停掉占用者 |
-| `警告：没有检测到运行中的 pisa 守护进程` | 只跑了 `pisa task`，没有常驻进程 | 前台或 launchd 启动 pisa，再投递 |
+| `守护进程不可达：http://127.0.0.1:8787` | 只跑了 `pisa run`，没有常驻进程或端口不对 | 前台或 launchd 启动 pisa；端口与 `web.port` 对齐 |
+| `管理接口拒绝：未授权` | CLI 的 token 与守护进程不一致 | 对齐 `web.tokenEnv` 环境变量，或删掉旧的 `<stateDir>/mgmt.token` 后重启 |
 | `未知的 Worker 适配器：...（可用：omp）` | `worker.adapter` 没注册 | 改回 `omp`，或按 [extending.md](./extending.md#5-加-workeradapter) 注册 |
 | `卡死：超过 900 秒没有任何输出或进度` | agent 静默超过 `worker.idleTimeoutSec` | 看任务日志确认卡住的位置；确属推理慢就调大 `idleTimeoutSec`，否则修提示词或拆任务 |
 | `执行超时（3600s）` | 超过 `worker.timeoutSec` | 拆小任务，或调大 `timeoutSec` |

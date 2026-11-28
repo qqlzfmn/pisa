@@ -19,6 +19,7 @@ import { Retention } from "./retention";
 import { CliChannel } from "./channels/cli";
 import { TelegramChannel } from "./channels/telegram";
 import { ReplyBus, startWebServer, type WebServer } from "./web";
+import { configFingerprint } from "./mgmt";
 import { AuditLog } from "./audit";
 import { webhookHandler } from "./webhook";
 import { startTriggers, type TriggersRuntime } from "./triggers";
@@ -66,30 +67,36 @@ async function main(): Promise<void> {
     const token = process.env[gh.tokenEnv];
     if (token) process.env.GH_TOKEN = token;
   }
-  let router: Router;
+  // 控制台与本机管理接口的写操作共用 Router，回执由总线收集；其它 chatId 的回执转发给真实通道
+  const bus = new ReplyBus(web.chatId, channel);
+  const router = new Router({
+    cfg,
+    store,
+    worker: new Worker(cfg.worker, cfg.stateDir),
+    deliverer: new GitDeliverer(cfg),
+    channel: bus,
+  });
+  if (web.enabled && !cfg.whitelist.users.includes(web.userId)) {
+    console.warn(`[pisa] web.userId=${web.userId} 不在 whitelist.users，页面派活会被拒绝`);
+  }
+  // 管理接口始终监听 127.0.0.1：CLI 与 agent 通过它读写，不直接碰 SQLite。
+  // 端口被占时降级为无管理接口，任务调度照常。
   let webServer: WebServer | null = null;
-  if (web.enabled) {
-    // 控制台的写操作共用 Router，回执由总线收集；其它 chatId 的回执转发给真实通道
-    const bus = new ReplyBus(web.chatId, channel);
-    router = new Router({
-      cfg,
-      store,
-      worker: new Worker(cfg.worker, cfg.stateDir),
-      deliverer: new GitDeliverer(cfg),
-      channel: bus,
-    });
-    if (!cfg.whitelist.users.includes(web.userId)) {
-      console.warn(`[pisa] web.userId=${web.userId} 不在 whitelist.users，页面派活会被拒绝`);
-    }
-    webServer = startWebServer({ cfg, store, router, bus, configPath, audit: new AuditLog(cfg.stateDir) }, web);
-  } else {
-    router = new Router({
-      cfg,
-      store,
-      worker: new Worker(cfg.worker, cfg.stateDir),
-      deliverer: new GitDeliverer(cfg),
-      channel,
-    });
+  try {
+    webServer = startWebServer(
+      {
+        cfg,
+        store,
+        router,
+        bus,
+        configPath,
+        audit: new AuditLog(cfg.stateDir),
+        configFingerprint: configFingerprint(configPath),
+      },
+      web,
+    );
+  } catch (err) {
+    console.error(`[pisa] 本机管理接口启动失败：${(err as Error).message}；CLI 与 agent 将无法连接`);
   }
 
   const recovered = router.recoverInterrupted();

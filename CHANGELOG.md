@@ -6,6 +6,7 @@
 
 ### 新增
 
+- 管理 API 与 CLI 统一入口：新增 `src/mgmt.ts`，在同一个 `127.0.0.1` 监听上提供 `GET /state`（`state`/`exitCode` + 心跳 + 调度器暂停 + 看板 + 仓库）、`GET|POST /tickets`、`GET /tickets/:id`、`POST /tickets/:id/retry|stop|merge`、`GET|POST /tickets/:id/rewind`、`POST /executor/pause`；只认请求头 token，查询参数与 cookie 一律 401。`pisa` CLI 不再直接打开 SQLite，`status|run|wait|list|show|logs|stop|retry|merge|rewind|executor|repos` 全部走这套接口；`run`/`task`、`stop`/`cancel` 分别是同一命令。调度暂停写进 `meta`，重启后保留；token 未配置时落盘 `<stateDir>/mgmt.token`（0600），CLI 读同一份（`src/mgmt.ts`、`tests/mgmt.test.ts`、`docs/specs/023-mgmt-api/`）
 - 来源准入与策略版本：`policy.sources.<来源>` 按「名单内/外 × 是否 @」四格与 `accept`（`auto`/`observe`/`off`）决定谁能派活，名单留空沿用不限制；任务落库记下 mandate 与 8 位策略版本，`/pisa policy` 查看规则、版本与未结束任务的版本分布；飞书群消息按 `@_user_N`/`@_all` 判定是否 @（`src/policy.ts`、`tests/policy.test.ts`、`docs/specs/022-policy-admission/`）
 - Web 控制台 Phase 2：页面新增趋势图（成功率、耗时 P50/P95、队列深度与运行数，按小时分桶，`GET /api/metrics?hours=`）、配置编辑（`GET/POST /api/config`，保存前校验别名与 id、并发 1–64、超时 1–86400、cron 与仓库引用，原子写回并提示重启生效，未开放的 `worker.extraArgs`/`envAllow` 原样保留）、撤销预览与执行（`GET/POST /api/tasks/:id/rewind`，复用 `Router.rewindPreview/rewindExecute`）与审计视图（`GET /api/audit`，写操作追加到 `<stateDir>/audit.log`，超 1 MiB 轮转）；派活、取消也要求 `confirm: true`（`src/config-edit.ts`、`src/audit.ts`、`tests/config-edit.test.ts`）
 - PR 自动评审：`github.review.enabled` 打开后，`GithubWatcher` 每轮列出 open PR，对未评审的 head SHA 拉取 diff 并投递只读评审任务（不建分支/worktree、不交付）；结论以评论回帖到 PR，同一 PR 同一 head SHA 只评审一次，新提交重新评审（`src/pr-review.ts`、`tests/github-review.test.ts`）
@@ -28,6 +29,8 @@
 - 合并闸门按最小权限执行验证：`/pisa merge` 在验证副本跑 `bun test` 时只给 `worker.envAllow` 白名单里的环境变量（不再是 pisa 全量 env，`GH_TOKEN`、`PISA_TELEGRAM_TOKEN` 不进子进程），并加超时 `worker.verifyTimeoutSec`（默认 600 秒）；超时用 SIGKILL 杀掉进程、回执写明「验证超时」，`main` 保持不变。测试输出进回执前统一 `redact`
 
 ### 变更
+
+- CLI 退出码改为决策导向：0 正常 / 1 需重启 / 2 部件错误 / 3 待配置 / 4 找不到任务 / 5 操作被拒 / 6 等待超时；`pisa status` 直接返回 `/state.exitCode`。旧的「1 任务失败 / 2 用法错误 / 3 找不到 / 4 不可运行 / 5 超时」不再使用；`pisa wait` 等到 `failed`/`cancelled` 现在是 2，`paused`/`rewound` 是 5。CLI 连接不上守护进程时 `status` 退出 2，不再有离线入队与心跳警告
 
 - 交付提交按路径拦截敏感文件：`.github/workflows/**`、`.github/actions/**`、`.env*`、`*.pem`、`*.key`、`id_*`、`.npmrc`、`.netrc`、`**/secrets*` 用 `git reset` 剔出索引，回执列出未提交路径；全部被拦时不产生空提交
 - 推送、建 PR、回帖改为经 outbox 执行：失败不再只记日志，退避到期后自动补发；建 PR 失败仍退回 `compare` 链接，任务终态不变

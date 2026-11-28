@@ -63,4 +63,5 @@
 | 保留（retention） | 按 `retentionDays` 清理过期事件与终态任务的进度文件；运行中的任务不动 | [`Retention`](../src/retention.ts) |
 | 主动发现（proactive） | 定时扫描可执行仓库，按队列与并发情况主动开任务；有熔断与每日配额 | [`Proactive`](../src/proactive.ts) |
 | 定时任务（schedule） | 用 5 段 cron 表达式按时投递固定需求；也能配置 `command` 与告警冷却 | [`Scheduler`](../src/scheduler.ts) |
-| 状态目录（stateDir） | 默认 `.pisa`：数据库、worktree、日志、进度文件、审计日志都在这里；相对路径以配置文件所在目录为基准 | [`loadConfig`](../src/config.ts) |
+| 状态目录（stateDir） | 默认 `.pisa`：数据库、worktree、日志、进度文件、审计日志、`mgmt.token` 都在这里；相对路径以配置文件所在目录为基准 | [`loadConfig`](../src/config.ts) |
+| 管理接口（mgmt） | 守护进程的本机 HTTP 面：状态、任务、重试、停止、调度暂停、合并与撤销；只监听 `127.0.0.1` 且只认请求头 token，CLI 与 agent 经它读写，不直接打开 SQLite | [`createMgmtApp`](../src/mgmt.ts) |

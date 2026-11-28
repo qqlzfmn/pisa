@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Server } from "bun";
 import { DEFAULT_WEB, resolveConfigPath, type Config, type WebConfig } from "./config";
@@ -13,6 +13,7 @@ import { editableConfig, saveConfigPatch, validateConfigPatch } from "./config-e
 import { formatRewindPlan, formatRewindResult, type RewindExecution, type RewindPlan, type RewindPreviewResult } from "./rewind";
 import { WEB_UI } from "./web-ui";
 import { HttpError, readJson, safeEqual } from "./http";
+import { configFingerprint, createMgmtApp } from "./mgmt";
 
 /** cookie 名；页面用 `?token=` 打开后由服务端下发，之后每次请求自动带上 */
 export const WEB_COOKIE = "pisa_web";
@@ -70,11 +71,17 @@ export interface WebDeps {
   configPath?: string;
   /** 审计日志；缺省写到 cfg.stateDir/audit.log */
   audit?: AuditLog;
+  /** 启动时的配置指纹；缺省取创建 Web 应用那一刻的文件内容 */
+  configFingerprint?: string;
 }
 
-/** Web 依赖 Router 的三个能力；Router 结构化满足它 */
+/** Web 与本地管理接口依赖的 Router 能力；Router 结构化满足它 */
 export interface WebRouter {
   handle(msg: IncomingMessage): Promise<void>;
+  resumeTask(id: string): { ok: boolean; message: string; status: Task["status"] | null };
+  cancelTask(id: string): { ok: boolean; message: string; status: Task["status"] | null };
+  pauseExecutor(paused: boolean): boolean;
+  executorIsPaused(): boolean;
   rewindPreview(id: string): RewindPreviewResult;
   rewindExecute(plan: RewindPlan): RewindExecution;
 }
@@ -210,6 +217,21 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     return { taskId: task?.id ?? "", ...result, ok: result.ok && Boolean(task) };
   }
 
+  // 本机管理接口：与页面共用监听、token 与串行执行器；CLI 与 agent 只走这里
+  const mgmt = createMgmtApp({
+    cfg,
+    store,
+    router,
+    token,
+    run,
+    serialize,
+    audit,
+    configPath: configFile,
+    configFingerprint: deps.configFingerprint ?? configFingerprint(configFile),
+    now,
+    startedAt,
+  });
+
   /**
    * 健康快照：只给本机监控用，不上鉴权（不含任务正文），
    * 但要求服务只监听 127.0.0.1；ok 取守护进程心跳，心跳停了即使 HTTP 还能应答也算不健康。
@@ -254,6 +276,9 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
       return healthResponse();
     }
+    // 管理接口只认请求头，先于页面凭证判定；返回 null 表示路径不归它管
+    const managed = await mgmt(req, url);
+    if (managed) return managed;
     const credential = requestToken(req, url);
     if (!credential || !safeEqual(credential.token, token)) {
       return json({ ok: false, error: "未授权" }, 401, { "www-authenticate": "Bearer" });
@@ -262,12 +287,12 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       ? { "set-cookie": `${WEB_COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/` }
       : {};
 
-    if (req.method === "GET" && url.pathname === "/ui") {
+    if (web.enabled && req.method === "GET" && url.pathname === "/ui") {
       return new Response(WEB_UI, {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...setCookie },
       });
     }
-    if (req.method === "GET" && url.pathname === "/") {
+    if (web.enabled && req.method === "GET" && url.pathname === "/") {
       return new Response(null, { status: 302, headers: { location: `/ui${credential.fromQuery ? `?token=${encodeURIComponent(credential.token)}` : ""}` } });
     }
 
@@ -465,11 +490,24 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
   };
 }
 
-/** token 来自环境变量；缺失时生成一次性 token，只打印不落盘 */
-export function resolveToken(web: WebConfig): { token: string; ephemeral: boolean } {
+/**
+ * token：环境变量优先；缺失时落到 `<stateDir>/mgmt.token`（0600）。
+ * 落盘是为了让 CLI 与 agent 能读到同一份凭证，而不是只在启动日志里出现一次。
+ */
+export function resolveToken(web: WebConfig, stateDir: string): { token: string; generated: boolean } {
   const fromEnv = process.env[web.tokenEnv]?.trim();
-  if (fromEnv) return { token: fromEnv, ephemeral: false };
-  return { token: randomBytes(16).toString("hex"), ephemeral: true };
+  if (fromEnv) return { token: fromEnv, generated: false };
+  const file = join(stateDir, "mgmt.token");
+  try {
+    const saved = readFileSync(file, "utf8").trim();
+    if (saved) return { token: saved, generated: false };
+  } catch {
+    // 首次启动，下面生成
+  }
+  const token = randomBytes(32).toString("hex");
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(file, token + "\n", { mode: 0o600 });
+  return { token, generated: true };
 }
 
 export interface WebServer {
@@ -481,7 +519,7 @@ export interface WebServer {
 
 /** 只监听 127.0.0.1：控制台是操作本机的工具，不暴露到网络 */
 export function startWebServer(deps: Omit<WebDeps, "token">, web: WebConfig): WebServer {
-  const { token, ephemeral } = resolveToken(web);
+  const { token, generated } = resolveToken(web, deps.cfg.stateDir);
   const handle = createWebApp({ ...deps, token });
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -490,8 +528,8 @@ export function startWebServer(deps: Omit<WebDeps, "token">, web: WebConfig): We
     idleTimeout: 255,
     fetch: handle,
   });
-  const url = `http://127.0.0.1:${server.port}/ui?token=${encodeURIComponent(token)}`;
-  if (ephemeral) console.log(`Web 控制台 token 未配置（${web.tokenEnv}），本次使用一次性 token：${url}`);
+  const url = `http://127.0.0.1:${server.port}/ui`;
+  if (generated) console.log(`Web 控制台 token 未配置（${web.tokenEnv}），已生成 ${join(deps.cfg.stateDir, "mgmt.token")}：${url}?token=<token>`);
   else console.log(`Web 控制台：${url}`);
   return { server, url, token, stop: async () => void (await server.stop(true)) };
 }

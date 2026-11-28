@@ -71,6 +71,7 @@ core 内部模块关系：
 | `stage.ts` / `status.ts` | 任务阶段规则表与对外投影：阶段、JSON 字段、看板文本 | `taskStage()`、`taskJson()`、`formatStatusBoard()` |
 | `metrics.ts` | 指标聚合：24h 汇总与按小时历史（成功率、耗时分位、队列/运行采样）；看板、CLI、`/health` 与 `/api/metrics` 共用 | `computeWindowMetrics()`、`windowMetrics()`、`metricHistory()`、`percentile()` |
 | `web.ts` / `web-ui.ts` | 本机控制台：HTTP 外壳 + 单页；写操作转成 `IncomingMessage` 交给 `router.handle`，不复制鉴权与状态机；配置编辑复用 `config-edit.ts`，撤销复用 `Router.rewindPreview/rewindExecute` | `createWebApp()`、`startWebServer()`、`ReplyBus` |
+| `mgmt.ts` | 本机管理接口：系统状态、任务、重试、停止、调度暂停、合并与撤销；与页面同一个 127.0.0.1 监听和 token，只认请求头；CLI 与 agent 的唯一入口 | `createMgmtApp()`、`configFingerprint()`、`HEALTH_EXIT` |
 | `config-edit.ts` | 配置的可编辑投影、保存前校验与原子写回；保存后需重启生效 | `editableConfig()`、`validateConfigPatch()`、`saveConfigPatch()` |
 | `audit.ts` | 写操作审计：`<stateDir>/audit.log` 追加 JSONL，超 1MiB 轮转一代 | `AuditLog` |
 | `log.ts` / `config.ts` / `types.ts` | 日志脱敏、配置加载与默认值、共享类型与状态机表 | — |

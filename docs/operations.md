@@ -186,23 +186,30 @@ curl -X POST http://127.0.0.1:8799/event \
 
 ## Agent CLI 与 skill
 
-不想接聊天或 webhook 时，coding agent 可以直接调用一次性 CLI。CLI 只读写 `pisa.config.json` 与同一个 `pisa.db`，执行仍由守护进程负责。
+不想接聊天或 webhook 时，coding agent 可以直接调用一次性 CLI。CLI 不打开数据库：它从 `pisa.config.json` 取端口与 token，所有读写都走同一个本机管理接口（`src/mgmt.ts`），执行仍由守护进程负责。
 
 ```bash
 bun link                 # 把 pisa 命令链到 PATH；也可直接用 bun run src/cli.ts
-pisa task "修 CI：test 失败日志见 ci.log" --repo demo --json
+pisa run "修 CI：test 失败日志见 ci.log" --repo demo --json
 pisa wait <任务号> --timeout 900 --json
 pisa status --json
 pisa show <任务号>
-pisa logs <任务号> --tail 100
-pisa cancel <任务号>
+pisa logs <任务号> --tail 100 --json
+pisa stop <任务号>
+pisa retry <任务号>                        # 恢复 paused 任务
+pisa merge <任务号>                        # 合并；需重启时退出码 1
+pisa rewind <任务号> --yes
+pisa executor pause                        # 暂停调度，运行中的任务不受影响
+pisa executor resume
 pisa continue <任务号> "按 PR 评论再改"
 ```
 
+- `pisa run` 与 `pisa task` 是同一命令；`stop` 与 `cancel` 亦然
 - `--config` 指定配置文件；缺省读 `PISA_CONFIG`，再缺省从当前目录向上找 `pisa.config.json`
 - 相对 `stateDir` 与仓库路径以配置文件目录为基准，从子目录调用也指向同一份状态
-- 退出码：完整表见 [deployment.md](./deployment.md#5-退出码)。
-- 提交时若 10 秒内没有守护进程心跳，stderr 会警告；任务仍入队，不会丢
+- 退出码：`pisa status` 返回系统状态（0 正常 / 1 需重启 / 2 部件错误 / 3 待配置），完整表见 [deployment.md](./deployment.md#5-退出码)
+- 管理接口只监听 `127.0.0.1`，只认请求头 token（`Authorization: Bearer` 或 `x-pisa-token`）；token 取 `web.tokenEnv` 指向的环境变量，缺失时守护进程在 `<stateDir>/mgmt.token` 生成 0600 文件，CLI 读同一份
+- 守护进程没启动时 CLI 连不上，`pisa status` 退出 2；任务不会再在离线状态下入队
 
 给 agent 的可复用说明在 [`skills/pisa/`](../skills/pisa/)：`SKILL.md` 是入口，`references/` 放命令表、brief 模板、失败模式、能力边界与 3 个可复制场景。把整个目录放进 agent 的 skills 目录即可，不依赖 pisa 专有工具。
 
@@ -224,8 +231,29 @@ PISA_WEB_TOKEN=<自定义 token> bun run web
 - 趋势三段：成功率、耗时 P50/P95、队列深度与运行数，按小时分桶（默认 24 小时，`?hours=` 可调 1–168）
 - 配置编辑：仓库、Worker（adapter/command/并发/超时）与定时任务列表；保存前校验别名与 id、并发 1–64、超时 1–86400、cron 与仓库引用，失败时逐条列出原因且不写文件。保存只改文件，**重启 pisa 后生效**；`worker.extraArgs`、`envAllow` 等未开放编辑的键原样保留
 - 审计：每次写操作追加一行 JSON 到 `<stateDir>/audit.log`（时间、操作者、动作、对象、结果、详情），页面可查最近记录，文件超 1 MiB 轮转为 `audit.log.1`
-- 没配 `${web.tokenEnv}` 时启动生成一次性 token，只打印到日志，不落盘
+- 没配 `${web.tokenEnv}` 时启动生成 `<stateDir>/mgmt.token`（0600），只打印路径不打印 token；CLI 与管理接口读同一份
 - 写操作走同一个 `Router`：白名单、状态机、合并前的验证与快进逻辑与 IM 完全一致
+
+### 本机管理接口
+
+CLI 与 agent 用的是同一台监听上的管理接口，不依赖 `web.enabled`：
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `GET /state` | 系统快照：`state`（`ok`/`restart-required`/`component-error`/`config-required`）、`exitCode`、心跳、调度器暂停、任务计数与看板、仓库、配置路径 |
+| `GET /tickets?repo=&status=&pr=&limit=` | 任务列表 |
+| `POST /tickets` | 派活与续跑（`{prompt, repo?, parent?, eventId?, requester?}`） |
+| `GET /tickets/:id?tail=` | 任务投影、账本与日志尾部 |
+| `POST /tickets/:id/retry` | 恢复 `paused` 任务；终态任务用新任务重来 |
+| `POST /tickets/:id/stop` | 取消任务 |
+| `POST /tickets/:id/merge` | 二次确认（`confirm: true`）后合并 |
+| `GET` / `POST /tickets/:id/rewind` | 撤销预览与执行（执行需 `confirm: true`） |
+| `POST /executor/pause` | `{paused}` 暂停或恢复调度，运行中的任务继续 |
+
+- 只监听 `127.0.0.1`，只认请求头 token；查询参数与 cookie 一律 401
+- 路径里的 `tickets` 就是任务，数据是同一个 `TaskJson`，没有第二套模型
+- 调度器暂停状态写进 `meta`，重启后保留
+- 与页面共用审计日志：写操作记为 `dispatch` / `stop` / `retry` / `merge` / `rewind` / `executor.pause`
 
 ### 健康采集
 

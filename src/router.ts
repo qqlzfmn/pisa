@@ -98,13 +98,27 @@ export class Router {
   private readonly effects: EffectQueue;
   /** 启动时解析一次的准入策略：改配置要重启，重启后旧任务按新版本重校验 */
   private readonly policy: Policy;
+  /** 调度暂停：不再领取排队任务；状态落库，重启后保留 */
+  private executorPaused: boolean;
 
   constructor(private deps: RouterDeps) {
     this.now = deps.now ?? Date.now;
     this.progressOn = deps.cfg.notifications?.progress ?? false;
     this.effects = deps.effects ?? new EffectQueue(deps.store, { now: this.now });
     this.policy = resolvePolicy(deps.cfg);
+    this.executorPaused = deps.store.getMeta("executorPaused") === "1";
     this.registerEffects(deps.deliverer);
+  }
+
+  /** 暂停/恢复调度：不领取排队任务，运行中的任务继续；状态落库，重启后保持 */
+  pauseExecutor(paused: boolean): boolean {
+    this.executorPaused = paused;
+    this.deps.store.setMeta("executorPaused", paused ? "1" : "0");
+    return paused;
+  }
+
+  executorIsPaused(): boolean {
+    return this.executorPaused;
   }
 
   /** 注册外部动作；成功时顺手记账本，重启后的重放走同一条路径 */
@@ -233,7 +247,7 @@ export class Router {
 
   /** 按并发上限补位；不等待任务完成 */
   private async fill(): Promise<void> {
-    if (this.stopping) return;
+    if (this.stopping || this.executorPaused) return;
     const limit = Math.max(1, this.deps.cfg.worker.concurrency ?? 1);
     while (this.active.size < limit) {
       const task = this.deps.store.nextQueued();
@@ -764,7 +778,7 @@ export class Router {
     return { repos, worktrees };
   }
 
-  private checkAccess(msg: IncomingMessage, repo: RepoConfig | undefined): string | null {
+  private checkAccess(msg: Pick<IncomingMessage, "userId" | "repo">, repo: RepoConfig | undefined): string | null {
     const { cfg } = this.deps;
     if (!cfg.whitelist.users.includes(msg.userId)) return "无权限：该用户不在白名单。";
     if (!repo) return `仓库未配置：${msg.repo ?? "(默认)"}`;
@@ -1011,7 +1025,7 @@ export class Router {
   }
 
   private async handleCancel(msg: IncomingMessage, body: string): Promise<void> {
-    const { store, channel } = this.deps;
+    const { store } = this.deps;
     let id = body.trim();
     if (!id) {
       const mine = store.recentTasks(20).find(
@@ -1033,30 +1047,38 @@ export class Router {
       await this.reply(msg.chatId, "只有原请求者可以取消。");
       return;
     }
+    await this.reply(msg.chatId, this.cancelTask(id).message);
+  }
+
+  /**
+   * 取消任务：排队/中断直接置 cancelled，运行中记取消请求，无执行器的 running 直接收口。
+   * IM 与管理接口共用；权限判断留在调用方。
+   */
+  cancelTask(id: string): { ok: boolean; message: string; status: Task["status"] | null } {
+    const { store } = this.deps;
+    const task = store.get(id);
+    if (!task) return { ok: false, message: `找不到任务 ${id}`, status: null };
     if (task.status === "queued" || task.status === "paused") {
       this.effects.cancelTask(id);
       store.transition(id, "cancelled", { endedAt: this.now() });
-      await this.reply(msg.chatId, `已取消 · ${id}`);
-      return;
+      return { ok: true, message: `已取消 · ${id}`, status: "cancelled" };
     }
     if (task.status !== "running") {
-      await this.reply(msg.chatId, `任务 ${id} 已结束（${task.status}）`);
-      return;
+      return { ok: false, message: `任务 ${id} 已结束（${task.status}）`, status: task.status };
     }
     if (!this.active.has(id)) {
       // 进程重启后遗留的 running 行没有执行器，requestCancel 对它无效
       this.effects.cancelTask(id);
       store.transition(id, "cancelled", { endedAt: this.now() });
-      await this.reply(msg.chatId, `已取消（无活跃执行器）· ${id}`);
-      return;
+      return { ok: true, message: `已取消（无活跃执行器）· ${id}`, status: "cancelled" };
     }
     store.requestCancel(id);
-    await this.reply(msg.chatId, `取消中 · ${id}`);
+    return { ok: true, message: `取消中 · ${id}`, status: "running" };
   }
 
   /** 恢复被进程重启中断的任务：复用原工作副本与会话再次执行 */
   private async handleResume(msg: IncomingMessage, body: string): Promise<void> {
-    const { cfg, store } = this.deps;
+    const { store } = this.deps;
     const id = body.trim();
     const task = id ? store.get(id) : null;
     if (!task) {
@@ -1067,9 +1089,31 @@ export class Router {
       await this.reply(msg.chatId, "只有原请求者可以恢复。");
       return;
     }
+    const result = this.resumeTask(id);
+    await this.reply(msg.chatId, result.message, result.ok ? id : undefined);
+    result.launch?.();
+  }
+
+  /**
+   * 恢复 paused 任务：复用原工作副本与会话再次执行。
+   * IM 与管理接口共用；调用方负责权限判断与回执。
+   */
+  resumeTask(id: string): {
+    ok: boolean;
+    message: string;
+    status: Task["status"] | null;
+    /** 成功时才给出：先回执再开跑，避免调用方在回复前就看到任务已结束 */
+    launch?: () => void;
+  } {
+    const { cfg, store } = this.deps;
+    const task = id ? store.get(id) : null;
+    if (!task) return { ok: false, message: `找不到任务 ${id || ""}`, status: null };
     if (task.status !== "paused") {
-      await this.reply(msg.chatId, `任务 ${id} 不是中断状态（${task.status}），只有中断的任务可以恢复。`);
-      return;
+      return {
+        ok: false,
+        message: `任务 ${id} 不是中断状态（${task.status}），只有中断的任务可以恢复。`,
+        status: task.status,
+      };
     }
 
     // 策略不追溯已建任务，但恢复是一次新的放行：原发起人、原来源按当前规则重校验
@@ -1079,39 +1123,40 @@ export class Router {
       mentioned: task.mandate?.mentioned ?? true,
     });
     if (!admission.admitted) {
-      await this.reply(
-        msg.chatId,
-        `拒绝恢复 · ${id}\n原因：${admission.mandate.reason}\n准入策略 ${task.policyVersion ?? "未记录"} → 当前 ${admission.policyVersion}，恢复前重校验未通过。`,
-      );
-      return;
+      return {
+        ok: false,
+        message: `拒绝恢复 · ${id}\n原因：${admission.mandate.reason}\n准入策略 ${task.policyVersion ?? "未记录"} → 当前 ${admission.policyVersion}，恢复前重校验未通过。`,
+        status: task.status,
+      };
     }
-    const denied = this.checkAccess({ ...msg, userId: task.requester, repo: task.repo }, repoByAlias(cfg, task.repo));
-    if (denied) {
-      await this.reply(msg.chatId, `拒绝恢复 · ${id}\n原因：${denied}`);
-      return;
-    }
+    const denied = this.checkAccess(
+      { userId: task.requester, repo: task.repo },
+      repoByAlias(cfg, task.repo),
+    );
+    if (denied) return { ok: false, message: `拒绝恢复 · ${id}\n原因：${denied}`, status: task.status };
     if (!existsSync(resolve(cfg.stateDir, "worktrees", id))) {
-      await this.reply(msg.chatId, `任务 ${id} 的工作副本已不存在，无法恢复。`);
-      return;
+      return { ok: false, message: `任务 ${id} 的工作副本已不存在，无法恢复。`, status: task.status };
     }
     const limit = Math.max(1, cfg.worker.concurrency ?? 1);
     if (this.active.size >= limit) {
-      await this.reply(msg.chatId, `当前并发已满（${limit}），稍后再恢复 ${id}。`);
-      return;
+      return { ok: false, message: `当前并发已满（${limit}），稍后再恢复 ${id}。`, status: task.status };
     }
 
     const startedAt = this.now();
     if (!store.transition(id, "running", { startedAt, error: null })) {
-      await this.reply(msg.chatId, `恢复失败 · ${id}`);
-      return;
+      return { ok: false, message: `恢复失败 · ${id}`, status: store.get(id)?.status ?? null };
     }
-    await this.reply(msg.chatId, `恢复执行 · ${id}\n分支 ${task.branch ?? `pisa/${id}`}`, id);
-    this.launch({ ...task, status: "running", startedAt });
+    return {
+      ok: true,
+      message: `恢复执行 · ${id}\n分支 ${task.branch ?? `pisa/${id}`}`,
+      status: "running",
+      launch: () => this.launch({ ...task, status: "running", startedAt }),
+    };
   }
 
   /** 取一个排队任务执行；返回是否真的执行了 */
   async drainOnce(): Promise<boolean> {
-    if (this.stopping) return false;
+    if (this.stopping || this.executorPaused) return false;
     let started = false;
     while (true) {
       await this.fill();
