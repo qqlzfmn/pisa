@@ -47,8 +47,8 @@ pisa core 的全部能力目前只能经聊天通道使用：定位任务、看�
 | --- | --- |
 | FR-001 | 守护进程启动时，若 `web.enabled` 为真，在 `127.0.0.1:<web.port>` 提供 HTTP 服务；`bun run web` 以同样的默认值直接启动带 Web 控制台的守护进程 |
 | FR-002 | `GET /ui` 返回单页控制台 HTML；`GET /` 重定向到 `/ui` |
-| FR-003 | 除 `/health` 外的路由要求 token：请求携带 `?token=`、`Authorization: Bearer`、`x-pisa-token` 头或 `pisa_web` cookie 之一；缺失或不匹配返回 401。`/health` 是存活探针，不鉴权，只回 `ok` 与 `uptimeSec`；完整健康快照在需 token 的 `/api/health`，见 018-health-metrics |
-| FR-004 | `GET /ui?token=<token>` 用 `Set-Cookie` 记住 token，之后的同源请求不再需要 URL 参数 |
+| FR-003 | 除 `/health` 与浏览器入口的 token 交换外，路由要求 token：请求携带 `Authorization: Bearer`、`x-pisa-token` 头或 `pisa_web` cookie 之一；缺失或不匹配返回 401。`?token=` 不是 API 凭证，只用于 `GET /ui` 与 `GET /` 的一次性交换。`/health` 是存活探针，不鉴权，只回 `ok` 与 `uptimeSec`；完整健康快照在需 token 的 `/api/health`，见 018-health-metrics |
+| FR-004 | `GET /ui?token=<token>` 只做一次交换：校验通过后 `Set-Cookie` 下发 `pisa_web` 并 302 到 `/ui`，地址栏、历史与书签里不留 token；之后的同源请求只靠 cookie。`GET /?token=<token>` 走同一次交换并 302 到 `/ui`；无效 token 返回 401 且不下发 cookie |
 | FR-005 | `GET /api/tasks?repo=<别名>` 返回 `{ daemon, counts, total, repos, running, queued, finished }`；`repo` 只过滤三个列表，不过滤汇总计数 |
 | FR-006 | 任务 JSON 字段：`id`、`status`、`repo`、`prompt`、`branch`、`prUrl`、`createdAt`、`startedAt`、`endedAt`、`duration`（人类可读，运行中按当前时间算）、`summary`、`error` |
 | FR-007 | `GET /api/tasks/<id>` 返回 `{ task, logTail }`；日志尾部取 `.pisa/logs/<id>.log` 的最后 200 行，`{ts,stage,msg}` 行格式化为 `HH:MM:SS stage msg`，解析失败原样保留；任务不存在返回 404 |
@@ -64,13 +64,14 @@ pisa core 的全部能力目前只能经聊天通道使用：定位任务、看�
 ## 5. 验收
 
 1. `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:<port>/ui`（无 token）→ `401`
-2. 带正确 token 打开 `/ui` → 200，返回 HTML，并下发 `pisa_web` cookie
-3. `GET /api/tasks` 返回三组列表与计数；带 `repo=<别名>` 时列表只剩该仓库
-4. 对一个有日志的任务 `GET /api/tasks/<id>` → 返回 prompt、分支、PR、耗时与日志尾部
-5. `POST /api/tasks {prompt:"修一下登录"}` → 任务落库为 `queued`，响应带 `taskId`
-6. `POST /api/tasks/<id>/cancel` → 排队任务变为 `cancelled`
-7. `POST /api/tasks/<id>/merge` 不带 `confirm` → 400；带 `confirm: true` → 分支合入主干，`task_effects` 出现 `merge`
-8. `bun test` 与 `bunx tsc --noEmit` 通过
+2. 带正确 token 打开 `/ui?token=<token>` → 302 到 `/ui`，响应头下发 `pisa_web` cookie；随后带该 cookie 请求 `/ui` → 200 返回 HTML
+3. `GET /api/tasks?token=<token>` → 401；同样的 token 放在 `x-pisa-token` 头 → 200
+4. `GET /api/tasks` 返回三组列表与计数；带 `repo=<别名>` 时列表只剩该仓库
+5. 对一个有日志的任务 `GET /api/tasks/<id>` → 返回 prompt、分支、PR、耗时与日志尾部
+6. `POST /api/tasks {prompt:"修一下登录"}` → 任务落库为 `queued`，响应带 `taskId`
+7. `POST /api/tasks/<id>/cancel` → 排队任务变为 `cancelled`
+8. `POST /api/tasks/<id>/merge` 不带 `confirm` → 400；带 `confirm: true` → 分支合入主干，`task_effects` 出现 `merge`
+9. `bun test` 与 `bunx tsc --noEmit` 通过
 
 ## 6. 非目标
 

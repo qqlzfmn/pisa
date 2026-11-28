@@ -24,6 +24,7 @@
 
 ### 修复
 
+- 浏览器地址栏不再留 token：`?token=` 降级为一次性交换，`GET /ui?token=` 与 `GET /?token=` 校验通过后下发 `HttpOnly` cookie 并 302 到 `/ui`，token 不再进入历史、书签或被记录的 URL；`?token=` 不再是 API 凭证（`/api/*`、`/state`、`/settings` 等只认 `Authorization: Bearer`、`x-pisa-token` 与 cookie），页面也不再往请求里拼 `?token=`（`src/web.ts`、`src/web-ui.ts`、`tests/web.test.ts`、`docs/specs/015-web-console/`）
 - guard 按路径拦凭据目录：bash 参数与 `read`/`write` 等文件工具的路径先展开 `~`、`$HOME`、`${HOME}` 并按 workdir 解析，命中 `~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.docker/config.json`、`~/.config/gh`、`~/.netrc`、`~/.npmrc`、`~/.git-credentials`、`/etc/shadow` 即拒绝，堵住「`cat ~/.ssh/id_rsa`、`cp ~/.netrc .` 把本机凭据写进工作副本再随分支与 PR 交付」；逃生门只有 `readDirs`/`writeDirs`，配置里的 `~`/`$HOME` 同样展开（`extensions/guard.ts`、`src/capabilities.ts`、`tests/guard.test.ts`、`tests/capabilities.test.ts`、`docs/specs/014-worker-guard/`、`docs/specs/025-runtime-capabilities/`）
 - guard 能力清单补齐就地写入/解包类命令：`sed -i` 的文件（含 `-i.bak`、`--in-place`、`-e/-f` 脚本形态）、`dd` 的 `of=`、`rsync` 的目标、`unzip -d`、`tar -C`/`--directory` 都按可写目录校验，不再让一次提示词注入改写系统文件或部署目录；相对路径仍视为工作副本内，`sed` 无 `-i` 与 sed 脚本里的路径不误判（`extensions/guard.ts`、`tests/guard.test.ts`、`docs/specs/025-runtime-capabilities/`）
 - 「放回队列」意图落库：管理页把运行中任务拖回排队区时，`cancel_requested` 与新增的 `tasks.requeue_requested` 一条语句写库，删掉只在进程内存在的 `pendingRequeue` 集合；进程在 Worker 退出前重启，`recoverInterrupted` 先兑现回队意图（任务回 `queued`，代次加一，保留工作副本、分支、会话与上下文），不再退化成 `cancelled` 要人工重派；显式取消会清掉未兑现的回队意图，回队兑现后两个标记一起清零，启动日志与恢复计数新增 `requeued`（`src/store.ts`、`src/router.ts`、`src/types.ts`、`src/index.ts`、`tests/router.test.ts`、`docs/specs/033-requeue-intent-persisted/`）

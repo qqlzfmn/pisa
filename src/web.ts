@@ -130,17 +130,22 @@ function cookieValue(header: string | null, name: string): string | null {
   return null;
 }
 
-/** 请求里携带的 token：查询参数、Bearer、专用头、cookie，任一命中即可 */
-function requestToken(req: Request, url: URL): { token: string; fromQuery: boolean } | null {
-  const query = url.searchParams.get("token");
-  if (query) return { token: query, fromQuery: true };
+/**
+ * 请求里携带的 token：Bearer、专用头、cookie。
+ * URL 查询参数不参与鉴权：`?token=` 只在 `/ui` 与 `/` 做一次换 cookie 的交换，
+ * 这样凭据不会进入浏览器历史、书签或被记录的 URL。
+ */
+function requestToken(req: Request): string | null {
   const auth = req.headers.get("authorization");
-  if (auth && /^bearer\s+/i.test(auth)) return { token: auth.replace(/^bearer\s+/i, "").trim(), fromQuery: false };
+  if (auth && /^bearer\s+/i.test(auth)) return auth.replace(/^bearer\s+/i, "").trim();
   const header = req.headers.get("x-pisa-token");
-  if (header) return { token: header, fromQuery: false };
-  const cookie = cookieValue(req.headers.get("cookie"), WEB_COOKIE);
-  if (cookie) return { token: cookie, fromQuery: false };
-  return null;
+  if (header) return header;
+  return cookieValue(req.headers.get("cookie"), WEB_COOKIE);
+}
+
+/** 换到的 cookie：HttpOnly 防止脚本读取，SameSite=Strict 阻止跨站携带 */
+function sessionCookie(token: string): Record<string, string> {
+  return { "set-cookie": `${WEB_COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/` };
 }
 
 function tailLog(cfg: Config, id: string): string[] {
@@ -228,8 +233,8 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
   }
 
   /** 重启：退出码 75 交给看护；不在看护模式下拒绝，避免把服务停死 */
-  async function restartResponse(req: Request, headers: Record<string, string>): Promise<Response> {
-    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST", ...headers });
+  async function restartResponse(req: Request): Promise<Response> {
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
     const body = await readJson(req);
     if (body.confirm !== true) throw new HttpError(400, "重启需要二次确认（confirm: true）");
     const restart = restartInfo();
@@ -238,7 +243,6 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       return json(
         { ok: false, error: "当前进程不在看护模式下运行（PISA_SUPERVISED=1），请手动重启", restart },
         409,
-        headers,
       );
     }
     record("restart", "pisa", true, "退出 75，等待看护拉起");
@@ -247,7 +251,6 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     return json(
       { ok: true, restarting: true, message: "正在重启：进程退出 75，看护会拉起新进程（约 1–30 秒）", restart },
       200,
-      headers,
     );
   }
   /** 服务控制只接受本机 Host：token 之外再加一道防误暴露 */
@@ -288,16 +291,16 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     };
   }
 
-  async function serviceAction(req: Request, action: "start" | "stop", headers: Record<string, string>): Promise<Response> {
-    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST", ...headers });
-    if (!isLocalRequest(req)) return json({ ok: false, error: "只接受本机请求" }, 403, headers);
+  async function serviceAction(req: Request, action: "start" | "stop"): Promise<Response> {
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
+    if (!isLocalRequest(req)) return json({ ok: false, error: "只接受本机请求" }, 403);
     const body = await readJson(req);
     if (body.confirm !== true) throw new HttpError(400, "服务操作需要二次确认（confirm: true）");
     const service = serviceStatus();
     if (action === "stop") {
       if (!deps.stopPisa) {
         record("service.stop", "pisa", false, "未装配停止回调");
-        return json({ ok: false, error: "当前进程没有停止回调", service }, 409, headers);
+        return json({ ok: false, error: "当前进程没有停止回调", service }, 409);
       }
       record("service.stop", "pisa", true, "退出 0");
       setTimeout(() => deps.stopPisa?.(), 100);
@@ -311,26 +314,25 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
           service,
         },
         200,
-        headers,
       );
     }
     if (service.daemon.alive) {
-      return json({ ok: false, error: "服务已在运行（守护进程心跳正常）", service }, 409, headers);
+      return json({ ok: false, error: "服务已在运行（守护进程心跳正常）", service }, 409);
     }
     if (!service.supervised || !deps.restartPisa) {
       record("service.start", "pisa", false, "无看护回调");
-      return json({ ok: false, error: `当前无法自启动，请运行：${service.commands.start}`, service }, 409, headers);
+      return json({ ok: false, error: `当前无法自启动，请运行：${service.commands.start}`, service }, 409);
     }
     record("service.start", "pisa", true, "退出 75，等待看护拉起");
     setTimeout(() => deps.restartPisa?.(), 100);
-    return json({ ok: true, starting: true, message: "正在启动：进程退出 75，看护会拉起新进程", service }, 200, headers);
+    return json({ ok: true, starting: true, message: "正在启动：进程退出 75，看护会拉起新进程", service }, 200);
   }
 
   /** 改进循环读写：状态永远来自持久化的 meta，不信任页面缓存 */
-  async function improveResponse(req: Request, action: string | null, headers: Record<string, string>): Promise<Response> {
-    if (!deps.improve) return json({ ok: false, error: "改进循环未装配" }, 409, headers);
-    if (!action && req.method === "GET") return json({ ok: true, improve: deps.improve.status() }, 200, headers);
-    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: action ? "POST" : "GET", ...headers });
+  async function improveResponse(req: Request, action: string | null): Promise<Response> {
+    if (!deps.improve) return json({ ok: false, error: "改进循环未装配" }, 409);
+    if (!action && req.method === "GET") return json({ ok: true, improve: deps.improve.status() }, 200);
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: action ? "POST" : "GET" });
     const body = await readJson(req);
     if (body.confirm !== true) throw new HttpError(400, "改进循环操作需要二次确认（confirm: true）");
     const direction = typeof body.direction === "string" ? body.direction.trim() : undefined;
@@ -358,14 +360,14 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       if (intervalSec !== undefined) improve = deps.improve.setInterval(intervalSec);
       detail = "direction updated";
     } else {
-      return json({ ok: false, error: "未知操作" }, 404, headers);
+      return json({ ok: false, error: "未知操作" }, 404);
     }
     record("improve", action ?? "improve", true, detail);
-    return json({ ok: true, improve }, 200, headers);
+    return json({ ok: true, improve }, 200);
   }
 
   /** 历史：状态/仓库/时间/关键词筛选 + 分页；筛选同一份结果算成功率与分位 */
-  function historyResponse(url: URL, headers: Record<string, string>): Response {
+  function historyResponse(url: URL): Response {
     const rawStatus = url.searchParams.get("status")?.trim();
     let statuses: TaskStatus[] | undefined;
     if (rawStatus) {
@@ -373,7 +375,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         .split(",")
         .map((item) => item.trim())
         .filter((item): item is TaskStatus => HISTORY_STATUSES.has(item as TaskStatus));
-      if (statuses.length === 0) return json({ ok: false, error: `未知状态：${rawStatus}` }, 400, headers);
+      if (statuses.length === 0) return json({ ok: false, error: `未知状态：${rawStatus}` }, 400);
     }
     const number = (key: string): number | undefined => {
       const raw = url.searchParams.get(key);
@@ -403,13 +405,12 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         items: result.tasks.map((task) => boardTask(task, now())),
       },
       200,
-      headers,
     );
   }
 
-  async function reposResponse(req: Request, headers: Record<string, string>): Promise<Response> {
-    if (req.method === "GET") return json({ ok: true, ...listRepos(configFile) }, 200, headers);
-    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST", ...headers });
+  async function reposResponse(req: Request): Promise<Response> {
+    if (req.method === "GET") return json({ ok: true, ...listRepos(configFile) }, 200);
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST" });
     const body = await readJson(req);
     if (body.confirm !== true) throw new HttpError(400, "新增仓库需要二次确认（confirm: true）");
     const result = addRepo(configFile, {
@@ -419,41 +420,41 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       remote: body.remote,
     });
     record("repo", typeof body.alias === "string" ? body.alias : "-", result.ok, result.errors.join("；").slice(0, 400) || "add");
-    if (!result.ok) return json({ ok: false, error: result.errors[0], errors: result.errors }, 400, headers);
-    return json({ ...result, saved: true, restartRequired: true, ...listRepos(configFile) }, 200, headers);
+    if (!result.ok) return json({ ok: false, error: result.errors[0], errors: result.errors }, 400);
+    return json({ ...result, saved: true, restartRequired: true, ...listRepos(configFile) }, 200);
   }
 
-  async function repoDelete(req: Request, alias: string, headers: Record<string, string>): Promise<Response> {
-    if (req.method !== "DELETE") return json({ ok: false, error: "方法不支持" }, 405, { allow: "DELETE", ...headers });
+  async function repoDelete(req: Request, alias: string): Promise<Response> {
+    if (req.method !== "DELETE") return json({ ok: false, error: "方法不支持" }, 405, { allow: "DELETE" });
     const body = await readJson(req);
     if (body.confirm !== true) throw new HttpError(400, "移除仓库需要二次确认（confirm: true）");
     const result = removeRepo(configFile, alias);
     record("repo", alias, result.ok, result.errors.join("；").slice(0, 400) || `removed${result.removedSchedules?.length ? ` schedules=${result.removedSchedules.join(",")}` : ""}`);
-    if (!result.ok) return json({ ok: false, error: result.errors[0], errors: result.errors }, 404, headers);
-    return json({ ...result, removed: true, restartRequired: true, ...listRepos(configFile) }, 200, headers);
+    if (!result.ok) return json({ ok: false, error: result.errors[0], errors: result.errors }, 404);
+    return json({ ...result, removed: true, restartRequired: true, ...listRepos(configFile) }, 200);
   }
 
   /** 拖拽入口：运行区=置顶并补槽位；排队区=改优先级/顺序或把运行中任务放回队列 */
-  async function queueResponse(req: Request, headers: Record<string, string>): Promise<Response> {
-    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST", ...headers });
+  async function queueResponse(req: Request): Promise<Response> {
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
     const body = await readJson(req);
     if (body.confirm !== true) throw new HttpError(400, "队列调整需要二次确认（confirm: true）");
     const id = typeof body.id === "string" ? body.id.trim() : "";
     const zone = body.zone === "running" ? "running" : body.zone === "queued" ? "queued" : null;
-    if (!id || !zone) return json({ ok: false, error: "需要 id 与 zone（running|queued）" }, 400, headers);
+    if (!id || !zone) return json({ ok: false, error: "需要 id 与 zone（running|queued）" }, 400);
     const task = store.get(id);
-    if (!task) return json({ ok: false, error: `找不到任务 ${id}` }, 404, headers);
+    if (!task) return json({ ok: false, error: `找不到任务 ${id}` }, 404);
     const wanted = body.priority === undefined ? undefined : queuePriority(body.priority, task.queuePriority ?? "normal");
 
     if (zone === "running") {
-      if (task.status === "running") return json({ ok: true, status: "running", message: `任务 ${id} 已在运行` }, 200, headers);
+      if (task.status === "running") return json({ ok: true, status: "running", message: `任务 ${id} 已在运行` }, 200);
       if (task.status === "paused") {
         const started = await router.startTask(id);
         record("queue", id, started.ok, started.message.slice(0, 200));
-        return json(started, started.ok ? 200 : 409, headers);
+        return json(started, started.ok ? 200 : 409);
       }
       if (task.status !== "queued") {
-        return json({ ok: false, status: task.status, error: `任务 ${id} 处于 ${task.status}，不能启动` }, 409, headers);
+        return json({ ok: false, status: task.status, error: `任务 ${id} 处于 ${task.status}，不能启动` }, 409);
       }
       const priority = wanted ?? "high";
       const { min } = store.queueRankBounds(priority);
@@ -461,23 +462,23 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       await router.pump();
       const after = store.get(id);
       record("queue", id, true, `zone=running priority=${priority}`);
-      return json({ ok: true, status: after?.status ?? null, message: `已置顶并尝试启动 · ${id}` }, 200, headers);
+      return json({ ok: true, status: after?.status ?? null, message: `已置顶并尝试启动 · ${id}` }, 200);
     }
 
     if (task.status === "running" || task.status === "paused" || task.status === "cancelled") {
       const re = await router.requeueTask(id);
       record("requeue", id, re.ok, re.message.slice(0, 200));
-      return json(re, re.ok ? 200 : 409, headers);
+      return json(re, re.ok ? 200 : 409);
     }
     if (task.status !== "queued") {
-      return json({ ok: false, status: task.status, error: `任务 ${id} 已结束（${task.status}），不能重排` }, 409, headers);
+      return json({ ok: false, status: task.status, error: `任务 ${id} 已结束（${task.status}），不能重排` }, 409);
     }
     const beforeId = typeof body.before === "string" && body.before.trim() ? body.before.trim() : null;
     let priority = wanted ?? task.queuePriority ?? "normal";
     let rank: number;
     if (beforeId) {
       const before = store.get(beforeId);
-      if (!before || before.status !== "queued") return json({ ok: false, error: `目标任务不在排队：${beforeId}` }, 400, headers);
+      if (!before || before.status !== "queued") return json({ ok: false, error: `目标任务不在排队：${beforeId}` }, 400);
       priority = wanted ?? before.queuePriority ?? "normal";
       rank = (before.queueRank ?? 0) - 1;
     } else {
@@ -486,31 +487,31 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     }
     store.setQueueOrder(id, priority, rank);
     record("queue", id, true, `zone=queued priority=${priority}${beforeId ? ` before=${beforeId}` : ""}`);
-    return json({ ok: true, status: "queued", priority, message: `已更新排队顺序 · ${id}` }, 200, headers);
+    return json({ ok: true, status: "queued", priority, message: `已更新排队顺序 · ${id}` }, 200);
   }
 
   /** 单个任务的三个新动作：优先级、放回队列、立刻启动 */
-  async function taskAction(id: string, action: string, req: Request, headers: Record<string, string>): Promise<Response> {
-    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST", ...headers });
+  async function taskAction(id: string, action: string, req: Request): Promise<Response> {
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
     const body = await readJson(req);
     if (body.confirm !== true) throw new HttpError(400, "任务操作需要二次确认（confirm: true）");
     if (action === "priority") {
       const priority = body.priority;
       if (priority !== "high" && priority !== "normal" && priority !== "low") {
-        return json({ ok: false, error: "priority 必须是 high/normal/low" }, 400, headers);
+        return json({ ok: false, error: "priority 必须是 high/normal/low" }, 400);
       }
       const result = router.setTaskPriority(id, priority);
       record("priority", id, result.ok, `${priority}${result.ok ? "" : ` ${result.message}`}`.slice(0, 200));
-      return json(result, result.ok ? 200 : result.status === null ? 404 : 409, headers);
+      return json(result, result.ok ? 200 : result.status === null ? 404 : 409);
     }
     if (action === "requeue") {
       const result = await router.requeueTask(id);
       record("requeue", id, result.ok, result.message.slice(0, 200));
-      return json(result, result.ok ? 200 : result.status === null ? 404 : 409, headers);
+      return json(result, result.ok ? 200 : result.status === null ? 404 : 409);
     }
     const result = await router.startTask(id);
     record("start", id, result.ok, result.message.slice(0, 200));
-    return json(result, result.ok ? 200 : result.status === null ? 404 : 409, headers);
+    return json(result, result.ok ? 200 : result.status === null ? 404 : 409);
   }
 
   // 写操作串行：回执总线按 chatId 收集，并发派活会互相偷走回复；合并也需要独占仓库
@@ -543,7 +544,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
   }
 
   /** 管理 API 的状态快照：与 Web 看板同源，脚本与 agent 只依赖这一份 */
-  function stateResponse(repo: string | undefined, headers: Record<string, string>): Response {
+  function stateResponse(repo: string | undefined): Response {
     const at = now();
     const snapshot = statusSnapshot(store);
     const slots = slotState(Math.max(1, cfg.worker.concurrency ?? 1), store.runningTasks());
@@ -566,14 +567,13 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         last24h: windowMetrics(store, at),
       },
       200,
-      headers,
     );
   }
 
   /** 任务详情：`/api/tasks/:id` 用 task，管理 API 用 ticket，字段完全一致 */
-  function ticketResponse(id: string, key: "task" | "ticket", headers: Record<string, string>): Response {
+  function ticketResponse(id: string, key: "task" | "ticket"): Response {
     const task = store.get(id);
-    if (!task) return json({ ok: false, error: "找不到任务" }, 404, headers);
+    if (!task) return json({ ok: false, error: "找不到任务" }, 404);
     const at = now();
     return json(
       {
@@ -588,7 +588,6 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         logTail: tailLog(cfg, task.id),
       },
       200,
-      headers,
     );
   }
 
@@ -597,11 +596,10 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     id: string,
     method: string,
     req: Request,
-    headers: Record<string, string>,
     requireConfirm: boolean,
   ): Promise<Response> {
     if (method !== "GET" && method !== "POST") {
-      return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST", ...headers });
+      return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST" });
     }
     if (method === "POST" && requireConfirm) {
       const body = await readJson(req);
@@ -610,7 +608,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     const preview = router.rewindPreview(id);
     if (!preview.ok) {
       if (method === "POST") record("rewind", id, false, preview.error);
-      return json({ ok: false, error: preview.error }, 409, headers);
+      return json({ ok: false, error: preview.error }, 409);
     }
     if (method === "GET") {
       return json(
@@ -623,7 +621,6 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
           text: formatRewindPlan(preview.plan, cfg.trigger),
         },
         200,
-        headers,
       );
     }
     // 撤销要删分支、推远端，和其它写操作一样独占
@@ -649,12 +646,11 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         message,
       },
       exec.rewound ? 200 : 409,
-      headers,
     );
   }
 
   /** 合并：复用 IM 的验证与快进逻辑；成功后需要重启守护进程才能生效 */
-  async function mergeResponse(id: string, headers: Record<string, string>): Promise<Response> {
+  async function mergeResponse(id: string): Promise<Response> {
     const result = await run(webMessage(cfg, web, "merge", id));
     const task = store.get(id);
     const done = Boolean(task && store.effectsOf(id).some((e) => e.kind === "merge"));
@@ -667,23 +663,22 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         restartRequired: result.ok && done,
       },
       result.ok && done ? 200 : 409,
-      headers,
     );
   }
 
   /** 配置读写：Web 控制台与管理 API 共用；保存后需要重启 */
-  async function configResponse(req: Request, headers: Record<string, string>): Promise<Response> {
-    if (req.method === "GET") return json({ ok: true, ...editableConfig(configFile), restart: restartInfo() }, 200, headers);
-    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST", ...headers });
+  async function configResponse(req: Request): Promise<Response> {
+    if (req.method === "GET") return json({ ok: true, ...editableConfig(configFile), restart: restartInfo() }, 200);
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST" });
     const body = await readJson(req);
     if (body.confirm !== true) throw new HttpError(400, "保存配置需要二次确认（confirm: true）");
     const checked = validateConfigPatch(body.patch, { baseDir: dirname(configFile) });
     if (!checked.ok) {
       record("config.save", configFile, false, checked.errors.join("；").slice(0, 400));
-      return json({ ok: false, error: checked.errors[0], errors: checked.errors }, 400, headers);
+      return json({ ok: false, error: checked.errors[0], errors: checked.errors }, 400);
     }
     const changed = Object.keys(checked.patch);
-    if (changed.length === 0) return json({ ok: false, error: "补丁里没有可保存的配置段" }, 400, headers);
+    if (changed.length === 0) return json({ ok: false, error: "补丁里没有可保存的配置段" }, 400);
     try {
       saveConfigPatch(configFile, checked.patch);
     } catch (err) {
@@ -704,7 +699,6 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         restart: restartInfo(),
       },
       200,
-      headers,
     );
   }
 
@@ -763,13 +757,16 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
       return livenessResponse();
     }
-    const credential = requestToken(req, url);
-    if (!credential || !safeEqual(credential.token, token)) {
+    const credential = requestToken(req);
+    // 浏览器入口的一次性交换：URL 里的 token 只用来换 cookie，随后 302 到无参数地址
+    const queryToken = url.searchParams.get("token");
+    if (queryToken !== null && req.method === "GET" && (url.pathname === "/" || url.pathname === "/ui")) {
+      if (!safeEqual(queryToken, token)) return json({ ok: false, error: "未授权" }, 401, { "www-authenticate": "Bearer" });
+      return new Response(null, { status: 302, headers: { location: "/ui", ...sessionCookie(token) } });
+    }
+    if (!credential || !safeEqual(credential, token)) {
       return json({ ok: false, error: "未授权" }, 401, { "www-authenticate": "Bearer" });
     }
-    const setCookie: Record<string, string> = credential.fromQuery
-      ? { "set-cookie": `${WEB_COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/` }
-      : {};
 
     // ---- 管理 API：脚本与 agent 的稳定入口，与 Web 共用同一个 127.0.0.1 服务与 token ----
     if (url.pathname === "/api/health") {
@@ -778,45 +775,45 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     }
     if (url.pathname === "/state") {
       if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
-      return stateResponse(url.searchParams.get("repo") || undefined, setCookie);
+      return stateResponse(url.searchParams.get("repo") || undefined);
     }
     if (url.pathname === "/executor/pause" || url.pathname === "/executor/resume") {
       if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
       const paused = url.pathname.endsWith("/pause");
       const state = router.setExecutorPaused(paused, web.userId);
       record(paused ? "executor.pause" : "executor.resume", "executor", true, paused ? "暂停调度" : "恢复调度");
-      return json({ ok: true, executor: state }, 200, setCookie);
+      return json({ ok: true, executor: state }, 200);
     }
     if (url.pathname === "/settings" || url.pathname === "/api/config") {
-      return configResponse(req, setCookie);
+      return configResponse(req);
     }
     if (url.pathname === "/restart" || url.pathname === "/api/restart") {
-      return restartResponse(req, setCookie);
+      return restartResponse(req);
     }
 
     if (url.pathname === "/api/service") {
       if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
-      return json({ ok: true, service: serviceStatus() }, 200, setCookie);
+      return json({ ok: true, service: serviceStatus() }, 200);
     }
     if (url.pathname === "/api/service/start" || url.pathname === "/api/service/stop") {
-      return serviceAction(req, url.pathname.endsWith("/start") ? "start" : "stop", setCookie);
+      return serviceAction(req, url.pathname.endsWith("/start") ? "start" : "stop");
     }
-    if (url.pathname === "/api/service/restart") return restartResponse(req, setCookie);
+    if (url.pathname === "/api/service/restart") return restartResponse(req);
 
     if (url.pathname === "/api/improve" || url.pathname.startsWith("/api/improve/")) {
       const action = url.pathname === "/api/improve" ? null : url.pathname.slice("/api/improve/".length);
-      return improveResponse(req, action, setCookie);
+      return improveResponse(req, action);
     }
 
     if (url.pathname === "/api/history") {
       if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
-      return historyResponse(url, setCookie);
+      return historyResponse(url);
     }
 
-    if (url.pathname === "/api/repos") return reposResponse(req, setCookie);
+    if (url.pathname === "/api/repos") return reposResponse(req);
     const repoMatch = /^\/api\/repos\/([\w-]+)$/.exec(url.pathname);
-    if (repoMatch) return repoDelete(req, repoMatch[1] as string, setCookie);
-    if (url.pathname === "/api/queue") return queueResponse(req, setCookie);
+    if (repoMatch) return repoDelete(req, repoMatch[1] as string);
+    if (url.pathname === "/api/queue") return queueResponse(req);
 
     const ticketMatch = TICKET_ROUTE.exec(url.pathname);
     if (ticketMatch) {
@@ -824,30 +821,30 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       const id = rawId as string;
       if (!action) {
         if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
-        return ticketResponse(id, "ticket", setCookie);
+        return ticketResponse(id, "ticket");
       }
       if (action === "priority" || action === "requeue" || action === "start") {
-        return taskAction(id, action, req, setCookie);
+        return taskAction(id, action, req);
       }
-      if (action === "rewind") return rewindResponse(id, req.method, req, setCookie, false);
+      if (action === "rewind") return rewindResponse(id, req.method, req, false);
       if (action === "merge") {
         if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
-        return mergeResponse(id, setCookie);
+        return mergeResponse(id);
       }
       if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
       const result = action === "retry" ? await router.retryTask(id) : await router.stopTask(id);
       record(action === "retry" ? "retry" : "cancel", id, result.ok, result.message.slice(0, 200));
       const status = result.status === null ? 404 : result.ok ? 200 : 409;
-      return json(result, status, setCookie);
+      return json(result, status);
     }
 
     if (req.method === "GET" && url.pathname === "/ui") {
       return new Response(WEB_UI, {
-        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...setCookie },
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
       });
     }
     if (req.method === "GET" && url.pathname === "/") {
-      return new Response(null, { status: 302, headers: { location: `/ui${credential.fromQuery ? `?token=${encodeURIComponent(credential.token)}` : ""}` } });
+      return new Response(null, { status: 302, headers: { location: "/ui" } });
     }
 
     if (url.pathname === "/api/metrics") {
@@ -857,14 +854,14 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       const at = now();
       // 起点早于第一个桶，跨窗口仍在进行的任务才不会被漏掉
       const tasks = store.tasksInWindow(at - hours * 60 * 60 * 1000, at);
-      return json({ ok: true, hours, ...metricHistory(tasks, at, hours) }, 200, setCookie);
+      return json({ ok: true, hours, ...metricHistory(tasks, at, hours) }, 200);
     }
 
     if (url.pathname === "/api/audit") {
       if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
       const rawLimit = Number(url.searchParams.get("limit") ?? 50);
       const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50;
-      return json({ ok: true, file: audit.file, entries: audit.recent(limit) }, 200, setCookie);
+      return json({ ok: true, file: audit.file, entries: audit.recent(limit) }, 200);
     }
 
     if (url.pathname === "/api/tasks") {
@@ -889,7 +886,6 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
             finished: store.recentFinished(20, repo).map((t) => boardTask(t, at)),
           },
           200,
-          setCookie,
         );
       }
       if (req.method === "POST") {
@@ -900,7 +896,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         const repo = typeof body.repo === "string" && body.repo.trim() ? body.repo.trim() : undefined;
         const result = await dispatchTask(repo, prompt);
         record("dispatch", result.taskId || "-", result.ok, redact(prompt).slice(0, 120));
-        return json({ ...result, taskId: result.taskId || null }, result.ok ? 200 : 400, setCookie);
+        return json({ ...result, taskId: result.taskId || null }, result.ok ? 200 : 400);
       }
       return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST" });
     }
@@ -913,7 +909,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       if (!action) {
         if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
         const task = store.get(id);
-        if (!task) return json({ ok: false, error: "找不到任务" }, 404, setCookie);
+        if (!task) return json({ ok: false, error: "找不到任务" }, 404);
         const at = now();
         return json(
           {
@@ -923,12 +919,11 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
             logTail: tailLog(cfg, task.id),
           },
           200,
-          setCookie,
         );
       }
 
       if (action === "priority" || action === "requeue" || action === "start") {
-        return taskAction(id, action, req, setCookie);
+        return taskAction(id, action, req);
       }
       if (action === "rewind") {
         if (req.method !== "GET" && req.method !== "POST") {
@@ -942,7 +937,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         if (!preview.ok) {
           // 预览是只读动作，只在真正执行时留痕
           if (req.method === "POST") record("rewind", id, false, preview.error);
-          return json({ ok: false, error: preview.error }, 409, setCookie);
+          return json({ ok: false, error: preview.error }, 409);
         }
         if (req.method === "GET") {
           return json(
@@ -955,7 +950,6 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
               text: formatRewindPlan(preview.plan, cfg.trigger),
             },
             200,
-            setCookie,
           );
         }
         // 撤销要删分支、推远端，和其它写操作一样独占
@@ -981,7 +975,6 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
             message,
           },
           exec.rewound ? 200 : 409,
-          setCookie,
         );
       }
 
@@ -997,7 +990,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
           ? Boolean(task && (task.status === "cancelled" || store.isCancelRequested(task.id)))
           : store.effectsOf(id).some((e) => e.kind === "merge");
       record(action as AuditEntry["action"], id, result.ok && done, result.message.slice(0, 200));
-      return json({ ok: result.ok && done, status: task?.status ?? null, message: result.message }, result.ok && done ? 200 : 409, setCookie);
+      return json({ ok: result.ok && done, status: task?.status ?? null, message: result.message }, result.ok && done ? 200 : 409);
     }
 
     return json({ ok: false, error: "未找到" }, 404);
