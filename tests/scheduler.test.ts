@@ -29,6 +29,9 @@ function makeScheduler(jobs: ScheduleJob[], over: Partial<Config> = {}) {
   return { got, store, s };
 }
 
+const pending = (store: Store): string[] =>
+  store.schedulePending().map((row) => `${row.jobId}@${row.stamp}`);
+
 describe("cron 解析", () => {
   test("每分钟", () => {
     const m = parseCron("* * * * *")!;
@@ -129,6 +132,123 @@ describe("定时任务调度", () => {
     s.stop();
     await s.tick(at(2026, 1, 5, 9, 0));
     expect(got.length).toBe(0);
+    store.close();
+  });
+
+  test("投递失败跨过触发分钟后仍重投，成功后只投一次", async () => {
+    const store = new Store(":memory:");
+    const got: IncomingMessage[] = [];
+    let down = true;
+    const s = new Scheduler({
+      cfg: cfg({ schedules: [{ id: "daily", cron: "0 9 * * *", prompt: "巡检" }] }),
+      store,
+      enqueue: (m) => {
+        if (down) throw new Error("router 不可用");
+        got.push(m);
+      },
+    });
+    await s.tick(at(2026, 1, 5, 9, 0));
+    expect(got.length).toBe(0);
+    expect(pending(store)).toEqual(["daily@2026-01-05T09:00"]);
+    expect(store.hasEvent("cron-claim:daily:2026-01-05T09:00")).toBe(false);
+
+    down = false;
+    // 09:01 已不在 cron 命中分钟，失败的那一分钟仍要重投
+    await s.tick(at(2026, 1, 5, 9, 1));
+    expect(got.map((m) => m.eventId)).toEqual(["cron:daily:2026-01-05T09:00"]);
+    expect(pending(store)).toEqual([]);
+    expect(store.hasEvent("cron-claim:daily:2026-01-05T09:00")).toBe(true);
+
+    await s.tick(at(2026, 1, 5, 9, 2));
+    expect(got.length).toBe(1);
+    store.close();
+  });
+
+  test("投递失败跨重启继续重投", async () => {
+    const store = new Store(":memory:");
+    const got: IncomingMessage[] = [];
+    let down = true;
+    const config = cfg({ schedules: [{ id: "daily", cron: "0 9 * * *", prompt: "巡检" }] });
+    const enqueue = (m: IncomingMessage) => {
+      if (down) throw new Error("router 不可用");
+      got.push(m);
+    };
+    const first = new Scheduler({ cfg: config, store, enqueue });
+    await first.tick(at(2026, 1, 5, 9, 0));
+    expect(pending(store)).toEqual(["daily@2026-01-05T09:00"]);
+
+    down = false;
+    const restarted = new Scheduler({ cfg: config, store, enqueue });
+    await restarted.tick(at(2026, 1, 5, 9, 5));
+    expect(got.map((m) => m.eventId)).toEqual(["cron:daily:2026-01-05T09:00"]);
+    expect(pending(store)).toEqual([]);
+    store.close();
+  });
+
+  test("重启跨过触发点只补最近一次，之后再重启不重复", async () => {
+    const store = new Store(":memory:");
+    const got: IncomingMessage[] = [];
+    const config = cfg({ schedules: [{ id: "daily", cron: "0 9 * * *", prompt: "巡检" }] });
+    const enqueue = (m: IncomingMessage) => void got.push(m);
+    await new Scheduler({ cfg: config, store, enqueue }).tick(at(2026, 1, 4, 10, 0));
+
+    // 停机跨过 1/5、1/6 两个 09:00，只补最近一次
+    await new Scheduler({ cfg: config, store, enqueue }).tick(at(2026, 1, 6, 9, 37));
+    expect(got.map((m) => m.eventId)).toEqual(["cron:daily:2026-01-06T09:00"]);
+
+    await new Scheduler({ cfg: config, store, enqueue }).tick(at(2026, 1, 6, 9, 40));
+    expect(got.length).toBe(1);
+    store.close();
+  });
+
+  test("首次启动没有历史时不补跑错过的触发", async () => {
+    const { got, store, s } = makeScheduler([{ id: "daily", cron: "0 9 * * *", prompt: "巡检" }]);
+    await s.tick(at(2026, 1, 6, 9, 37));
+    expect(got.length).toBe(0);
+    expect(pending(store)).toEqual([]);
+    store.close();
+  });
+
+  test("新增 job 不补它配置之前错过的触发", async () => {
+    const store = new Store(":memory:");
+    const got: IncomingMessage[] = [];
+    const enqueue = (m: IncomingMessage) => void got.push(m);
+    await new Scheduler({
+      cfg: cfg({ schedules: [{ id: "old", cron: "0 8 * * *", prompt: "旧" }] }),
+      store,
+      enqueue,
+    }).tick(at(2026, 1, 6, 8, 0));
+
+    const both = cfg({
+      schedules: [
+        { id: "old", cron: "0 8 * * *", prompt: "旧" },
+        { id: "new", cron: "0 9 * * *", prompt: "新" },
+      ],
+    });
+    await new Scheduler({ cfg: both, store, enqueue }).tick(at(2026, 1, 6, 9, 37));
+    expect(got.map((m) => m.eventId)).toEqual(["cron:old:2026-01-06T08:00"]);
+    store.close();
+  });
+
+  test("补跑投递失败后下一轮 tick 重投", async () => {
+    const store = new Store(":memory:");
+    const got: IncomingMessage[] = [];
+    let down = true;
+    const config = cfg({ schedules: [{ id: "daily", cron: "0 9 * * *", prompt: "巡检" }] });
+    const enqueue = (m: IncomingMessage) => {
+      if (down) throw new Error("router 不可用");
+      got.push(m);
+    };
+    const s = new Scheduler({ cfg: config, store, enqueue });
+    await s.tick(at(2026, 1, 6, 8, 0));
+    await s.tick(at(2026, 1, 6, 9, 5));
+    expect(got.length).toBe(0);
+    expect(pending(store)).toEqual(["daily@2026-01-06T09:00"]);
+
+    down = false;
+    await s.tick(at(2026, 1, 6, 9, 6));
+    expect(got.map((m) => m.eventId)).toEqual(["cron:daily:2026-01-06T09:00"]);
+    expect(pending(store)).toEqual([]);
     store.close();
   });
 });

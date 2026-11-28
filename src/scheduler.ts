@@ -1,4 +1,4 @@
-import type { Config, ScheduleJob } from "./config";
+import type { Config, ScheduleJob, SchedulerConfig } from "./config";
 import type { Store } from "./store";
 import type { IncomingMessage } from "./types";
 
@@ -16,6 +16,11 @@ const FIELDS = [
 ] as const;
 
 const TICK_MS = 30_000;
+const MINUTE_MS = 60_000;
+/** 补跑往回找的距离：覆盖日常/每周/每月例行，更稀的表达式（跨年）不补 */
+const MISFIRE_LOOKBACK_MINUTES = 366 * 24 * 60;
+/** 每个 job 上一次 tick 的时间；重启后据此找出该 job 停机期间错过的触发 */
+const lastTickKey = (jobId: string): string => `scheduler:last_tick:${jobId}`;
 
 const pad = (n: number): string => String(n).padStart(2, "0");
 
@@ -99,11 +104,15 @@ export interface SchedulerDeps {
 
 /**
  * 定时任务：每 30 秒 tick，命中 cron 的 job 投递一条消息，走 Router 的正常链路。
- * 同一分钟的重复触发靠 store.claimEvent 持久化占位挡住，进程重启也不会重投。
+ *
+ * 投递先落 `schedule_pending`，成功后才写 `cron-claim` 占位并删 pending：
+ * 失败的行在后续任意 tick 重试，不看当前分钟是否命中，进程重启也会继续；
+ * 重启/长暂停跨过触发点时，按每个 job 的 `scheduler:last_tick:<id>` 补跑最近一次错过的触发。
  */
 export class Scheduler {
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly jobs: Array<{ job: ScheduleJob; match: CronMatcher }> = [];
+  private readonly jobsById = new Map<string, ScheduleJob>();
   private readonly now: () => number;
 
   constructor(private deps: SchedulerDeps) {
@@ -126,6 +135,7 @@ export class Scheduler {
         continue;
       }
       this.jobs.push({ job, match });
+      this.jobsById.set(job.id, job);
     }
   }
 
@@ -148,18 +158,55 @@ export class Scheduler {
     this.timer = null;
   }
 
-  /** 检查当前分钟并投递；测试直接调用 */
+  /** 检查当前分钟、补跑错过的触发并重试未完成的投递；测试直接调用 */
   async tick(at = new Date(this.now())): Promise<void> {
     const sched = this.deps.cfg.scheduler;
     if (!sched) return;
+    const atMs = at.getTime();
     const stamp = minuteKey(at);
     for (const { job, match } of this.jobs) {
-      if (job.enabled === false || !match(at)) continue;
+      const lastTick = this.lastTick(job.id);
+      if (job.enabled !== false) {
+        // 上一次 tick 到现在跨过的触发点：只补最近一次，事件键仍用被错过的那一分钟
+        if (lastTick !== null) {
+          const missed = this.lastTriggerBefore(match, lastTick, at);
+          if (missed) this.ensurePending(job, minuteKey(missed), atMs);
+        }
+        if (match(at)) this.ensurePending(job, stamp, atMs);
+      }
+      // 停用的 job 也推进时间戳：重新启用时不补停用期间错过的触发
+      this.deps.store.setMeta(lastTickKey(job.id), String(atMs));
+    }
+    await this.flush(sched);
+  }
+
+  /** 登记待投递；已经有 `cron-claim` 占位说明这一分钟投递成功过，不再登记 */
+  private ensurePending(job: ScheduleJob, stamp: string, atMs: number): void {
+    if (this.deps.store.hasEvent(`cron-claim:${job.id}:${stamp}`)) return;
+    this.deps.store.addSchedulePending(job.id, stamp, atMs);
+  }
+
+  /**
+   * 投递所有待投递的行。失败只记账不删行，下一轮 tick 继续重试；
+   * 成功先写 `cron-claim` 再删 pending，重启时不会因为「已投递、未记账」而重开任务
+   * （Router 也按 `eventId` 去重，逐次重投最终只建一个任务）。
+   */
+  private async flush(sched: SchedulerConfig): Promise<void> {
+    for (const row of this.deps.store.schedulePending()) {
+      const job = this.jobsById.get(row.jobId);
+      if (!job || job.enabled === false) {
+        this.deps.store.deleteSchedulePending(row.jobId, row.stamp);
+        continue;
+      }
       // 占位 key 与消息 eventId 分开：eventId 会被 Router 再占位一次
-      if (!this.deps.store.claimEvent(`cron-claim:${job.id}:${stamp}`, `cron:${job.id}`)) continue;
+      const claim = `cron-claim:${job.id}:${row.stamp}`;
+      if (this.deps.store.hasEvent(claim)) {
+        this.deps.store.deleteSchedulePending(row.jobId, row.stamp);
+        continue;
+      }
       try {
         await this.deps.enqueue({
-          eventId: `cron:${job.id}:${stamp}`,
+          eventId: `cron:${job.id}:${row.stamp}`,
           channel: "cron",
           chatId: sched.chatId,
           userId: sched.userId,
@@ -167,9 +214,32 @@ export class Scheduler {
           repo: job.repo,
           isDirect: true,
         });
+        this.deps.store.claimEvent(claim, `cron:${job.id}`);
+        this.deps.store.deleteSchedulePending(row.jobId, row.stamp);
       } catch (e) {
-        console.warn(`[pisa] 定时任务 ${job.id} 投递失败：${String(e).slice(0, 300)}`);
+        const reason = String(e).slice(0, 300);
+        this.deps.store.failSchedulePending(row.jobId, row.stamp, reason);
+        console.warn(`[pisa] 定时任务 ${job.id} 投递失败，保留待重投：${reason}`);
       }
     }
+  }
+
+  private lastTick(jobId: string): number | null {
+    const raw = this.deps.store.getMeta(lastTickKey(jobId));
+    if (raw === null) return null;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+
+  /** 上一次 tick 与当前分钟之间最近一次错过的触发；往回最多找 366 天 */
+  private lastTriggerBefore(match: CronMatcher, fromMs: number, at: Date): Date | null {
+    const current = new Date(at.getTime());
+    current.setSeconds(0, 0);
+    const lower = Math.max(fromMs, current.getTime() - MISFIRE_LOOKBACK_MINUTES * MINUTE_MS);
+    for (let t = current.getTime() - MINUTE_MS; t > lower; t -= MINUTE_MS) {
+      const candidate = new Date(t);
+      if (match(candidate)) return candidate;
+    }
+    return null;
   }
 }
