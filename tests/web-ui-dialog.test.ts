@@ -125,7 +125,7 @@ describe("控制台弹框", () => {
     expect(closed).toBe(1);
   });
 
-  test("页面把入口按钮接到弹框，且主视图不含细节区块", () => {
+  test("页面把入口按钮接到弹框，主视图只放派活、改进与任务列表", () => {
     expect(() => new Function(DIALOG_SCRIPT)).not.toThrow();
     const script = WEB_UI.slice(WEB_UI.indexOf("<script>") + 8, WEB_UI.lastIndexOf("</script>"));
     for (const wire of [
@@ -139,7 +139,10 @@ describe("控制台弹框", () => {
       expect(script).toContain(wire);
     }
     const main = WEB_UI.slice(WEB_UI.indexOf("<main>"), WEB_UI.indexOf("</main>"));
-    for (const moved of ["配置中心", "rows-audit", "rows-history", "rows-repos", "service-start", "improve-start", "charts"]) {
+    for (const id of ["prompt", "send", "improve-status", "improve-start"]) {
+      expect(main).toContain(`id="${id}"`);
+    }
+    for (const moved of ["配置中心", "rows-audit", "rows-history", "rows-repos", "service-start", "charts"]) {
       expect(main).not.toContain(moved);
     }
     expect(WEB_UI.match(/class="modal-backdrop"/g)?.length).toBe(6);

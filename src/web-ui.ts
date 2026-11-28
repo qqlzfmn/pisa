@@ -1,7 +1,7 @@
 /**
  * 控制台单页：内联样式与原生脚本，不打包、不引框架。
  * 所有数据渲染都走 createElement + textContent，prompt 与日志不经过 innerHTML。
- * 主视图只放概览统计与任务列表；设置、配置、趋势、历史、审计、任务详情都开页内弹框（web-ui-dialog.ts）。
+ * 主视图放概览统计、派活、持续改进与任务列表；服务、设置、配置、趋势、历史、审计、任务详情都开页内弹框（web-ui-dialog.ts）。
  * 配置中心体积较大，HTML 与脚本片段拆在 web-ui-config.ts。
  */
 import { CONFIG_HTML, CONFIG_SCRIPT } from "./web-ui-config";
@@ -108,6 +108,30 @@ ${DIALOG_CSS}
     </div>
   </section>
 
+  <section id="dispatch">
+    <h2>派活</h2>
+    <textarea id="prompt" placeholder="描述要做的事；Enter 提交，Shift+Enter 换行"></textarea>
+    <div class="row">
+      <span id="dispatch-msg" class="muted"></span>
+      <div class="spacer"></div>
+      <button id="send" class="primary">派活</button>
+    </div>
+  </section>
+
+  <section id="improve">
+    <h2>持续改进 <span id="improve-status" class="badge"></span></h2>
+    <textarea id="improve-direction" placeholder="改进方向（下一轮提案使用；留空用默认方向）"></textarea>
+    <div class="row">
+      <label class="muted">间隔（秒）<input id="improve-interval" type="number" min="60" max="86400" style="width:110px"></label>
+      <span id="improve-msg" class="muted"></span>
+      <div class="spacer"></div>
+      <button id="improve-save">保存方向</button>
+      <button id="improve-start" class="primary">开始</button>
+      <button id="improve-pause">暂停</button>
+      <button id="improve-stop" class="danger">停止</button>
+    </div>
+  </section>
+
   <section>
     <h2>运行中 <span id="count-running" class="badge"></span></h2>
     <table><thead><tr><th>任务号</th><th>仓库</th><th>状态</th><th>阶段</th><th>耗时</th><th>内容</th><th>操作</th></tr></thead><tbody id="rows-running"></tbody></table>
@@ -133,16 +157,6 @@ ${DIALOG_CSS}
     </div>
     <div class="modal-body">
       <section>
-        <h2>派活</h2>
-        <textarea id="prompt" placeholder="描述要做的事；Enter 提交，Shift+Enter 换行"></textarea>
-        <div class="row">
-          <span id="dispatch-msg" class="muted"></span>
-          <div class="spacer"></div>
-          <button id="send" class="primary">派活</button>
-        </div>
-      </section>
-
-      <section>
         <h2>服务</h2>
         <div class="row">
           <button id="service-start">启动</button>
@@ -150,20 +164,6 @@ ${DIALOG_CSS}
           <button id="service-restart">重启</button>
         </div>
         <pre id="service-commands" class="muted" hidden></pre>
-      </section>
-
-      <section>
-        <h2>持续改进 <span id="improve-status" class="badge"></span></h2>
-        <textarea id="improve-direction" placeholder="改进方向（下一轮提案使用；留空用默认方向）"></textarea>
-        <div class="row">
-          <label class="muted">间隔（秒）<input id="improve-interval" type="number" min="60" max="86400" style="width:110px"></label>
-          <span id="improve-msg" class="muted"></span>
-          <div class="spacer"></div>
-          <button id="improve-save">保存方向</button>
-          <button id="improve-start" class="primary">开始</button>
-          <button id="improve-pause">暂停</button>
-          <button id="improve-stop" class="danger">停止</button>
-        </div>
       </section>
 
       <section>
@@ -1027,7 +1027,6 @@ ${CONFIG_SCRIPT}
   document.getElementById('open-settings').addEventListener('click', function () {
     openModal('settings');
     loadService();
-    loadImprove();
     loadRepos();
   });
   document.getElementById('open-trend').addEventListener('click', function () {

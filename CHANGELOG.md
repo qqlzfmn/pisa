@@ -44,7 +44,7 @@
 
 ### 变更
 
-- 管理页信息分层：主视图只留概览统计（运行/排队/中断/最近完成/24h 成功率与分位）与运行中、排队、最近完成三张摘要表；服务、派活、持续改进、趋势、历史、仓库、配置中心、审计、任务详情改为页内大弹框（X、遮罩、Esc 关闭，焦点还原与 Tab 循环，打开时锁定滚动，≤720px 全屏），任务列表只留任务号/仓库/状态/阶段/耗时/内容/日志，优先级编辑与动作进任务弹框（`src/web-ui.ts`、`src/web-ui-dialog.ts`、`src/web-ui-config.ts`、`tests/web-ui-dialog.test.ts`、`tests/ui-dom.ts`、`docs/specs/031-layered-modals/`）
+- 管理页信息分层：主视图依次是概览统计（运行/排队/中断/最近完成/24h 成功率与分位）、派活、持续改进（方向与间隔，开始/暂停/停止）与运行中、排队、最近完成三张摘要表，派活与改进循环随看板每 5 秒刷新；服务、趋势、历史、仓库、配置中心、审计、任务详情改为页内大弹框（X、遮罩、Esc 关闭，焦点还原与 Tab 循环，打开时锁定滚动，≤720px 全屏），任务列表只留任务号/仓库/状态/阶段/耗时/内容/日志，优先级编辑与动作进任务弹框（`src/web-ui.ts`、`src/web-ui-dialog.ts`、`src/web-ui-config.ts`、`tests/web-ui-dialog.test.ts`、`tests/ui-dom.ts`、`docs/specs/031-layered-modals/`）
 - `/pisa retry <任务号>`：把重试耗尽的交付动作放回队列立即补做，成功时补记 `task_effects` 并清掉 `delivery_error`（`src/router.ts`、`src/config.ts`）
 - 交付提交按路径与内容拦截敏感文件与凭据：`.github/workflows/**`、`.github/actions/**`、`.env*`、`*.pem`、`*.key`、`id_*`、`.npmrc`、`.netrc`、`**/secrets*` 命中路径名单，或 `git diff --cached -U0` 的新增行命中私钥块、`AKIA`/`ghp_`/`github_pat_`/`sk-`/`xox*` token 与三段式 JWT，整份文件都用 `git reset` 剔出索引，回执列出未提交路径；只扫本次新增行，历史样例文本不误伤，读取索引内容失败时中止提交；全部被拦时不产生空提交（`src/git.ts`、`tests/deliver.test.ts`、`docs/specs/018-delivery-path-guard/`）
 - 推送、建 PR、回帖改为经 outbox 执行：失败不再只记日志，退避到期后自动补发；建 PR 失败仍退回 `compare` 链接，任务终态不变
