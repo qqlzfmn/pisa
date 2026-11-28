@@ -57,10 +57,19 @@ export function effectBackoff(attempts: number): number {
   return Math.min(BACKOFF_BASE_MS * 2 ** (Math.max(1, attempts) - 1), BACKOFF_MAX_MS);
 }
 
+/** 到点按超时失败返回；处理器之后才结束时结果丢弃，计时器立即清掉 */
+function withTimeout<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+  const gate = Promise.withResolvers<never>();
+  const timer = setTimeout(() => gate.reject(new Error(`${label} 超时：${ms}ms 未完成`)), ms);
+  return Promise.race([work, gate.promise]).finally(() => clearTimeout(timer));
+}
+
 export interface EffectQueueDeps {
   now?: () => number;
   /** 后台重试失败回调；默认打一行日志 */
   onError?: (row: EffectRow, err: unknown) => void;
+  /** 单次动作超时（毫秒）：到点按失败处理，行留在队列里退避重试；≤0 或未设表示不限 */
+  timeoutMs?: number;
 }
 
 /**
@@ -74,6 +83,10 @@ export class EffectQueue {
   private flushing = false;
   /** 正在执行的行：exec 与 flush 撞上同一行时共用一个结果，不重复动作 */
   private readonly inFlight = new Map<string, Promise<unknown>>();
+  /** 连续失败到达上限、行转为 failed 时的回调；由上层注册一次 */
+  private terminalWatcher: ((row: EffectRow) => void) | null = null;
+  /** 动作完成并落库后的回调；上层据此清理「交付未完成」提醒 */
+  private doneWatcher: ((row: EffectRow) => void) | null = null;
 
   constructor(
     private readonly store: Store,
@@ -89,6 +102,28 @@ export class EffectQueue {
     return this;
   }
 
+  /** 连续失败到上限时通知一次；重启后的新队列由上层重新注册 */
+  watchTerminal(cb: (row: EffectRow) => void): this {
+    this.terminalWatcher = cb;
+    return this;
+  }
+
+  /** 动作完成（结果已落库）后通知；上层用它清理交付提醒 */
+  watchDone(cb: (row: EffectRow) => void): this {
+    this.doneWatcher = cb;
+    return this;
+  }
+
+  /**
+   * 手动重试：把未完成的交付动作改回立即到期，再跑一轮 flush。
+   * 用于超过重试上限、已终止的行；taskId 为 null 时覆盖全部任务。
+   */
+  async retryNow(taskId: string | null = null): Promise<{ requeued: number; done: number; failed: number }> {
+    const requeued = this.store.requeueEffects(taskId, this.now());
+    const res = await this.flush();
+    return { requeued, ...res };
+  }
+
   /**
    * 确保一次外部动作最终发生：先落库，已完成直接返回上次结果，否则立刻执行一次。
    * 执行失败会抛出（调用方据此保留现有分支行为），行留在库里等后台重试。
@@ -98,11 +133,12 @@ export class EffectQueue {
     key: string,
     taskId: string | null,
     payload: OutboxPayloads[K],
+    opts: { timeoutMs?: number } = {},
   ): Promise<OutboxResults[K]> {
     const row = this.store.enqueueEffect({ kind, key, taskId, payload: JSON.stringify(payload), at: this.now() });
     if (row.status === "done") return (row.result === null ? null : JSON.parse(row.result)) as OutboxResults[K];
     if (row.status === "failed") throw new Error(`effect ${kind}:${key} 已终止：${row.lastError ?? ""}`);
-    return (await this.dispatch(kind, row)) as OutboxResults[K];
+    return (await this.dispatch(kind, row, opts.timeoutMs ?? this.deps.timeoutMs)) as OutboxResults[K];
   }
 
   /** 执行所有到期且已注册处理器的未完成行 */
@@ -117,7 +153,7 @@ export class EffectQueue {
       for (const row of this.store.dueEffects(this.now(), kinds, FLUSH_BATCH)) {
         if (this.inFlight.has(`${row.kind}:${row.key}`)) continue;
         try {
-          await this.dispatch(row.kind as OutboxKind, row);
+          await this.dispatch(row.kind as OutboxKind, row, this.deps.timeoutMs);
           done += 1;
         } catch (err) {
           failed += 1;
@@ -148,32 +184,56 @@ export class EffectQueue {
   }
 
   /** 同一行只跑一份：已经在执行的直接复用它的结果 */
-  private dispatch(kind: OutboxKind, row: EffectRow): Promise<unknown> {
+  private dispatch(kind: OutboxKind, row: EffectRow, timeoutMs?: number): Promise<unknown> {
     const id = `${kind}:${row.key}`;
     const running = this.inFlight.get(id);
     if (running) return running;
-    const task = this.run(kind, row).finally(() => this.inFlight.delete(id));
+    const task = this.run(kind, row, timeoutMs).finally(() => this.inFlight.delete(id));
     this.inFlight.set(id, task);
     return task;
   }
 
-  private async run(kind: OutboxKind, row: EffectRow): Promise<unknown> {
+  private async run(kind: OutboxKind, row: EffectRow, timeoutMs?: number): Promise<unknown> {
     const handler = this.handlers.get(kind);
     if (!handler) throw new Error(`没有注册 ${kind} 处理器`);
     try {
-      const result = await handler(JSON.parse(row.payload));
+      const result =
+        timeoutMs && timeoutMs > 0
+          ? await withTimeout(handler(JSON.parse(row.payload)), timeoutMs, kind)
+          : await handler(JSON.parse(row.payload));
       this.store.completeEffect(kind, row.key, JSON.stringify(result ?? null), this.now());
+      const done = this.store.effectRow(kind, row.key);
+      if (done) this.notifyDone(done);
       return result;
     } catch (err) {
       const attempts = row.attempts + 1;
-      this.store.failEffect(
+      const terminal = attempts >= MAX_ATTEMPTS;
+      const failed = this.store.failEffect(
         kind,
         row.key,
         (err instanceof Error ? err.message : String(err)).slice(0, 500),
-        { nextAt: this.now() + effectBackoff(attempts), terminal: attempts >= MAX_ATTEMPTS },
+        { nextAt: this.now() + effectBackoff(attempts), terminal },
         this.now(),
       );
+      if (terminal && failed) this.notifyTerminal(failed);
       throw err;
+    }
+  }
+
+  /** 终止通知只发出一次；回调自身的异常不得盖住原来的失败 */
+  private notifyTerminal(row: EffectRow): void {
+    try {
+      this.terminalWatcher?.(row);
+    } catch (err) {
+      console.error(`[pisa] effect ${row.kind}:${row.key} 终止通知失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private notifyDone(row: EffectRow): void {
+    try {
+      this.doneWatcher?.(row);
+    } catch (err) {
+      console.error(`[pisa] effect ${row.kind}:${row.key} 完成通知失败：${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

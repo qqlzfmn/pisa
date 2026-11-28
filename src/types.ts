@@ -116,6 +116,8 @@ export interface Task {
   capabilities?: Capabilities | null;
   summary: string | null;
   error: string | null;
+  /** 交付未完成的原因：推送/建 PR 还在重试或已终止；补齐后清空 */
+  deliveryError?: string | null;
   createdAt: number;
   startedAt: number | null;
   endedAt: number | null;
@@ -154,6 +156,8 @@ export interface DeliveryResult {
   pushed: boolean;
   /** 命中敏感路径、未进入提交的文件；任务照常成功，但回执要列出 */
   blocked: string[];
+  /** 交付未完成：推送/建 PR 失败，已入队重试；任务仍成功 */
+  deliveryError?: string;
 }
 
 /** 状态机允许的跃迁，唯一事实源 */

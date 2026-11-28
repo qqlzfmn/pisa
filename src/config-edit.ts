@@ -2,6 +2,7 @@ import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFi
 import { dirname, isAbsolute, resolve } from "node:path";
 import {
   DEFAULT_CONFIG,
+  DEFAULT_DELIVERY_TIMEOUT_SEC,
   DEFAULT_RETENTION_DAYS,
   DEFAULT_VERIFY_TIMEOUT_SEC,
   DEFAULT_WEB,
@@ -45,6 +46,7 @@ export interface EditableDelivery {
   pr: boolean;
   commitName: string;
   commitEmail: string;
+  timeoutSec: number;
 }
 
 export interface EditableChannels {
@@ -311,6 +313,7 @@ export function editableConfig(path: string): EditableConfig {
       pr: asBoolean(deliveryRaw.pr) ?? DEFAULT_CONFIG.delivery.pr,
       commitName: asString(deliveryRaw.commitName) ?? DEFAULT_CONFIG.delivery.commitName,
       commitEmail: asString(deliveryRaw.commitEmail) ?? DEFAULT_CONFIG.delivery.commitEmail,
+      timeoutSec: asNumber(deliveryRaw.timeoutSec) ?? DEFAULT_DELIVERY_TIMEOUT_SEC,
     },
     channels: {
       cli: asBoolean(channelsRaw.cli) ?? DEFAULT_CONFIG.channels.cli ?? true,
@@ -522,7 +525,7 @@ function validateWorker(input: unknown, errors: string[]): NonNullable<ConfigPat
 
 function validateDelivery(input: unknown, errors: string[]): EditableDelivery {
   const raw = asObject(input);
-  rejectUnknown(raw, ["push", "pr", "commitName", "commitEmail"], "delivery", errors);
+  rejectUnknown(raw, ["push", "pr", "commitName", "commitEmail", "timeoutSec"], "delivery", errors);
   const defaults = DEFAULT_CONFIG.delivery;
   const commitEmail = requiredText(raw.commitEmail, "delivery.commitEmail", errors, 200);
   if (commitEmail && !commitEmail.includes("@")) errors.push(`delivery.commitEmail 不像邮箱：${commitEmail}`);
@@ -531,6 +534,7 @@ function validateDelivery(input: unknown, errors: string[]): EditableDelivery {
     pr: boolValue(raw.pr, "delivery.pr", errors, defaults.pr),
     commitName: requiredText(raw.commitName, "delivery.commitName", errors, 100),
     commitEmail,
+    timeoutSec: intValue(raw.timeoutSec, "delivery.timeoutSec", 1, TIMEOUT_SEC_MAX, errors, DEFAULT_DELIVERY_TIMEOUT_SEC),
   };
 }
 

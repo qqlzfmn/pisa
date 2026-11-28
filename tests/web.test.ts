@@ -783,7 +783,7 @@ describe("web 控制台", () => {
         extraArgs: ["--yolo"],
       });
       expect(saved.whitelist.repos).toEqual(["demo"]);
-      expect(saved.delivery).toEqual({ push: true, pr: false, commitName: "pisa", commitEmail: "pisa@localhost" });
+      expect(saved.delivery).toEqual({ push: true, pr: false, commitName: "pisa", commitEmail: "pisa@localhost", timeoutSec: 300 });
       expect(saved.scheduler).toEqual({ chatId: "c1", userId: "u1" });
       expect(saved.retentionDays).toBe(14);
       expect(saved.stateDir).toBe("/var/pisa");

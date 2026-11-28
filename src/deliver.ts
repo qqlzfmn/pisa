@@ -37,6 +37,8 @@ export interface DelivererDeps {
   createPr?: typeof createPr;
   findPr?: typeof findPr;
   hasGh?: () => boolean;
+  /** 推送钩子；测试注入挂起或抛错的实现验证超时与重试语义 */
+  push?: EffectHandler<"push">;
 }
 
 export class GitDeliverer implements Deliverer {
@@ -47,17 +49,23 @@ export class GitDeliverer implements Deliverer {
 
   effectHandlers(): DeliveryHandlers {
     return {
-      push: async (p) => {
-        const res = pushBranch(p.repoPath, p.branch);
-        if (res.code !== 0) throw new Error(`推送失败: ${res.err || res.out}`);
-        return null;
-      },
+      push:
+        this.deps.push ??
+        (async (p) => {
+          const res = pushBranch(p.repoPath, p.branch, this.timeoutMs());
+          if (res.code !== 0) throw new Error(res.timedOut ? "推送超时" : `推送失败: ${res.err || res.out}`);
+          return null;
+        }),
       // 先认领同 head 的开放 PR：上次建好却没标记完成时，重试拿到同一个 PR 而不是再建一个
       pr: async (p) => {
         const claimed = this.claimPr(p.repoPath, p.branch);
         if (claimed) return { url: claimed };
-        const pr = (this.deps.createPr ?? createPr)(p.repoPath, { title: p.title, body: p.body, base: p.base, head: p.branch });
-        if (pr.code !== 0) throw new Error(`创建 PR 失败: ${pr.err || pr.out}`);
+        const pr = (this.deps.createPr ?? createPr)(
+          p.repoPath,
+          { title: p.title, body: p.body, base: p.base, head: p.branch },
+          this.timeoutMs(),
+        );
+        if (pr.code !== 0) throw new Error(pr.timedOut ? "创建 PR 超时" : `创建 PR 失败: ${pr.err || pr.out}`);
         return { url: pr.out.split("\n").pop()?.trim() || null };
       },
     };
@@ -73,8 +81,8 @@ export class GitDeliverer implements Deliverer {
 
     const title = `pisa: ${task.prompt.split("\n")[0]?.slice(0, 60) ?? task.id}`;
     // 有改动才 add + commit；commitAll 会先把敏感路径剔出索引，全被拦下时不产生空提交
-    const commit = changes.length === 0 ? null : commitAll(workdir, `${title}\n\n任务: ${task.id}`, this.cfg.delivery.commitName, this.cfg.delivery.commitEmail);
-    if (commit && commit.code !== 0) throw new Error(`提交失败: ${commit.err || commit.out}`);
+    const commit = changes.length === 0 ? null : commitAll(workdir, `${title}\n\n任务: ${task.id}`, this.cfg.delivery.commitName, this.cfg.delivery.commitEmail, this.timeoutMs());
+    if (commit && commit.code !== 0) throw new Error(commit.timedOut ? "提交超时" : `提交失败: ${commit.err || commit.out}`);
     const { files, blocked } = commit ?? { files: [], blocked: [] };
 
     // 没有可交付的改动：续跑既有 PR 时也要保住绑定；上次建好 PR 却没记账时按分支认领
@@ -84,30 +92,49 @@ export class GitDeliverer implements Deliverer {
     }
 
     let pushed = false;
+    let deliveryError: string | undefined;
     if (this.cfg.delivery.push && remote) {
-      await effects.exec("push", `${task.id}:${branch}`, task.id, { taskId: task.id, repoPath: repo.path, branch });
-      pushed = true;
+      try {
+        await effects.exec(
+          "push",
+          `${task.id}:${branch}`,
+          task.id,
+          { taskId: task.id, repoPath: repo.path, branch },
+          { timeoutMs: this.timeoutMs() },
+        );
+        pushed = true;
+      } catch {
+        // 动作已落库，后台按退避继续重试；任务照常成功，但要把未交付说清楚
+        deliveryError = "推送未完成，已入队重试";
+      }
     }
 
     // 已有 PR：分支推送即更新 PR，不再新建；远端同 head 的 PR 说明上次建好没记账，认领它
     const existing = task.prUrl ?? (prReady && pushed ? this.claimPr(repo.path, branch) : undefined);
-    if (existing) return { branch, prUrl: existing, files, pushed, blocked };
+    if (existing) return { branch, prUrl: existing, files, pushed, blocked, deliveryError };
 
     let prUrl: string | undefined;
     if (prReady && pushed) {
       try {
-        const res = await effects.exec("pr", `${task.id}:${branch}`, task.id, {
-          taskId: task.id,
-          repoPath: repo.path,
-          branch,
-          base,
-          title,
-          body: prBody(task),
-          repo: repo.alias,
-        });
+        const res = await effects.exec(
+          "pr",
+          `${task.id}:${branch}`,
+          task.id,
+          {
+            taskId: task.id,
+            repoPath: repo.path,
+            branch,
+            base,
+            title,
+            body: prBody(task),
+            repo: repo.alias,
+          },
+          { timeoutMs: this.timeoutMs() },
+        );
         prUrl = res.url ?? undefined;
       } catch {
         // 建 PR 失败留在队列里退避重试；本轮退回 compare 链接，不改任务终态
+        deliveryError = "PR 未创建，已入队重试";
       }
     }
 
@@ -115,12 +142,18 @@ export class GitDeliverer implements Deliverer {
       prUrl = compareUrl(remote, base, branch) ?? undefined;
     }
 
-    return { branch, prUrl, files, pushed, blocked };
+    return { branch, prUrl, files, pushed, blocked, deliveryError };
+  }
+
+  /** 单次外部动作的超时：交付阶段没有 Worker 计时兜底，必须自己封顶 */
+  private timeoutMs(): number | undefined {
+    const sec = this.cfg.delivery.timeoutSec;
+    return typeof sec === "number" && sec > 0 ? sec * 1000 : undefined;
   }
 
   /** 分支上已有的开放 PR；查不到或 gh 失败按没有处理，交给 createPr */
   private claimPr(workdir: string, branch: string): string | undefined {
-    const found = (this.deps.findPr ?? findPr)(workdir, branch);
+    const found = (this.deps.findPr ?? findPr)(workdir, branch, this.timeoutMs());
     return found.code === 0 ? found.out.trim() || undefined : undefined;
   }
 }

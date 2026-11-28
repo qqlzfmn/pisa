@@ -148,6 +148,8 @@ export const DEFAULT_RETENTION_DAYS = 30;
 
 /** `/pisa merge` 验证副本跑测试的默认超时 */
 export const DEFAULT_VERIFY_TIMEOUT_SEC = 600;
+/** 交付阶段单次 push/建 PR 的超时：网络半挂时任务不能永远占着槽位 */
+export const DEFAULT_DELIVERY_TIMEOUT_SEC = 300;
 
 /**
  * 一个能力清单：任务开始执行时解析成绝对路径并落到任务记录。
@@ -195,7 +197,11 @@ export interface Config {
     /** 按仓库声明运行能力；未配置时用最紧的默认清单 */
     capabilities?: CapabilitiesConfig;
   };
-  delivery: { push: boolean; pr: boolean; commitName: string; commitEmail: string };
+  /**
+   * 交付阶段的推送/建 PR。timeoutSec 是单次外部动作的超时：Worker 退出后
+   * 没有任务计时兜底，网络半挂必须自己封顶，超时按失败入队重试。
+   */
+  delivery: { push: boolean; pr: boolean; commitName: string; commitEmail: string; timeoutSec?: number };
   /** 通知详细程度；progress=false 时只发接单/执行/完成等生命周期消息 */
   notifications?: { progress?: boolean };
   channels: { cli?: boolean; telegram?: { enabled: boolean; tokenEnv: string; proxy?: string } };
@@ -270,7 +276,7 @@ export const DEFAULT_CONFIG: Config = {
     idleTimeoutSec: 900,
     verifyTimeoutSec: DEFAULT_VERIFY_TIMEOUT_SEC,
   },
-  delivery: { push: false, pr: false, commitName: "pisa", commitEmail: "pisa@localhost" },
+  delivery: { push: false, pr: false, commitName: "pisa", commitEmail: "pisa@localhost", timeoutSec: DEFAULT_DELIVERY_TIMEOUT_SEC },
   notifications: { progress: false },
   channels: { cli: true, telegram: { enabled: false, tokenEnv: "PISA_TELEGRAM_TOKEN", proxy: process.env.PISA_TELEGRAM_PROXY } },
   web: DEFAULT_WEB,
@@ -432,7 +438,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   { command: "prompts", alias: "提示词", description: "查看提示词版本、覆盖与 diff", args: "[diff [键]]", group: "查询", menu: true },
   { command: "verbose", alias: "进度", description: "过程消息开关（on/off）", args: "[on|off]", group: "查询", menu: true },
   { command: "gc", alias: "清理", description: "清理已结束任务的分支/工作副本/PR", args: "[天数] [--dry]", group: "维护", menu: true },
-  { command: "reconcile", alias: "对账", description: "对比任务记录与分支/工作副本/PR", args: "[任务号] [--fix]", group: "维护", menu: true },
+  { command: "reconcile", alias: "对账", description: "对比任务记录与分支/工作副本/PR", args: "[任务号] [--fix|--retry]", group: "维护", menu: true },
   { command: "help", alias: "帮助", description: "查看命令帮助", group: "查询", menu: true },
   { command: "cancel", alias: "取消", description: "取消任务", args: "[任务号]", group: "维护", menu: true },
   { command: "resume", alias: "恢复", description: "恢复被中断的任务", args: "<任务号>", group: "维护", menu: true },

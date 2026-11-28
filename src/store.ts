@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   capabilities     TEXT,
   summary          TEXT,
   error            TEXT,
+  delivery_error   TEXT,
   created_at       INTEGER NOT NULL,
   started_at       INTEGER,
   ended_at         INTEGER,
@@ -130,6 +131,15 @@ export interface EffectRow {
   updatedAt: number;
 }
 
+/** 未完成的交付动作：只保留挂在任务名下的行，供对账与手动重试使用 */
+export interface UndeliveredEffect {
+  taskId: string;
+  kind: string;
+  status: EffectStatus;
+  attempts: number;
+  lastError: string | null;
+}
+
 interface EffectDbRow {
   kind: string;
   key: string;
@@ -184,6 +194,7 @@ interface Row {
   capabilities: string | null;
   summary: string | null;
   error: string | null;
+  delivery_error: string | null;
   created_at: number;
   started_at: number | null;
   ended_at: number | null;
@@ -273,6 +284,7 @@ function toTask(r: Row): Task {
     capabilities: parseCapabilities(r.capabilities),
     summary: r.summary,
     error: r.error,
+    deliveryError: r.delivery_error,
     createdAt: r.created_at,
     startedAt: r.started_at,
     endedAt: r.ended_at,
@@ -327,6 +339,9 @@ export class Store {
     }
     if (!cols.some((c) => c.name === "capabilities")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN capabilities TEXT");
+    }
+    if (!cols.some((c) => c.name === "delivery_error")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN delivery_error TEXT");
     }
     this.backfillTriggers();
   }
@@ -486,6 +501,58 @@ export class Store {
   /** 任务终止：它未完成的外部动作不再重试 */
   dropPendingEffects(taskId: string): number {
     return this.db.run("DELETE FROM effects WHERE task_id = ? AND status = 'pending'", [taskId]).changes;
+  }
+
+  /**
+   * 记一条交付未完成提醒；值没变化时返回 false，重复失败不重复打扰。
+   * 提醒写在任务记录里，/status 与 /show 都从同一处读。
+   */
+  markDeliveryError(id: string, message: string): boolean {
+    const res = this.db.run(
+      "UPDATE tasks SET delivery_error = ? WHERE id = ? AND (delivery_error IS NULL OR delivery_error <> ?)",
+      [message, id, message],
+    );
+    return res.changes > 0;
+  }
+
+  /** 推送与建 PR 都补齐后清掉提醒；还有未完成的交付动作时保留 */
+  clearDeliveryError(id: string): void {
+    this.db.run(
+      `UPDATE tasks SET delivery_error = NULL WHERE id = ? AND NOT EXISTS (
+         SELECT 1 FROM effects WHERE task_id = ? AND status IN ('pending','failed') AND kind IN ('push','pr')
+       )`,
+      [id, id],
+    );
+  }
+
+  /** 任务名下未完成的交付动作（push/pr）；对账展示与手动重试共用 */
+  undeliveredEffects(taskId: string | null = null): UndeliveredEffect[] {
+    const rows = this.db
+      .query(
+        `SELECT * FROM effects
+         WHERE kind IN ('push','pr') AND status IN ('pending','failed') AND task_id IS NOT NULL AND (? IS NULL OR task_id = ?)
+         ORDER BY task_id, kind, key`,
+      )
+      .all(taskId, taskId) as EffectDbRow[];
+    return rows
+      .map(toEffect)
+      .filter((r): r is EffectRow & { taskId: string } => r.taskId !== null)
+      .map((r) => ({
+        taskId: r.taskId,
+        kind: r.kind,
+        status: r.status,
+        attempts: r.attempts,
+        lastError: r.lastError,
+      }));
+  }
+
+  /** 手动重试：未完成的交付动作改回立即到期的 pending，并清掉旧错误与次数 */
+  requeueEffects(taskId: string | null, at: number): number {
+    return this.db.run(
+      `UPDATE effects SET status = 'pending', attempts = 0, next_at = ?, last_error = NULL, updated_at = ?
+       WHERE kind IN ('push','pr') AND status IN ('pending','failed') AND (? IS NULL OR task_id = ?)`,
+      [at, at, taskId, taskId],
+    ).changes;
   }
 
   /** 跨重启的单值状态（心跳、轮询游标）；调用方自己约定 key */
@@ -746,6 +813,7 @@ export class Store {
       priority: "priority",
       summary: "summary",
       error: "error",
+      deliveryError: "delivery_error",
       startedAt: "started_at",
       endedAt: "ended_at",
     };

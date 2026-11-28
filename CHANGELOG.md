@@ -23,6 +23,7 @@
 
 ### 修复
 
+- 交付阶段不再无超时：单次 `commitAll`/`pushBranch`/`createPr`/`findPr` 受 `delivery.timeoutSec`（默认 300s，SIGKILL）封顶，outbox 的同名超时兜住异步处理器，网络半挂不会让任务永远 `running`、槽位不放；推送/建 PR 超时或失败不把成功的任务判 `failed`，动作留在队列退避重试，任务记录写 `deliveryError`、回执与 `/status` 标「交付未完成」；超过 10 次只提醒一次，`/pisa reconcile [任务号] --retry` 可把终止行重新入队（`src/git.ts`、`src/deliver.ts`、`src/effects.ts`、`src/router.ts`、`src/store.ts`、`tests/deliver.test.ts`、`docs/specs/028-delivery-timeout/`）
 - 会话 id 不再依赖过程消息开关落库：`notifications.progress` 默认关闭时 Router 仍轮询进度文件写入 `session_id`，Worker 结束时再补读一次最后一行；默认配置下崩溃的中断任务现在能判为 `paused` 并用 `/pisa resume` 续跑，开关只控制转发（`src/router.ts`、`tests/router.test.ts`、`docs/specs/005-crash-resume/`）
 - 恢复前重校验：`/pisa resume` 按任务记录的来源与原发起人用当前策略重判，并重跑白名单与仓库检查；降权、名单外或来源关闭时拒绝恢复并回 `旧版本 → 当前版本`（此前被降权的用户仍能拉起中断任务）
 - 探针告警跨重启幂等：失败签名与触发时间写入 `meta` 的 `probe:<jobId>`，`eventId` 由签名与冷却窗口推导；崩溃循环重启不再为同一故障重复开单、重复提 PR

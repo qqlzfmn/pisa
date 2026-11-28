@@ -350,6 +350,7 @@ describe("配置投影与保存", () => {
     expect(view.worker.verifyTimeoutSec).toBe(600);
     expect(view.worker.envAllow.length).toBeGreaterThan(0);
     expect(view.delivery.commitName).toBe("pisa");
+    expect(view.delivery.timeoutSec).toBe(300);
     expect(view.channels.cli).toBe(true);
     expect(view.web.port).toBe(8787);
     expect(view.webhook.port).toBe(8799);
@@ -389,7 +390,7 @@ describe("配置投影与保存", () => {
     });
     expect(view.schedules).toEqual([{ id: "n", cron: "0 3 * * *", prompt: "做事", repo: "demo", enabled: false }]);
     expect(view.schedulerConfigured).toBe(true);
-    expect(view.delivery).toEqual({ push: true, pr: true, commitName: "bot", commitEmail: "bot@example.com" });
+    expect(view.delivery).toEqual({ push: true, pr: true, commitName: "bot", commitEmail: "bot@example.com", timeoutSec: 300 });
     expect(view.retentionDays).toBe(7);
   });
 
@@ -414,7 +415,7 @@ describe("配置投影与保存", () => {
     };
     writeFileSync(file, JSON.stringify(original));
 
-    saveConfigPatch(file, { ...patch, trigger: "!go", delivery: { push: true, pr: false, commitName: "p", commitEmail: "p@localhost" } });
+    saveConfigPatch(file, { ...patch, trigger: "!go", delivery: { push: true, pr: false, commitName: "p", commitEmail: "p@localhost", timeoutSec: 600 } });
 
     const saved = readRaw(file);
     expect(saved.trigger).toBe("!go");
@@ -431,7 +432,7 @@ describe("配置投影与保存", () => {
       idleTimeoutSec: 900,
       capabilities: { default: { readDirs: ["/tmp"] } },
     });
-    expect(saved.delivery).toEqual({ push: true, pr: false, commitName: "p", commitEmail: "p@localhost" });
+    expect(saved.delivery).toEqual({ push: true, pr: false, commitName: "p", commitEmail: "p@localhost", timeoutSec: 600 });
     expect(saved.triggers).toEqual(original.triggers);
     expect(saved.policy).toEqual(original.policy);
     expect(saved.stateDir).toBe("/var/pisa");

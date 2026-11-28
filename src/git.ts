@@ -16,6 +16,11 @@ export interface ShOptions {
   timeoutMs?: number;
 }
 
+/** 带超时信息的执行结果：sh 总会给出；测试注入的假实现可以省略 */
+export interface TimedResult extends ExecResult {
+  timedOut?: boolean;
+}
+
 export function sh(args: string[], cwd?: string, opts: ShOptions = {}): ShResult {
   const p = Bun.spawnSync(args, {
     cwd,
@@ -104,7 +109,7 @@ export function changedFiles(workdir: string): string[] {
     .filter(Boolean);
 }
 
-export interface CommitResult extends ExecResult {
+export interface CommitResult extends TimedResult {
   /** 实际进入本次提交的路径 */
   files: string[];
   /** 命中敏感路径、已用 `git reset` 剔出索引的路径 */
@@ -112,8 +117,15 @@ export interface CommitResult extends ExecResult {
 }
 
 /** `git add -A` 后剔除敏感路径再提交；全被拦下时不产生空提交 */
-export function commitAll(workdir: string, message: string, name: string, email: string): CommitResult {
-  const add = sh(["git", "-C", workdir, "add", "-A"]);
+export function commitAll(
+  workdir: string,
+  message: string,
+  name: string,
+  email: string,
+  timeoutMs?: number,
+): CommitResult {
+  const opts = timeoutMs === undefined ? {} : { timeoutMs };
+  const add = sh(["git", "-C", workdir, "add", "-A"], undefined, opts);
   if (add.code !== 0) return { ...add, files: [], blocked: [] };
 
   const staged = stagedFiles(workdir);
@@ -121,25 +133,33 @@ export function commitAll(workdir: string, message: string, name: string, email:
   const blocked = staged.filter(isSensitivePath);
   if (blocked.length > 0) {
     // 按 pathspec 分拣而不是信任 .gitignore：agent 可以改 .gitignore 把敏感文件放进索引
-    const reset = sh(["git", "-C", workdir, "reset", "-q", "--", ...blocked.map((path) => `:(literal)${path}`)]);
+    const reset = sh(
+      ["git", "-C", workdir, "reset", "-q", "--", ...blocked.map((path) => `:(literal)${path}`)],
+      undefined,
+      opts,
+    );
     if (reset.code !== 0) return { ...reset, files: [], blocked };
   }
   const files = staged.filter((path) => !isSensitivePath(path));
   // 全被拦下时不产生空提交
   if (files.length === 0) return { code: 0, out: "", err: "", files, blocked };
 
-  const commit = sh([
-    "git",
-    "-C",
-    workdir,
-    "-c",
-    `user.name=${name}`,
-    "-c",
-    `user.email=${email}`,
-    "commit",
-    "-m",
-    message,
-  ]);
+  const commit = sh(
+    [
+      "git",
+      "-C",
+      workdir,
+      "-c",
+      `user.name=${name}`,
+      "-c",
+      `user.email=${email}`,
+      "commit",
+      "-m",
+      message,
+    ],
+    undefined,
+    opts,
+  );
   return { ...commit, files, blocked };
 }
 
@@ -147,8 +167,12 @@ export function remoteUrl(workdir: string): string {
   return sh(["git", "-C", workdir, "remote", "get-url", "origin"]).out;
 }
 
-export function pushBranch(workdir: string, branch: string): ExecResult {
-  return sh(["git", "-C", workdir, "push", "-u", "origin", branch]);
+export function pushBranch(workdir: string, branch: string, timeoutMs?: number): TimedResult {
+  return sh(
+    ["git", "-C", workdir, "push", "-u", "origin", branch],
+    undefined,
+    timeoutMs === undefined ? {} : { timeoutMs },
+  );
 }
 
 /** 分支是否已推到 origin：只看本地远端跟踪引用，不联网 */
@@ -221,23 +245,32 @@ export function hasGh(): boolean {
 export function createPr(
   workdir: string,
   opts: { title: string; body: string; base: string; head: string },
-): ExecResult {
-  return sh([
-    "gh",
-    "pr",
-    "create",
-    "--title",
-    opts.title,
-    "--body",
-    opts.body,
-    "--base",
-    opts.base,
-    "--head",
-    opts.head,
-  ], workdir);
+  timeoutMs?: number,
+): TimedResult {
+  return sh(
+    [
+      "gh",
+      "pr",
+      "create",
+      "--title",
+      opts.title,
+      "--body",
+      opts.body,
+      "--base",
+      opts.base,
+      "--head",
+      opts.head,
+    ],
+    workdir,
+    timeoutMs === undefined ? {} : { timeoutMs },
+  );
 }
 
 /** 分支上已有的开放 PR：远端状态即幂等键，崩溃重试时认领而不是再造一个 */
-export function findPr(workdir: string, branch: string): ExecResult {
-  return sh(["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url", "--jq", ".[0].url"], workdir);
+export function findPr(workdir: string, branch: string, timeoutMs?: number): TimedResult {
+  return sh(
+    ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url", "--jq", ".[0].url"],
+    workdir,
+    timeoutMs === undefined ? {} : { timeoutMs },
+  );
 }

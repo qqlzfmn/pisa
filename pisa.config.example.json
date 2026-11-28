@@ -50,7 +50,8 @@
     "push": false,
     "pr": false,
     "commitName": "pisa",
-    "commitEmail": "pisa@localhost"
+    "commitEmail": "pisa@localhost",
+    "timeoutSec": 300
   },
   "channels": {
     "cli": false,

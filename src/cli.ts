@@ -315,6 +315,7 @@ function taskHuman(io: Io, task: Task, logPath: string): void {
   ];
   if (task.summary) rows.push(["摘要", task.summary]);
   if (task.error) rows.push(["错误", task.error]);
+  if (task.deliveryError) rows.push(["交付", task.deliveryError]);
   for (const [k, v] of rows) io.out(`${k}：${v}`);
 }
 

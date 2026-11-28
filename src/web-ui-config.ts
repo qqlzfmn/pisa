@@ -34,6 +34,7 @@ export const CONFIG_HTML = `  <section id="config">
     <div class="form-grid">
       <label>commitName<input id="cfg-commit-name"></label>
       <label>commitEmail<input id="cfg-commit-email"></label>
+      <label>交付超时（秒）<input id="cfg-delivery-timeout" type="number" min="1" max="86400"></label>
     </div>
     <div class="row">
       <label><input id="cfg-push" type="checkbox"> push</label>
@@ -325,6 +326,7 @@ export const CONFIG_SCRIPT = `
     field('cfg-pr').checked = data.delivery.pr;
     field('cfg-commit-name').value = data.delivery.commitName;
     field('cfg-commit-email').value = data.delivery.commitEmail;
+    field('cfg-delivery-timeout').value = String(data.delivery.timeoutSec);
 
     field('cfg-cli').checked = data.channels.cli;
     field('cfg-telegram-enabled').checked = data.channels.telegram.enabled;
@@ -393,7 +395,8 @@ export const CONFIG_SCRIPT = `
         push: field('cfg-push').checked,
         pr: field('cfg-pr').checked,
         commitName: fieldValue('cfg-commit-name').trim(),
-        commitEmail: fieldValue('cfg-commit-email').trim()
+        commitEmail: fieldValue('cfg-commit-email').trim(),
+        timeoutSec: intField('cfg-delivery-timeout', '交付超时')
       },
       channels: {
         cli: field('cfg-cli').checked,

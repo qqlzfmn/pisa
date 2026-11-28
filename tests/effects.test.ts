@@ -188,3 +188,55 @@ describe("EffectQueue", () => {
     }
   });
 });
+
+describe("EffectQueue 超时与手动重试", () => {
+  test("处理器挂起时按超时失败入队，后台仍能重试成功", async () => {
+    const store = new Store(":memory:");
+    let clock = 1_000;
+    let runs = 0;
+    const queue = new EffectQueue(store, { now: () => clock, timeoutMs: 20, onError: () => {} });
+    queue.register("push", async () => {
+      runs += 1;
+      if (runs === 1) await new Promise<null>(() => {});
+      return null;
+    });
+
+    await expect(queue.exec("push", "k", "t1", pushPayload())).rejects.toThrow("超时");
+    const row = store.effectRow("push", "k")!;
+    expect(row.status).toBe("pending");
+    expect(row.attempts).toBe(1);
+
+    clock += 2_000;
+    expect(await queue.flush()).toEqual({ done: 1, failed: 0 });
+    expect(runs).toBe(2);
+    expect(store.effectRow("push", "k")?.status).toBe("done");
+    store.close();
+  });
+
+  test("终止行可用 retryNow 重新排队并执行", async () => {
+    const store = new Store(":memory:");
+    let clock = 1_000;
+    const queue = new EffectQueue(store, { now: () => clock, onError: () => {} });
+    let fail = true;
+    let runs = 0;
+    queue.register("push", async () => {
+      runs += 1;
+      if (fail) throw new Error("网络断开");
+      return null;
+    });
+
+    await expect(queue.exec("push", "k", "t1", pushPayload())).rejects.toThrow();
+    for (let i = 0; i < 9; i += 1) {
+      clock += 60_000;
+      await queue.flush();
+    }
+    expect(store.effectRow("push", "k")?.status).toBe("failed");
+    expect(await queue.flush()).toEqual({ done: 0, failed: 0 });
+
+    fail = false;
+    expect(await queue.retryNow("t1")).toEqual({ requeued: 1, done: 1, failed: 0 });
+    expect(store.effectRow("push", "k")?.status).toBe("done");
+    expect(runs).toBe(11);
+    store.close();
+  });
+});

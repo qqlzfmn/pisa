@@ -2,6 +2,7 @@ import { join, resolve, sep } from "node:path";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import type { CommandKind, Config, RepoConfig } from "./config";
+import { DEFAULT_DELIVERY_TIMEOUT_SEC } from "./config";
 import {
   DEFAULT_ENV_ALLOW,
   DEFAULT_VERIFY_TIMEOUT_SEC,
@@ -112,6 +113,12 @@ function mgmtMessage(task: Task, at: number): IncomingMessage {
   };
 }
 
+/** 交付阶段单次外部动作的超时：<=0 表示不限 */
+function deliveryTimeoutMs(cfg: Config): number {
+  const sec = cfg.delivery.timeoutSec ?? DEFAULT_DELIVERY_TIMEOUT_SEC;
+  return sec > 0 ? sec * 1000 : 0;
+}
+
 export class Router {
   private active = new Map<string, ActiveRun>();
   /** 关停中：不再调度新任务；执行中的任务完成后保持 running，交由下次启动的 recoverInterrupted 分流 */
@@ -134,7 +141,17 @@ export class Router {
   constructor(private deps: RouterDeps) {
     this.now = deps.now ?? Date.now;
     this.progressOn = deps.cfg.notifications?.progress ?? false;
-    this.effects = deps.effects ?? new EffectQueue(deps.store, { now: this.now });
+    this.effects =
+      deps.effects ??
+      new EffectQueue(deps.store, { now: this.now, timeoutMs: deliveryTimeoutMs(deps.cfg) });
+    // 注入的队列也要接上终止通知：超过重试上限的交付失败必须落在任务记录里
+    this.effects.watchTerminal((row) => this.notifyDeliveryFailure(row));
+    // 推送/建 PR 补齐后清掉「交付未完成」；必须等队列把 done 落库之后
+    this.effects.watchDone((row) => {
+      if ((row.kind === "push" || row.kind === "pr") && row.taskId) {
+        this.deps.store.clearDeliveryError(row.taskId);
+      }
+    });
     this.policy = resolvePolicy(deps.cfg);
     this.registerEffects(deps.deliverer);
   }
@@ -154,6 +171,20 @@ export class Router {
         return res;
       })
       .register("comment", (p) => this.commentEffect(p));
+  }
+
+  /**
+   * 交付动作超过重试上限：写进任务记录并提醒一次。
+   * 推送与建 PR 才算交付；回帖失败不影响「交付未完成」的判断。
+   */
+  private notifyDeliveryFailure(row: EffectRow): void {
+    if (row.kind !== "push" && row.kind !== "pr") return;
+    const task = row.taskId ? this.deps.store.get(row.taskId) : null;
+    if (!task) return;
+    const label = row.kind === "push" ? "推送" : "建 PR";
+    const message = `交付未完成：${label}连续失败 ${row.attempts} 次（${row.lastError ?? "未知错误"}）；修复后执行 ${this.deps.cfg.trigger} reconcile ${task.id} --retry`;
+    if (!this.deps.store.markDeliveryError(task.id, message)) return;
+    void this.reply(task.chatId, `⚠️ ${message}`, task.id).catch(() => {});
   }
 
   /** 交付拿到 PR 链接：账本记 PR 并回填 pr_url；effect 与无改动时认领的路径共用 */
@@ -809,11 +840,28 @@ export class Router {
   private async handleReconcile(msg: IncomingMessage, body: string): Promise<void> {
     const { cfg, store } = this.deps;
     const fix = /--fix/.test(body);
-    const scope = body.replace(/--fix/g, "").trim().split(/\s+/).filter(Boolean)[0] ?? null;
+    const retry = /--retry/.test(body);
+    const scope = body.replace(/--(fix|retry)/g, "").trim().split(/\s+/).filter(Boolean)[0] ?? null;
     const worktreeRoot = resolve(cfg.stateDir, "worktrees");
     const { repos, worktrees } = this.reconcileRealities(worktreeRoot);
     const tasks = store.allTasks();
-    const findings = planReconcile({ tasks, repos, worktrees, worktreeRoot, scope });
+    const findings = planReconcile({
+      tasks,
+      repos,
+      worktrees,
+      worktreeRoot,
+      scope,
+      undelivered: store.undeliveredEffects(scope),
+    });
+
+    // --retry 只重放未交付的推送/建 PR，不动分支与工作副本
+    if (retry) {
+      const res = await this.effects.retryNow(scope);
+      const lines = [`重试交付 · 重新排队 ${res.requeued} 条 · 完成 ${res.done} · 仍失败 ${res.failed}`];
+      if (res.failed > 0) lines.push(`查看原因：${cfg.trigger} reconcile${scope ? ` ${scope}` : ""}`);
+      await this.reply(msg.chatId, lines.join("\n"));
+      return;
+    }
 
     const outcomes = fix
       ? applyReconcile(findings, { runner: this.deps.ghRunner ?? defaultRunner, worktreeRoot })
@@ -1535,6 +1583,7 @@ export class Router {
       summary: result.summary,
       branch: delivery.branch ?? branch,
       prUrl: delivery.prUrl ?? null,
+      deliveryError: delivery.deliveryError ?? null,
       endedAt: this.now(),
     });
     this.dropWorktree(repo.path, task, workdir);
@@ -1546,6 +1595,7 @@ export class Router {
     if (delivery.files.length) lines.push(`改动 ${delivery.files.length} 个文件：${delivery.files.slice(0, 8).join(", ")}`);
     else lines.push("没有代码改动。");
     if (delivery.blocked.length) lines.push(`⚠️ 未提交的敏感路径：${delivery.blocked.slice(0, 8).join(", ")}`);
+    if (delivery.deliveryError) lines.push(`⚠️ ${delivery.deliveryError}`);
     if (result.violations?.length) lines.push(`⛔ 能力越界 ${result.violations.length} 次（已写进任务记录）`);
     if (delivery.branch) lines.push(`分支：${delivery.branch}`);
     if (delivery.prUrl) lines.push(`链接：${delivery.prUrl}`);

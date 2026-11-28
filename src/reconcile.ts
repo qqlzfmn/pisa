@@ -9,7 +9,7 @@ import { sh } from "./git";
  * 计划是纯函数，实际状态由调用方探测后传入，测试直接构造。
  */
 
-export type ReconcileKind = "worktree" | "local-branch" | "remote-branch" | "pr";
+export type ReconcileKind = "worktree" | "local-branch" | "remote-branch" | "pr" | "delivery";
 
 /** fixable 可清理；keep 有意保留；missing 任务需要但资源缺失；unknown 外部状态查不到 */
 export type Disposition = "fixable" | "keep" | "missing" | "unknown";
@@ -57,6 +57,15 @@ export interface WorktreeReality {
   present?: boolean;
 }
 
+/** 一条未完成的交付动作：推送或建 PR 还在重试/已终止 */
+export interface DeliveryIssue {
+  taskId: string;
+  kind: string;
+  status: string;
+  attempts: number;
+  lastError: string | null;
+}
+
 export interface ReconcileInput {
   tasks: Task[];
   repos: RepoReality[];
@@ -65,6 +74,8 @@ export interface ReconcileInput {
   worktreeRoot: string;
   /** 只对账这一任务号；null 表示全部 */
   scope?: string | null;
+  /** 未完成的推送/建 PR；任务记录与外部动作的差异 */
+  undelivered?: DeliveryIssue[];
 }
 
 const ACTIVE: ReadonlySet<TaskStatus> = new Set<TaskStatus>(["queued", "running", "paused"]);
@@ -90,6 +101,7 @@ const KIND_ORDER: Record<ReconcileKind, number> = {
   "local-branch": 1,
   "remote-branch": 2,
   pr: 3,
+  delivery: 4,
 };
 
 interface Verdict {
@@ -293,6 +305,26 @@ export function planReconcile(input: ReconcileInput): Finding[] {
     }
   }
 
+  // 任务记录与外部动作的差异：任务已成功但推送/建 PR 还在重试或已终止
+  for (const issue of input.undelivered ?? []) {
+    const task = byId.get(issue.taskId);
+    if (!task) continue;
+    const label = issue.kind === "push" ? "推送" : "建 PR";
+    const note =
+      issue.status === "failed"
+        ? `任务 ${task.id}（成功）交付未完成：${label}连续失败 ${issue.attempts} 次（${issue.lastError ?? "未知错误"}）`
+        : `任务 ${task.id}（成功）交付未完成：${label}等待重试（已失败 ${issue.attempts} 次：${issue.lastError ?? "未知错误"}）`;
+    findings.push({
+      kind: "delivery",
+      target: task.id,
+      repo: task.repo,
+      taskIds: [task.id],
+      disposition: "missing",
+      note,
+      action: null,
+    });
+  }
+
   const sorted = findings.sort(
     (a, b) =>
       KIND_ORDER[a.kind] - KIND_ORDER[b.kind] ||
@@ -336,9 +368,11 @@ function label(f: Finding): string {
       ? f.target
         ? `PR #${f.target}`
         : "PR"
-      : f.kind === "remote-branch"
-        ? `origin/${f.target}`
-        : f.target;
+      : f.kind === "delivery"
+        ? `交付 ${f.target}`
+        : f.kind === "remote-branch"
+          ? `origin/${f.target}`
+          : f.target;
   return `${where}${what}`;
 }
 
@@ -379,8 +413,10 @@ export function formatReconcile(report: ReconcileReport, trigger: string): strin
     return lines.join("\n");
   }
   const fixable = counts.get("fixable") ?? 0;
+  const deliveries = findings.filter((f) => f.kind === "delivery").length;
   if (fixable > 0) lines.push("", `执行清理：${trigger} reconcile${scopeArg} --fix`);
-  else if (findings.length === 0) lines.push("", "没有发现差异。");
+  if (deliveries > 0) lines.push(`重试交付：${trigger} reconcile${scopeArg} --retry`);
+  if (fixable === 0 && deliveries === 0 && findings.length === 0) lines.push("", "没有发现差异。");
   return lines.join("\n");
 }
 
