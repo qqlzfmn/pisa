@@ -219,6 +219,42 @@ describe("控制台主页渲染", () => {
     expect(selects[0]!.value).toBe("high");
   });
 
+  test("耗时堆叠柱按各自数值缩放：段高来自 P50/P95，且不能带会撑满整格的 .bar", async () => {
+    const { doc, data } = await openPage();
+    const metrics = data.metrics as {
+      buckets: Array<Record<string, number>>;
+      repos: Array<Record<string, number | string>>;
+    };
+    const common = { queueDepth: 0, running: 0, finished: 1, succeeded: 1, failed: 0, successRate: 1, durationSamples: 1 };
+    metrics.buckets = [
+      { start: NOW, ...common, p50Ms: 1000, p95Ms: 2000 },
+      { start: NOW + 3_600_000, ...common, p50Ms: 10000, p95Ms: 12000 },
+    ];
+    metrics.repos = [{ repo: "demo", ...common, p50Ms: 3000, p95Ms: 9000 }];
+    const trend = doc.getElementById("open-trend")!;
+    trend.dispatch("click", { target: trend });
+    await settled();
+
+    // 图表顺序：成功率、耗时（每小时）、耗时（按仓库）、队列；每图 h3 → 图例 → 柱 → 轴
+    const charts = doc.getElementById("charts")!;
+    const hourly = charts.children[1]!.children[2]!.children
+      .map((col) => col.children.map((seg) => ({ classes: [...seg.classes], height: seg.style.height })));
+    const byRepo = charts.children[2]!.children[2]!.children
+      .map((col) => col.children.map((seg) => ({ classes: [...seg.classes], height: seg.style.height })));
+
+    // 峰值 12000ms：上段 = P95−P50，下段 = P50；两根柱高度不同，不是每根都占满
+    expect(hourly).toEqual([
+      [{ classes: ["seg", "p95"], height: "8%" }, { classes: ["seg"], height: "8%" }],
+      [{ classes: ["seg", "p95"], height: "17%" }, { classes: ["seg"], height: "83%" }],
+    ]);
+    // 按仓库图以自身峰值为 100%
+    expect(byRepo).toEqual([
+      [{ classes: ["seg", "p95"], height: "67%" }, { classes: ["seg"], height: "33%" }],
+    ]);
+    // .bar 是 flex:1，列方向上会把分段高度盖掉、每格撑满到顶
+    expect(charts.querySelector(".seg.bar")).toBeNull();
+  });
+
   test("夹具会把 innerHTML 插入暴露成节点（上面的断言因此有牙）", () => {
     const doc = createUiDocument();
     const box = doc.createElement("div");
