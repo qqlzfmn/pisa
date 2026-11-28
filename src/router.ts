@@ -1453,10 +1453,10 @@ export class Router {
   private progressLine(task: Task, o: ProgressLine, push?: (text: string) => void): void {
     if (o.type === "session" && o.sessionId) this.deps.store.setSessionId(task.id, String(o.sessionId));
     if (!push) return;
-    if (o.type === "blocked") push(`⛔ 拦下一条命令：${String(o.detail ?? "").slice(0, 120)}`);
+    if (o.type === "blocked") push(`⛔ 拦下一条命令：${redact(String(o.detail ?? "")).slice(0, 120)}`);
     if (o.type !== "tool") return;
     const tool = String(o.tool ?? "");
-    const detail = String(o.detail ?? "").slice(0, 120);
+    const detail = redact(String(o.detail ?? "")).slice(0, 120);
     if (tool === "bash") push(`🛠 ${detail}`);
     else if (/edit|write|patch|create/i.test(tool)) push(`✏️ ${tool}${detail ? " " + detail : ""}`);
   }

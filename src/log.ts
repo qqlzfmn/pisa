@@ -3,9 +3,17 @@ import { dirname, join } from "node:path";
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/(bot\d+:[A-Za-z0-9_-]{20,})/g, "bot<redacted>"],
-  [/((?:token|password|secret|api[_-]?key)\s*[=:]\s*)\S+/gi, "$1<redacted>"],
+  // URL 查询串只替换凭据的值，保留其余参数
+  [/([?&](?:token|key|secret|password)=)[^&\s]+/gi, "$1<redacted>"],
+  [/((?:token|password|secret|api[_-]?key)\s*[=:]\s*)[^\s&]+/gi, "$1<redacted>"],
   [/(gh[pousr]_[A-Za-z0-9]{20,})/g, "<redacted>"],
+  [/(github_pat_[A-Za-z0-9_]{20,})/g, "<redacted>"],
   [/(sk-[A-Za-z0-9]{16,})/g, "<redacted>"],
+  [/(xox[baprs]-[A-Za-z0-9-]{10,})/g, "<redacted>"],
+  [/\bBearer\s+[A-Za-z0-9\-._~+/]{8,}=*/gi, "Bearer <redacted>"],
+  [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, "<redacted>"],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "<redacted>"],
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "<redacted-private-key>"],
 ];
 
 /** 单个任务日志的上限：超过即轮转出一代 .1 备份 */

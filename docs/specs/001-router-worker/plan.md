@@ -107,7 +107,7 @@ interface Deliverer {
 - 触发词 + 双白名单（用户、仓库）三重校验；拒绝消息 24 小时内同一用户只回一次。
 - 禁止操作在 Worker 提示词与 Router 提交前检查中各拦一次：`push --force`、`reset --hard` 到主干、删除未跟踪文件。
 - 密钥只从环境变量读取：`PISA_TELEGRAM_TOKEN`、模型凭据沿用 omp 自身配置。
-- 任务日志脱敏：token、cookie、私钥模式。
+- 出站文本统一脱敏：任务日志、过程消息（`tool`/`blocked` 详情）、审计 `detail` 都过 `redact`；覆盖 bot token、赋值与 URL 查询串里的 token/password/secret/api_key、`ghp_`/`github_pat_`/`sk-`/`xox[baprs]-`、Bearer、AWS `AKIA`/`ASIA`、JWT、私钥块。
 
 ## 7. 失败与恢复
 

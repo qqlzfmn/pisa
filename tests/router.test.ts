@@ -1169,6 +1169,64 @@ describe("Router", () => {
     await drain;
   });
 
+  test("过程消息转发前脱敏：工具详情里的凭据不落聊天", async () => {
+    cfg.notifications = { progress: true };
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const worker: WorkerRunner = {
+      async run(task, workdir) {
+        mkdirSync(join(stateDir, "progress"), { recursive: true });
+        writeFileSync(
+          join(stateDir, "progress", `${task.id}.jsonl`),
+          '{"type":"tool","tool":"bash","detail":"export API_KEY=sk-abcdefghijklmnop1234"}\n',
+        );
+        started.resolve();
+        await gate.promise;
+        writeFileSync(join(workdir, "out.txt"), "hi\n");
+        return { ok: true, summary: "ok", exitCode: 0 };
+      },
+    };
+    const router = build(worker);
+    await router.handle(msg("/pisa 脱敏工具详情"));
+    const drain = router.drainOnce();
+    await started.promise;
+    await Bun.sleep(2500); // 一个轮询周期
+    const text = channel.sent.find((s) => s.text.includes("🛠"))?.text ?? "";
+    expect(text).toContain("<redacted>");
+    expect(text).not.toContain("sk-abcdefghijklmnop1234");
+    gate.resolve();
+    await drain;
+  });
+
+  test("过程消息转发前脱敏：拦截命令里的凭据不落聊天", async () => {
+    cfg.notifications = { progress: true };
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const worker: WorkerRunner = {
+      async run(task, workdir) {
+        mkdirSync(join(stateDir, "progress"), { recursive: true });
+        writeFileSync(
+          join(stateDir, "progress", `${task.id}.jsonl`),
+          '{"type":"blocked","detail":"curl -H \\"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\\""}\n',
+        );
+        started.resolve();
+        await gate.promise;
+        writeFileSync(join(workdir, "out.txt"), "hi\n");
+        return { ok: true, summary: "ok", exitCode: 0 };
+      },
+    };
+    const router = build(worker);
+    await router.handle(msg("/pisa 脱敏拦截详情"));
+    const drain = router.drainOnce();
+    await started.promise;
+    await Bun.sleep(2500); // 一个轮询周期
+    const text = channel.sent.find((s) => s.text.includes("⛔"))?.text ?? "";
+    expect(text).toContain("Bearer <redacted>");
+    expect(text).not.toContain("eyJhbGciOiJIUzI1NiJ9.payload.sig");
+    gate.resolve();
+    await drain;
+  });
+
   test("resume 拒绝未中断、非本人、无工作副本的请求", async () => {
     const router = build(okWorker);
     await router.handle(msg("/pisa 待办"));
