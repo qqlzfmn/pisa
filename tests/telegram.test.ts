@@ -25,3 +25,30 @@ describe("TelegramChannel.setCommands", () => {
     expect(calls[0]!.body.commands.every((c) => c.description.length > 0)).toBe(true);
   });
 });
+
+describe("TelegramChannel.send 限流", () => {
+  test("429 冷却期内抛错而不是静默丢弃，冷却结束后照常发出", async () => {
+    let now = 1_000_000;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(
+          JSON.stringify({ ok: false, description: "Too Many Requests", parameters: { retry_after: 5 } }),
+          { status: 429 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 42 } }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const channel = new TelegramChannel("tok", undefined, () => now);
+    await expect(channel.send("1", "hi")).rejects.toThrow("Too Many Requests");
+    // 冷却期内：不调接口，也不返回「已发送」的空回执
+    await expect(channel.send("1", "hi")).rejects.toThrow("限流中");
+    expect(calls).toBe(1);
+
+    now += 5000;
+    expect(await channel.send("1", "hi")).toEqual({ messageId: "42" });
+    expect(calls).toBe(2);
+  });
+});

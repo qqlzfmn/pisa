@@ -1,7 +1,7 @@
 import type { EffectRow, Store } from "./store";
 
 /** 需要「先落库再执行」的外部动作 */
-export type OutboxKind = "push" | "pr" | "comment";
+export type OutboxKind = "push" | "pr" | "comment" | "notify";
 
 export interface PushPayload {
   taskId: string;
@@ -29,10 +29,18 @@ export interface CommentPayload {
   body: string;
 }
 
+/** 生命周期回执：key 为 `<taskId>:<milestone>`，同一任务同一里程碑只发一次 */
+export interface NotifyPayload {
+  taskId: string;
+  chatId: string;
+  text: string;
+}
+
 export interface OutboxPayloads {
   push: PushPayload;
   pr: PrPayload;
   comment: CommentPayload;
+  notify: NotifyPayload;
 }
 
 /** 各类动作返回什么：push 无结果，pr 返回链接，comment 返回是否真的发出 */
@@ -40,6 +48,7 @@ export interface OutboxResults {
   push: null;
   pr: { url: string | null };
   comment: "posted" | "skipped";
+  notify: { messageId: string | null };
 }
 
 export type EffectHandler<K extends OutboxKind> = (payload: OutboxPayloads[K]) => Promise<OutboxResults[K]>;

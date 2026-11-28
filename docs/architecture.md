@@ -60,7 +60,7 @@ core 内部模块关系：
 | `capabilities.ts` | 按仓库解析运行能力清单（目录、环境变量、域名、GUI、禁止命令）；Worker、guard、提示词与任务记录共用一份 | `resolveCapabilities()`、`capabilityEnv()`、`describeCapabilities()` |
 | `adapters/` | 把 pisa 的任务翻译成某个 agent 的命令行与输出格式 | `getAdapter(name)` |
 | `deliver.ts` | 提交 → 推送 → 开 PR；推送与建 PR 交给 outbox 执行 | `GitDeliverer.deliver()`、`effectHandlers()` |
-| `effects.ts` | 外部动作 outbox：先落库再执行，按 `(kind,key)` 去重，失败指数退避，重启后重放 | `EffectQueue.exec()`、`start()/stop()`、`cancelTask()` |
+| `effects.ts` | 外部动作 outbox：推送/PR/回帖与生命周期回执先落库再执行，按 `(kind,key)` 去重，失败指数退避，重启后重放 | `EffectQueue.exec()`、`start()/stop()`、`cancelTask()` |
 | `git.ts` | worktree、分支、提交、推送的封装 | `sh()` 之上的命令封装；`merge`、`rev-parse` 这类一次性命令在 `router.ts` 里直接调 `sh` |
 | `github.ts` | 所有 `gh` 调用与回帖去重标记 | 测试可注入 `Runner` |
 | `github-watcher.ts` | 轮询 GitHub 评论与 open PR，把命中触发词的评论、未评审的 PR 版本转成事件 | 构造时注入 `enqueue` |
@@ -117,7 +117,7 @@ cancelled ─┘
 - `queued → running` 只能经 `claimQueued`（在 SQL 里写 `startedAt` 与分支名）；其余跃迁经 `transition`。
 - 终态只有 `rewound` 这一条出边，运行态无法回退；撤销完的任务不能再 resume。
 - 状态写入只有三个来源：事件驱动的 `runTask`、重启时的 `recoverInterrupted`、请求者发起的 `cancel`/`resume`/`rewind`。关停路径刻意不写状态。
-- 对外的写动作（推送、建 PR、回帖）只经 `EffectQueue.exec`：先按 `(kind,key)` 写 `effects` 行再执行，同一个键至多执行一次；失败留行退避重试（2s 起翻倍、60s 封顶、最多 10 次），进程重启后继续。
+- 对外的写动作（推送、建 PR、回帖、生命周期回执）只经 `EffectQueue.exec`：先按 `(kind,key)` 写 `effects` 行再执行，同一个键至多执行一次；失败留行退避重试（2s 起翻倍、60s 封顶、最多 10 次），进程重启后继续。
 
 恢复语义（对应 005）：
 
@@ -156,13 +156,13 @@ cancelled ─┘
    - cron 与主动发现：`Scheduler` 每 30s 扫一次表达式，`Proactive` 观察群聊关键词或跑探针，命中就 `enqueue`。
 2. **归一化与路由**（`Router.handle`，`src/router.ts`）。顺序固定：`@别名` 提取仓库 → 回复消息映射到父任务并改写为 `continue` → 线程解析（`threadKeyOf`：入口声明 > 被回复任务 > 本条消息）→ 命令解析（`config.ts` 的 `COMMANDS`）→ 待确认态 → 拼写校验 → 命令分支 → 建任务。
 3. **去重与鉴权**（`src/trigger.ts`、`src/policy.ts` 与 `checkAccess`，`src/router.ts`）。先 `checkAccess` 校验白名单用户、白名单仓库、目录是 git 仓库，再按来源准入表（`policy.sources`：名单 × 是否 @ × accept）判定，最后校验需求：被拦下的消息不写触发器，改完配置重发同一条即可。准入结果与策略版本随任务落库；`resume` 前用同一张表按任务记录的来源与原发起人重判。通过后 `makeTrigger` 算出触发身份，`store.triggerByMessage(threadKey, messageKey)` 命中同一条消息时，同版本同载荷即重复投递直接丢弃，版本不同即编辑（见 4.2）。
-4. **落库与回执**（`Router.handle`，`src/router.ts`）。`store.createTaskFromTrigger` 在同一事务里写触发器与任务（`status=queued`），立刻回 `已接单 · <任务号>`，再把 `chatId+messageId → taskId` 写入 `task_messages`，后续回复该消息即可续跑。
+4. **落库与回执**（`Router.handle`，`src/router.ts`）。`store.createTaskFromTrigger` 在同一事务里写触发器与任务（`status=queued`），立刻经 outbox 回 `已接单 · <任务号>`（键 `<任务号>:accepted`，发不出去留行重试），再把 `chatId+messageId → taskId` 写入 `task_messages`，后续回复该消息即可续跑。
 5. **调度**（`fill`、`nextLaunchable` 与 `launch`，`src/router.ts`）。`start(800)` 定时 `fill()`：按 `src/slots.ts` 的槽位视图补位。普通任务最多占 `worker.concurrency`（默认 2）个槽位；人类追问（`continue`/`resume`/PR 评论续跑，`priority=human`）可在此基础上再占 1 个保留槽位，新派活不能占用。两条通道各取队首，都能进时按 `created_at` 取早的，普通任务不会插队；`claimQueued` 成功才 `launch`，分支名默认 `pisa/<taskId>`。评审任务（`mode=review`）不取分支，执行走临时目录，不建 worktree、不交付。
 6. **工作副本**（`runTask`，`src/router.ts`）。`resuming` 用工作副本是否存在判断；新建时 `git worktree add -b <branch> <workdir> <baseRef|baseBranch|HEAD>`，随后记两条副作用（`worktree`、`branch`；共用父分支时 `detail="shared"`），回 `开始执行`，启动进度转发。
 7. **执行**（`Worker.run`，`src/worker.ts`）。`adapter.buildArgs` 生成命令行（omp：`-e <extension> [-r <sessionId>] --mode=json -p <prompt> --cwd <workdir>`），`Bun.spawn` 的 cwd 就是工作副本，环境变量附带 `PISA_WORKDIR`、`PISA_PROGRESS_FILE`。超时按 `worker.timeoutSec`（默认 3600s）`SIGTERM`，10s 后 `SIGKILL`；取消每 2s 轮询一次，同样先礼后兵。stdout 按行交给 `adapter.parseLine`，最终 `summary` 与 `error` 都过 `redact`。
 8. **进度回传**。skill 把 `session`/`tool`/`blocked`/`done` 追加进 `.pisa/progress/<taskId>.jsonl`；`watchProgress`（`src/router.ts`）每 2s 读增量，节流 6s，转成 `🛠`/`✏️`/`⛔` 消息发到原对话。progress 只是旁路，丢了不影响任务结果。
 9. **交付**（`GitDeliverer.deliver`，`src/deliver.ts`）。`git status --porcelain` 无改动直接返回；有改动则 `commitAll`（`pisa: <首行>`，正文带任务号）：`git add -A` 后按路径分拣，`.github/workflows/**`、`.github/actions/**`、`.env*`、`*.pem`、`*.key`、`id_*`、`.npmrc`、`.netrc`、`**/secrets*` 命中即 `git reset` 剔出索引，不信任 `.gitignore`；全被拦下时不产生空提交，任务照常成功，回执追加「⚠️ 未提交的敏感路径」。推送与建 PR 都经 outbox（`src/effects.ts`）：先按 `(kind,key)` 落 `effects` 行再执行；每个 git/gh 调用带 `delivery.timeoutSec`（默认 600 秒）上限，到点 SIGKILL，交付调用本身也有同样预算的等待上限，网络半挂不会占住槽位。推送失败或超时不抛错、不判任务失败：任务照常 `succeeded`，`tasks.delivery_error` 记「推送未完成，已入队重试」，回执与看板标出交付未完成，行留在队列退避重试；推送没落地就不建 PR、也不给分支链接。`pr` 失败同样留在队列重试、本轮退回 `compare` 链接。
-10. **收尾**。`transition(succeeded)` 写入 `summary/branch/prUrl/deliveryError/endedAt` → 删工作副本（保留分支与副作用账本）→ `replyToSource` 经 outbox 回 PR/Issue（正文带隐藏标记 `<!-- pisa:reply task=… -->`，线程里已有同标记即视为发过，退避重试也不会重复回帖）→ 最终回执（摘要、文件清单、分支、链接、会话 id；交付没落地时追加「⚠️ 推送未完成，已入队重试」与重试命令）。交付动作重试耗尽时 `EffectQueue.onTerminal` 把「推送失败，已停止重试」写回任务，同一任务只提醒一次；`/pisa status` 标「交付未完成」，`/pisa reconcile` 列出该任务与 `/pisa retry <任务号>`。任务失败或取消时清掉该任务未完成的 effect 行。
+10. **收尾**。`transition(succeeded)` 写入 `summary/branch/prUrl/deliveryError/endedAt` → 删工作副本（保留分支与副作用账本）→ `replyToSource` 经 outbox 回 PR/Issue（正文带隐藏标记 `<!-- pisa:reply task=… -->`，线程里已有同标记即视为发过，退避重试也不会重复回帖）→ 最终回执经 outbox（键 `<任务号>:done`；摘要、文件清单、分支、链接、会话 id，交付没落地时追加「⚠️ 推送未完成，已入队重试」与重试命令）。交付动作重试耗尽时 `EffectQueue.onTerminal` 把「推送失败，已停止重试」写回任务，同一任务只提醒一次；`/pisa status` 标「交付未完成」，`/pisa reconcile` 列出该任务与 `/pisa retry <任务号>`。任务失败或取消时清掉该任务未完成的交付 effect 行，生命周期回执（`notify`）保留补发。
 
 一次成功任务落盘的东西：
 
@@ -173,7 +173,7 @@ cancelled ─┘
 | `pisa.db` `triggers` | 触发身份（线程 / 消息 / 版本 / 载荷）与归属任务 | 永不 |
 | `pisa.db` `events` | 定时与保留任务的占位键 | 超出保留期的终态任务对应行 |
 | `pisa.db` `task_effects` | 仍在生效的分支/推送/PR/回帖/合并 | 撤销或清理时逐条删 |
-| `pisa.db` `effects` | 外部动作队列：推送、建 PR、回帖的待执行/已完成/已终止行 | 不自动清理；任务失败或取消时删该任务的未完成行 |
+| `pisa.db` `effects` | 外部动作队列：推送、建 PR、回帖与生命周期回执（`notify:<任务号>:<接单\|失败\|完成\|取消>`）的待执行/已完成/已终止行 | 不自动清理；任务失败或取消时删该任务的未完成交付行，回执行保留补发 |
 | `.pisa/logs/<taskId>.log` | 阶段日志（脱敏） | 不自动清理 |
 | `.pisa/progress/<taskId>.jsonl` | 工具级进度 | 不自动清理 |
 | `.pisa/worktrees/<taskId>` | 工作副本 | 成功、失败、运行中取消后删除；`paused`、重启时按取消请求置 `cancelled` 的任务及其后续取消保留 |

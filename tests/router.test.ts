@@ -1498,3 +1498,136 @@ describe("交付未完成：超时、入队重试与对账", () => {
     expect(channel.sent.at(-1)!.text).toContain("交付已补做");
   });
 });
+
+describe("生命周期回执：经 outbox 送达且只送一次", () => {
+  let repo: string;
+  let stateDir: string;
+  let store: Store;
+  let cfg: Config;
+  let clock: number;
+  const now = () => clock;
+  let queue: EffectQueue;
+
+  /** 可注入失败的通道：failText 命中时抛 429，成功时返回消息 id */
+  class LossyChannel implements ChannelAdapter {
+    name = "lossy";
+    sent: string[] = [];
+    attempts = 0;
+    failText: string | null = null;
+    async start(): Promise<void> {}
+    async send(_chatId: string, text: string): Promise<{ messageId: string }> {
+      this.attempts += 1;
+      if (this.failText && text.includes(this.failText)) throw new Error("Telegram sendMessage: Too Many Requests");
+      this.sent.push(text);
+      return { messageId: `m${this.sent.length}` };
+    }
+    async stop(): Promise<void> {}
+  }
+
+  function build(channel: ChannelAdapter, worker: WorkerRunner = okWorker) {
+    return new Router({ cfg, store, worker, deliverer: new GitDeliverer(cfg), channel, effects: queue, now });
+  }
+
+  beforeEach(() => {
+    repo = makeRepo();
+    stateDir = mkdtempSync(join(tmpdir(), "pisa-lifecycle-state-"));
+    store = new Store(":memory:");
+    cfg = makeCfg(repo, stateDir);
+    clock = 1_000_000;
+    queue = new EffectQueue(store, { now, onError: () => {} });
+  });
+
+  afterEach(() => {
+    store.close();
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  test("首轮发不出去：回执留在 outbox，退避后补发且只发一次", async () => {
+    const channel = new LossyChannel();
+    channel.failText = "已接单";
+    const router = build(channel);
+
+    await router.handle(msg("/pisa 新建 out.txt"));
+    await router.drainOnce();
+    const task = store.recentTasks(1)[0]!;
+
+    expect(task.status).toBe("succeeded");
+    expect(channel.sent.some((t) => t.includes("已接单"))).toBe(false);
+    const row = store.effectRow("notify", `${task.id}:accepted`)!;
+    expect(row.status).toBe("pending");
+    expect(row.attempts).toBe(1);
+    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("done");
+
+    channel.failText = null;
+    clock += 2000;
+    expect(await queue.flush()).toEqual({ done: 1, failed: 0 });
+    expect(channel.sent.filter((t) => t.includes("已接单"))).toHaveLength(1);
+    expect(store.effectRow("notify", `${task.id}:accepted`)?.status).toBe("done");
+
+    // 同一 key 再执行只拿缓存结果，不再发送
+    await queue.exec("notify", `${task.id}:accepted`, task.id, { taskId: task.id, chatId: "c1", text: "重复" });
+    expect(channel.sent.filter((t) => t.includes("已接单"))).toHaveLength(1);
+  });
+
+  test("状态落库后、发送前崩溃：重启补发一次，同一 key 挡住重复投递", async () => {
+    const crashed = new LossyChannel();
+    // 完成回执发不出去：任务状态照常落库，行留在 outbox 等重启补发
+    crashed.failText = "完成";
+    const router = build(crashed);
+    await router.handle(msg("/pisa 新建 out.txt"));
+    const task = store.recentTasks(1)[0]!;
+
+    await router.drainOnce();
+    expect(store.get(task.id)?.status).toBe("succeeded");
+    expect(crashed.sent.some((t) => t.includes(`${task.id} 完成`))).toBe(false);
+    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("pending");
+
+    // 重启：新的队列与通道，同一个库
+    const restarted = new LossyChannel();
+    queue = new EffectQueue(store, { now, onError: () => {} });
+    build(restarted);
+    clock += 2000;
+    expect(await queue.flush()).toEqual({ done: 1, failed: 0 });
+    expect(restarted.sent.filter((t) => t.includes(`${task.id} 完成`))).toHaveLength(1);
+
+    expect(await queue.flush()).toEqual({ done: 0, failed: 0 });
+    expect(restarted.sent.filter((t) => t.includes(`${task.id} 完成`))).toHaveLength(1);
+    expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("done");
+  });
+
+  test("过程消息不进队列：outbox 只有生命周期回执，总消息条数不变", async () => {
+    cfg.notifications = { progress: true };
+    const channel = new LossyChannel();
+    const gate = Promise.withResolvers<void>();
+    const worker: WorkerRunner = {
+      async run(task, workdir) {
+        mkdirSync(join(stateDir, "progress"), { recursive: true });
+        writeFileSync(
+          join(stateDir, "progress", `${task.id}.jsonl`),
+          '{"type":"session","sessionId":"s1"}\n{"type":"tool","tool":"bash","detail":"git status"}\n',
+        );
+        await gate.promise;
+        writeFileSync(join(workdir, "out.txt"), "hi\n");
+        return { ok: true, summary: "ok", exitCode: 0 };
+      },
+    };
+    const router = build(channel, worker);
+    await router.handle(msg("/pisa 有声执行"));
+    const task = store.recentTasks(1)[0]!;
+    const drain = router.drainOnce();
+
+    const deadline = Date.now() + 8000;
+    while (!channel.sent.some((t) => t.includes("🛠 git status")) && Date.now() < deadline) await Bun.sleep(200);
+    gate.resolve();
+    await drain;
+
+    expect(channel.sent.filter((t) => t.includes("🛠 git status"))).toHaveLength(1);
+    const keys = (store.db.query("SELECT key FROM effects WHERE task_id = ?").all(task.id) as Array<{ key: string }>)
+      .map((r) => r.key)
+      .sort();
+    expect(keys).toEqual([`${task.id}:accepted`, `${task.id}:done`]);
+    // 接单 / 开始执行 / 一条进度 / 完成，与改动前一致
+    expect(channel.sent).toHaveLength(4);
+  });
+});

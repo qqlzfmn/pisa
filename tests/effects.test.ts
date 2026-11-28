@@ -227,3 +227,17 @@ describe("终止与重试", () => {
     store.close();
   });
 });
+
+describe("生命周期回执与交付动作的生命周期不同", () => {
+  test("任务终止丢弃未完成的交付动作，但保留回执；回执不计入未完成交付", () => {
+    const store = new Store(":memory:");
+    store.enqueueEffect({ kind: "notify", key: "t1:done", taskId: "t1", payload: "{}", at: 0 });
+    store.enqueueEffect({ kind: "push", key: "t1:pisa/t1", taskId: "t1", payload: "{}", at: 0 });
+
+    expect(store.unfinishedEffects("t1")).toBe(1);
+    expect(store.dropPendingEffects("t1")).toBe(1);
+    expect(store.effectRow("notify", "t1:done")?.status).toBe("pending");
+    expect(store.effectRow("push", "t1:pisa/t1")).toBeNull();
+    store.close();
+  });
+});

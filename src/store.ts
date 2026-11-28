@@ -459,13 +459,13 @@ export class Store {
     return row ? toEffect(row) : null;
   }
 
-  /** 到期且未完成的 outbox 行，按到期时间排序 */
+  /** 到期且未完成的 outbox 行，按到期时间与入队顺序排序 */
   dueEffects(at: number, kinds: string[], limit = 20): EffectRow[] {
     if (kinds.length === 0) return [];
     const marks = kinds.map(() => "?").join(", ");
     const rows = this.db
       .query(
-        `SELECT * FROM effects WHERE status = 'pending' AND next_at <= ? AND kind IN (${marks}) ORDER BY next_at, created_at LIMIT ?`,
+        `SELECT * FROM effects WHERE status = 'pending' AND next_at <= ? AND kind IN (${marks}) ORDER BY next_at, created_at, rowid LIMIT ?`,
       )
       .all(at, ...kinds, limit) as EffectDbRow[];
     return rows.map(toEffect);
@@ -494,10 +494,10 @@ export class Store {
     return this.effectRow(kind, key);
   }
 
-  /** 任务还没完成的交付动作数：重试后据此给回执 */
+  /** 任务还没完成的交付动作数：重试后据此给回执；生命周期回执不算交付动作 */
   unfinishedEffects(taskId: string): number {
     const row = this.db
-      .query("SELECT COUNT(*) AS n FROM effects WHERE task_id = ? AND status = 'pending'")
+      .query("SELECT COUNT(*) AS n FROM effects WHERE task_id = ? AND status = 'pending' AND kind <> 'notify'")
       .get(taskId) as { n: number };
     return row.n;
   }
@@ -510,9 +510,12 @@ export class Store {
     ).changes;
   }
 
-  /** 任务终止：它未完成的外部动作不再重试 */
+  /** 任务终止：它未完成的交付动作不再重试；生命周期回执不依赖工作副本，保留补发 */
   dropPendingEffects(taskId: string): number {
-    return this.db.run("DELETE FROM effects WHERE task_id = ? AND status = 'pending'", [taskId]).changes;
+    return this.db.run(
+      "DELETE FROM effects WHERE task_id = ? AND status = 'pending' AND kind <> 'notify'",
+      [taskId],
+    ).changes;
   }
 
   /** 跨重启的单值状态（心跳、轮询游标）；调用方自己约定 key */

@@ -17,7 +17,7 @@ import type { EffectRow, Store } from "./store";
 import { workerEnv, type WorkerRunner } from "./worker";
 import { resolveCapabilities } from "./capabilities";
 import type { Deliverer } from "./deliver";
-import { EffectQueue, type CommentPayload, type PrPayload, type PushPayload } from "./effects";
+import { EffectQueue, type CommentPayload, type NotifyPayload, type PrPayload, type PushPayload } from "./effects";
 import { createWorktree, currentBranch, deleteBranch, isGitRepo, listWorktrees, localBranches, remoteBranches, remoteUrl, removeWorktree, sh } from "./git";
 import {
   defaultRunner,
@@ -98,6 +98,9 @@ interface ActiveRun {
   done: Promise<void>;
 }
 
+/** 必须送达的四类生命周期回执：key 为 `<taskId>:<milestone>`，同一任务同一里程碑只发一次 */
+type Milestone = "accepted" | "failed" | "done" | "cancelled";
+
 /** 管理 API 复用恢复/取消逻辑时使用的管理员消息，不回执到真实通道 */
 function mgmtMessage(task: Task, at: number): IncomingMessage {
   return {
@@ -158,7 +161,30 @@ export class Router {
         this.deps.store.setDeliveryError(p.taskId, null);
         return res;
       })
-      .register("comment", (p) => this.commentEffect(p));
+      .register("comment", (p) => this.commentEffect(p))
+      .register("notify", (p) => this.notifyEffect(p));
+  }
+
+  /**
+   * 四类生命周期回执经 outbox 发送：先落 `<taskId>:<milestone>` 行再发，
+   * 发送失败留在队列按退避重试，重启后补发；同一键不会重复投递。
+   */
+  private async lifecycle(taskId: string, chatId: string, milestone: Milestone, text: string): Promise<void> {
+    const key = `${taskId}:${milestone}`;
+    try {
+      await this.effects.exec("notify", key, taskId, { taskId, chatId, text });
+    } catch (err) {
+      // 任务状态已经落定：回执失败只记日志，outbox 会按退避继续补发
+      console.error(`[pisa] 回执 ${key} 未送达，已入队重试：${(err as Error).message.slice(0, 200)}`);
+    }
+  }
+
+  /** 回执 effect：发送并记住消息 id（回复该消息可续跑） */
+  private async notifyEffect(p: NotifyPayload): Promise<{ messageId: string | null }> {
+    const receipt = await this.deps.channel.send(p.chatId, p.text);
+    const messageId = receipt && "messageId" in receipt ? (receipt.messageId ?? null) : null;
+    if (messageId) this.deps.store.linkMessage(p.chatId, messageId, p.taskId);
+    return { messageId };
   }
 
   /**
@@ -719,7 +745,7 @@ export class Router {
       else if (claim.edited) await this.reply(msg.chatId, `任务 ${claim.taskId} 已在执行，这次修改只做了留痕。`);
       return;
     }
-    await this.reply(msg.chatId, `已接单 · ${task.id}\n仓库：${repo.alias}\n排队中。`);
+    await this.lifecycle(task.id, msg.chatId, "accepted", `已接单 · ${task.id}\n仓库：${repo.alias}\n排队中。`);
   }
 
   /** 待确认任务按人与会话隔离，避免群里互相确认别人的任务 */
@@ -1182,7 +1208,7 @@ export class Router {
   }
 
   /** 取消核心：IM 与管理 API 共用，返回回执文本而不直接发送 */
-  private async cancelTask(msg: IncomingMessage, id: string): Promise<{ text: string }> {
+  private async cancelTask(msg: IncomingMessage, id: string): Promise<{ text: string; cancelled?: boolean }> {
     const { store } = this.deps;
     const task = store.get(id);
     if (!task) return { text: `找不到任务 ${id}` };
@@ -1190,14 +1216,14 @@ export class Router {
     if (task.status === "queued" || task.status === "paused") {
       this.effects.cancelTask(id);
       store.transition(id, "cancelled", { endedAt: this.now() });
-      return { text: `已取消 · ${id}` };
+      return { text: `已取消 · ${id}`, cancelled: true };
     }
     if (task.status !== "running") return { text: `任务 ${id} 已结束（${task.status}）` };
     if (!this.active.has(id)) {
       // 进程重启后遗留的 running 行没有执行器，requestCancel 对它无效
       this.effects.cancelTask(id);
       store.transition(id, "cancelled", { endedAt: this.now() });
-      return { text: `已取消（无活跃执行器）· ${id}` };
+      return { text: `已取消（无活跃执行器）· ${id}`, cancelled: true };
     }
     store.requestCancel(id);
     return { text: `取消中 · ${id}` };
@@ -1218,7 +1244,9 @@ export class Router {
       id = mine.id;
     }
     const res = await this.cancelTask(msg, id);
-    await this.reply(msg.chatId, res.text);
+    // 已取消是生命周期回执，走 outbox；取消中与拒绝原因仍按普通回执发
+    if (res.cancelled) await this.lifecycle(id, msg.chatId, "cancelled", res.text);
+    else await this.reply(msg.chatId, res.text);
   }
 
   /** 恢复核心：IM 与管理 API 共用；notify=false 时不向真实通道回执 */
@@ -1466,7 +1494,7 @@ export class Router {
       cleanup();
       this.effects.cancelTask(task.id);
       store.transition(task.id, "cancelled", { endedAt: this.now() });
-      await this.reply(task.chatId, `已取消 · ${task.id}`);
+      await this.lifecycle(task.id, task.chatId, "cancelled", `已取消 · ${task.id}`);
       return;
     }
 
@@ -1475,7 +1503,7 @@ export class Router {
       cleanup();
       this.effects.cancelTask(task.id);
       store.transition(task.id, "failed", { error: result.error ?? "未知错误", endedAt: this.now() });
-      await this.reply(task.chatId, `失败 · ${task.id}\n${(result.error ?? "").slice(0, 800)}`, task.id);
+      await this.lifecycle(task.id, task.chatId, "failed", `失败 · ${task.id}\n${(result.error ?? "").slice(0, 800)}`);
       return;
     }
 
@@ -1483,7 +1511,7 @@ export class Router {
     cleanup();
     log.write("done", "review");
     await this.replyToSource(task, result.summary, log);
-    await this.reply(task.chatId, `✅ ${task.id} 评审完成\n\n${result.summary.slice(0, 1200)}`, task.id);
+    await this.lifecycle(task.id, task.chatId, "done", `✅ ${task.id} 评审完成\n\n${result.summary.slice(0, 1200)}`);
   }
 
   private async runTask(task: Task): Promise<void> {
@@ -1496,7 +1524,7 @@ export class Router {
     const repo = repoByAlias(cfg, task.repo);
     if (!repo) {
       store.transition(task.id, "failed", { error: `仓库未配置：${task.repo}`, endedAt: this.now() });
-      await this.reply(task.chatId, `失败 · ${task.id}：仓库未配置`);
+      await this.lifecycle(task.id, task.chatId, "failed", `失败 · ${task.id}：仓库未配置`);
       return;
     }
 
@@ -1519,7 +1547,7 @@ export class Router {
         const error = `${reason}：${wt.err || wt.out}`;
         log.write("worktree", error);
         store.transition(task.id, "failed", { error, endedAt: this.now() });
-        await this.reply(task.chatId, `失败 · ${task.id}\n${error.slice(0, 800)}`);
+        await this.lifecycle(task.id, task.chatId, "failed", `失败 · ${task.id}\n${error.slice(0, 800)}`);
         return;
       }
     }
@@ -1566,7 +1594,7 @@ export class Router {
       this.cleanupBranch(repo.path, task, branch);
       this.effects.cancelTask(task.id);
       store.transition(task.id, "cancelled", { endedAt: this.now() });
-      await this.reply(task.chatId, `已取消 · ${task.id}`);
+      await this.lifecycle(task.id, task.chatId, "cancelled", `已取消 · ${task.id}`);
       return;
     }
 
@@ -1576,7 +1604,7 @@ export class Router {
       this.cleanupBranch(repo.path, task, branch);
       this.effects.cancelTask(task.id);
       store.transition(task.id, "failed", { error: result.error ?? "未知错误", endedAt: this.now() });
-      await this.reply(task.chatId, `失败 · ${task.id}\n${(result.error ?? "").slice(0, 800)}`, task.id);
+      await this.lifecycle(task.id, task.chatId, "failed", `失败 · ${task.id}\n${(result.error ?? "").slice(0, 800)}`);
       return;
     }
 
@@ -1589,7 +1617,7 @@ export class Router {
       this.cleanupBranch(repo.path, task, branch);
       this.effects.cancelTask(task.id);
       store.transition(task.id, "failed", { error: (err as Error).message, endedAt: this.now() });
-      await this.reply(task.chatId, `失败 · ${task.id}\n${(err as Error).message.slice(0, 800)}`);
+      await this.lifecycle(task.id, task.chatId, "failed", `失败 · ${task.id}\n${(err as Error).message.slice(0, 800)}`);
       return;
     }
 
@@ -1618,6 +1646,6 @@ export class Router {
     if (delivery.branch) lines.push(`分支：${delivery.branch}`);
     if (delivery.prUrl) lines.push(`链接：${delivery.prUrl}`);
     if (fresh?.sessionId) lines.push(`会话：${fresh.sessionId.slice(0, 8)}`);
-    await this.reply(task.chatId, lines.join("\n\n"), task.id);
+    await this.lifecycle(task.id, task.chatId, "done", lines.join("\n\n"));
   }
 }

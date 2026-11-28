@@ -23,6 +23,7 @@
 
 ### 修复
 
+- 生命周期回执不再静默丢失：接单/失败/完成/取消四类必须说的消息改为经 outbox（`notify` 行，键 `<任务号>:<accepted|failed|done|cancelled>`）先落库再发送，发不出去按退避重试、进程重启后补发、同一键只投递一次；`TelegramChannel.send` 在 429 冷却期内抛错交给 outbox 重试，不再返回空回执把「没发出」当成「已发送」；过程消息与其它回执不进队列，消息条数不变（`src/effects.ts`、`src/router.ts`、`src/channels/telegram.ts`、`src/store.ts`、`tests/router.test.ts`、`tests/telegram.test.ts`、`docs/specs/029-lifecycle-receipts/`）
 - 交付有上限、失败不再假成功：`commitAll`/`pushBranch`/`createPr`/`findPr` 支持 `delivery.timeoutSec`（默认 600 秒），到点 SIGKILL，`deliver` 的等待同样有预算，网络半挂不再占住槽位、取消请求也能被处理；推送失败或超时不再把任务判 `failed`（此前 `cancelTask` 会删掉刚入队的 push 行），改为任务 `succeeded` + `tasks.delivery_error`「推送未完成，已入队重试」，行留在 outbox 退避重试；重试耗尽时 `EffectQueue.onTerminal` 把「推送失败，已停止重试」写回任务且同一任务只提醒一次，`/pisa status` 标「交付未完成」，`/pisa reconcile` 列出该任务与 `/pisa retry <任务号>`（`src/git.ts`、`src/deliver.ts`、`src/effects.ts`、`src/router.ts`、`src/store.ts`、`src/status.ts`、`src/reconcile.ts`、`tests/deliver.test.ts`、`tests/effects.test.ts`、`tests/router.test.ts`、`docs/specs/028-delivery-reliability/`）
 - 取消/超时不再只杀直接子进程：Worker 以独立进程组启动，取消、超时、卡死与正常退出后都对整组补 `SIGKILL`，`Worker.run` 等到组内进程全部退出才返回，之后 Router 才删工作副本、写终态；agent 派生的孙进程不会在已删除的目录里继续写，也不会再持有 stdout/stderr 让 `run()` 挂住（`src/worker.ts`、`tests/worker.test.ts`、`docs/specs/001-router-worker/spec.md`）
 - 会话 id 不再依赖过程消息开关落库：`notifications.progress` 默认关闭时 Router 仍轮询进度文件写入 `session_id`，Worker 结束时再补读一次最后一行；默认配置下崩溃的中断任务现在能判为 `paused` 并用 `/pisa resume` 续跑，开关只控制转发（`src/router.ts`、`tests/router.test.ts`、`docs/specs/005-crash-resume/`）

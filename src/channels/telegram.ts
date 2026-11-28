@@ -37,6 +37,7 @@ export class TelegramChannel implements ChannelAdapter {
   constructor(
     private token: string,
     private proxy?: string,
+    private now: () => number = Date.now,
   ) {}
 
   async start(onMessage: Handler): Promise<void> {
@@ -81,8 +82,11 @@ export class TelegramChannel implements ChannelAdapter {
   }
 
   async send(chatId: string, text: string): Promise<DeliveryReceipt> {
-    // 被 Telegram 限流时静默跳过，避免把 429 传染给调用方
-    if (Date.now() < this.sendAfter) return {};
+    // 限流冷却期不能假装发出：抛错让 outbox 按退避重试，回执不会静默丢失
+    const now = this.now();
+    if (now < this.sendAfter) {
+      throw new Error(`Telegram 限流中，${Math.ceil((this.sendAfter - now) / 1000)}s 后可重试`);
+    }
     const limit = 3800;
     let last: DeliveryReceipt = {};
     for (let i = 0; i < text.length; i += limit) {
@@ -110,7 +114,7 @@ export class TelegramChannel implements ChannelAdapter {
     const json = (await res.json()) as { ok: boolean; result?: T; description?: string; parameters?: { retry_after?: number } };
     if (!json.ok) {
       const retry = json.parameters?.retry_after;
-      if (typeof retry === "number") this.sendAfter = Date.now() + retry * 1000;
+      if (typeof retry === "number") this.sendAfter = this.now() + retry * 1000;
       throw new Error(`Telegram ${method}: ${json.description ?? res.status}`);
     }
     return json;
