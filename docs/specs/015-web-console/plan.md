@@ -57,4 +57,9 @@ API 凭证三种：`Authorization: Bearer`、`x-pisa-token`、`pisa_web` cookie�
 - 取消：排队任务变 cancelled；他人任务也能取消（admin）
 - 合并：缺 `confirm` 400；带 `confirm` 合入主分支并记 `merge` 副作用
 
+`tests/web-ui.test.ts`（`tests/ui-dom.ts` 上直接跑页面脚本）：
+
+- prompt 与日志里的 HTML 串只成为文本：不出现 `img` / `script` 节点，文本逐字保留
+- 阶段标签与 `src/stage.ts` 的 `stageText` 一致；仓库与优先级下拉取值来自页面数据与 `QUEUE_PRIORITIES`
+
 验证命令：`bun test`、`bunx tsc --noEmit`；再起一次真实服务用 curl 走 401 → 200 → 派活 → 详情。

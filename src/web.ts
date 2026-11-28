@@ -15,7 +15,7 @@ import { backupPath, editableConfig, saveConfigPatch, validateConfigPatch } from
 import { formatRewindPlan, formatRewindResult, type RewindExecution, type RewindPlan, type RewindPreviewResult } from "./rewind";
 import type { ImproveStatus } from "./improve";
 import { addRepo, listRepos, removeRepo } from "./repos";
-import type { TaskQueuePriority, TaskStatus } from "./types";
+import { QUEUE_PRIORITIES, type TaskQueuePriority, type TaskStatus } from "./types";
 import { WEB_UI } from "./web-ui";
 import { HttpError, readJson, safeEqual } from "./http";
 
@@ -259,11 +259,12 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
   }
 
-  const QUEUE_PRIORITIES: readonly TaskQueuePriority[] = ["high", "normal", "low"];
   const HISTORY_STATUSES = new Set<TaskStatus>(["queued", "running", "paused", "succeeded", "failed", "cancelled", "rewound"]);
 
   function queuePriority(value: unknown, fallback: TaskQueuePriority): TaskQueuePriority {
-    return value === "high" || value === "normal" || value === "low" ? value : fallback;
+    return (QUEUE_PRIORITIES as readonly string[]).includes(value as string)
+      ? (value as TaskQueuePriority)
+      : fallback;
   }
 
   /** 服务快照：Web（本进程）与守护进程（心跳）分开报告，命令给出脚本化等价调用 */

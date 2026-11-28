@@ -73,7 +73,8 @@ export type TaskMode = "work" | "review";
 export type TaskPriority = "normal" | "human";
 
 /** 用户可设的队列优先级：排队领取顺序按 high → normal → low */
-export type TaskQueuePriority = "high" | "normal" | "low";
+export const QUEUE_PRIORITIES = ["high", "normal", "low"] as const;
+export type TaskQueuePriority = (typeof QUEUE_PRIORITIES)[number];
 
 /** 派活时的准入凭据：来源、真实发起人、当时怎么判的；策略改版不影响已创建的任务 */
 export interface TaskMandate {

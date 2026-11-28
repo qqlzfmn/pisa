@@ -4,6 +4,7 @@
  * 主视图只放概览统计与任务列表；设置、配置、趋势、历史、审计、任务详情都开页内弹框（web-ui-dialog.ts）。
  * 配置中心体积较大，HTML 与脚本片段拆在 web-ui-config.ts。
  */
+import { QUEUE_PRIORITIES } from "./types";
 import { CONFIG_HTML, CONFIG_SCRIPT } from "./web-ui-config";
 import { DIALOG_CSS, DIALOG_SCRIPT } from "./web-ui-dialog";
 
@@ -344,11 +345,12 @@ ${DIALOG_SCRIPT}
   function openModal(name, onClose) { dialogs.open(modalEl(name), onClose); }
   Object.keys(MODALS).forEach(function (name) { dialogs.attach(modalEl(name)); });
 
+  var PRIORITY_VALUES = ${JSON.stringify(QUEUE_PRIORITIES)};
   var PRIORITY_LABEL = { high: '高', normal: '普通', low: '低' };
   function priorityText(value) { return PRIORITY_LABEL[value] || '普通'; }
   function prioritySelect(task) {
     var select = el('select');
-    ['high', 'normal', 'low'].forEach(function (value) {
+    PRIORITY_VALUES.forEach(function (value) {
       var option = el('option', null, priorityText(value) + ' · ' + value);
       option.value = value;
       select.appendChild(option);

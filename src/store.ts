@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { prNumberFromIssueUrl } from "./github";
 import { makeTrigger, type Trigger, type TriggerRecord } from "./trigger";
 import type { Capabilities, CapabilityViolation } from "./capabilities";
-import type { Effect, EffectKind, Task, TaskPriority, TaskQueuePriority, TaskStatus } from "./types";
+import { QUEUE_PRIORITIES, type Effect, type EffectKind, type Task, type TaskPriority, type TaskQueuePriority, type TaskStatus } from "./types";
 import { canTransition } from "./types";
 import { percentile, type WindowMetrics } from "./metrics";
 
@@ -263,7 +263,7 @@ function parseCapabilities(raw: string | null): Task["capabilities"] {
 }
 
 function toQueuePriority(raw: string | null): TaskQueuePriority {
-  return raw === "high" || raw === "low" ? raw : "normal";
+  return QUEUE_PRIORITIES.includes(raw as TaskQueuePriority) ? (raw as TaskQueuePriority) : "normal";
 }
 
 function toTask(r: Row): Task {
