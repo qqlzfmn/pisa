@@ -40,7 +40,7 @@
 | 层 | 代码 | 职责 | 明确不做 |
 | --- | --- | --- | --- |
 | web | 外部系统 | 提供事件；承接回执 | 不做判定，不碰数据库 |
-| cli | `src/index.ts`、`src/channels/`、`scripts/supervise.sh` | 读配置、装配依赖、启动/停止、信号与退出码 | 不含任务语义，不写业务状态 |
+| cli | `src/index.ts`、`src/channels/`、`scripts/supervise.sh` | 读配置、装配依赖、启动/停止、信号与退出码、单实例锁 | 不含任务语义，不写业务状态 |
 | core | `src/` 其余文件 | 唯一的状态机与调度中心：去重、鉴权、排队、编排、交付、记账、恢复 | 不直接执行任务动作：不调模型、不改业务文件 |
 | runtime | worktree + agent 进程 | 真正改代码、跑测试、产出提交 | 不直接对用户说话，不改任务状态 |
 | skill | `extensions/pisa-worker.ts` | 在 agent 进程内采集进度、拦截危险命令 | 只写 progress jsonl，不反向调用 core |

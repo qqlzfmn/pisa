@@ -139,7 +139,7 @@ git pull --ff-only
 | 守护进程退出码 | 触发条件 | 看护行为 |
 | --- | --- | --- |
 | 0 | 前台进程自然结束，只有直接调用与被看护两种方式交界时出现 | 不重启 |
-| 1 | 启动失败：缺 token、没有启用的通道、配置 JSON 非法 | 退避 1→30 秒重启，日志里是具体原因 |
+| 1 | 启动失败：缺 token、没有启用的通道、配置 JSON 非法、同一 `stateDir` 已有实例在跑（`已有实例运行中 pid=N`） | 退避 1→30 秒重启，日志里是具体原因 |
 | 75 | 收到 SIGINT/SIGTERM，主动关停 | 重启；遗留 `running` 在下次启动时转 `paused` 或 `failed` |
 | 其它非 0 | 未捕获异常或进程被外部杀掉 | 退避重启 |
 
@@ -181,6 +181,7 @@ Worker 进程的退出码不会变成 pisa 的退出码：非零退出只把该�
 | `仓库路径不是 git 仓库：...` | 路径不存在或不是仓库根 | `git -C "$PISA_HOME" rev-parse --git-dir` 验证后改 `repos[].path` |
 | `无权限：仓库 ... 不在 whitelist.repos` | 任务目标别名不在白名单 | 把别名加进 `whitelist.repos`，重启 |
 | `[pisa] 没有启用的通道` | `channels.cli`、Telegram、Web 都没开 | 加 `--channel cli`，或打开 `channels.telegram.enabled` / `web.enabled` |
+| `[pisa] 已有实例运行中 pid=...` | 同一 `stateDir` 已有常驻进程；锁是 `<stateDir>/pisa.lock` | `ps -p <pid>` 确认是 pisa：要换新进程就先停掉它；确认已死则直接重启（pid 不存在按陈旧接管） |
 | `[pisa] 缺少环境变量 PISA_TELEGRAM_TOKEN` | Telegram 开了但 token 为空 | `export PISA_TELEGRAM_TOKEN="..."` 后重启；常驻时写 `~/.pisa/telegram_token` |
 | `[pisa] webhook 已启用但缺少 ...` | webhook 开了但 token 环境变量为空 | `export PISA_WEBHOOK_TOKEN="..."`，或关掉 `webhook.enabled` |
 | `triggers.<name> 已启用，但 triggers.chatId / triggers.userId 未配置` | 触发入口没有归属身份 | 在 `triggers` 下补 `chatId`、`userId`，且身份在 `whitelist.users` 里 |

@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { BOT_COMMANDS, DEFAULT_WEB, githubRepos, loadConfig, resolveConfigPath, type WebConfig } from "./config";
 import { describeCapabilities } from "./capabilities";
 import { Store } from "./store";
+import { acquireInstanceLock, currentInstancePid, releaseInstanceLock } from "./instance";
 import { BUILTIN_PROMPTS, promptsLabel } from "./prompts";
 import { Router } from "./router";
 import { Worker } from "./worker";
@@ -21,6 +22,12 @@ import type { ChannelAdapter } from "./types";
 async function main(): Promise<void> {
   const configPath = resolveConfigPath();
   const cfg = loadConfig(configPath);
+  // 实例锁先于数据库：第二个进程不写库、不做 recoverInterrupted，直接把「已有实例」说清楚
+  if (!acquireInstanceLock(cfg.stateDir)) {
+    const pid = currentInstancePid(cfg.stateDir);
+    console.error(`[pisa] 已有实例运行中 pid=${pid ?? "未知"}`);
+    process.exit(1);
+  }
   const prompts = cfg.prompts ?? BUILTIN_PROMPTS;
   console.log(
     `[pisa] 提示词 ${promptsLabel(prompts)} · 覆盖 ${prompts.overridden.length} 段${prompts.path ? ` · ${prompts.path}` : ""}`,
@@ -192,6 +199,7 @@ async function main(): Promise<void> {
     retention.stop();
     await activeChannel.stop();
     store.close();
+    releaseInstanceLock(cfg.stateDir);
     process.exit(75);
   };
   restartPisa = shutdown;
