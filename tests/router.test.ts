@@ -1965,3 +1965,145 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
     expect(new Set(cancelled).size).toBe(2);
   });
 });
+
+describe("终态收尾：单一 settle", () => {
+  let repo: string;
+  let stateDir: string;
+  let store: Store;
+  let channel: FakeChannel;
+  let cfg: Config;
+
+  beforeEach(() => {
+    repo = makeRepo();
+    stateDir = mkdtempSync(join(tmpdir(), "pisa-settle-state-"));
+    store = new Store(":memory:");
+    channel = new FakeChannel();
+    cfg = makeCfg(repo, stateDir);
+  });
+
+  afterEach(() => {
+    store.close();
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  /** 收尾后的同一组事实：磁盘资源、账本、终态回执 */
+  function facts(id: string) {
+    const effects = store.effectsOf(id);
+    return {
+      worktreeGone: !existsSync(join(stateDir, "worktrees", id)),
+      worktreeRows: effects.filter((e) => e.kind === "worktree"),
+      branchRows: effects.filter((e) => e.kind === "branch"),
+      unfinished: store.unfinishedEffects(id),
+      receipts: channel.sent.filter((s) => /^(已取消|失败|✅)/.test(s.text) && s.text.includes(id)),
+    };
+  }
+
+  /** 交付替身：按场景返回取消或抛错；推送/PR 处理器不该被执行 */
+  function stubDeliverer(deliver: Deliverer["deliver"]): Deliverer {
+    return {
+      deliver,
+      effectHandlers: () => ({
+        push: async () => {
+          throw new Error("不应推送");
+        },
+        pr: async () => {
+          throw new Error("不应建 PR");
+        },
+      }),
+    };
+  }
+
+  async function runOnce(worker: WorkerRunner, deliverer: Deliverer = new GitDeliverer(cfg)): Promise<Task> {
+    const router = new Router({ cfg, store, worker, deliverer, channel });
+    await router.handle(msg("/pisa 收尾"));
+    await router.drainOnce();
+    return store.recentTasks(1)[0]!;
+  }
+
+  test("成功：删工作副本、分支账本保留、恰好一条完成回执", async () => {
+    const task = await runOnce(okWorker);
+
+    expect(task.status).toBe("succeeded");
+    const f = facts(task.id);
+    expect(f.worktreeGone).toBe(true);
+    expect(f.worktreeRows).toEqual([]);
+    // 分支是交付成果，账本保留供 rewind 删除（docs/specs/013）
+    expect(f.branchRows.map((e) => e.target)).toEqual([`pisa/${task.id}`]);
+    expect(f.unfinished).toBe(0);
+    expect(f.receipts).toHaveLength(1);
+    expect(f.receipts[0]!.text.startsWith(`✅ ${task.id} 完成`)).toBe(true);
+    expect(sh(["git", "-C", repo, "rev-parse", "--verify", "--quiet", `pisa/${task.id}`]).code).toBe(0);
+  });
+
+  test("Worker 失败：工作副本、自建分支与账本一起回收，一条失败回执", async () => {
+    const failing: WorkerRunner = {
+      async run(): Promise<WorkerResult> {
+        return { ok: false, summary: "", error: "编译失败", exitCode: 1 };
+      },
+    };
+    const task = await runOnce(failing);
+
+    expect(task.status).toBe("failed");
+    expect(task.error).toContain("编译失败");
+    const f = facts(task.id);
+    expect(f.worktreeGone).toBe(true);
+    expect([...f.worktreeRows, ...f.branchRows]).toEqual([]);
+    expect(f.unfinished).toBe(0);
+    expect(f.receipts).toHaveLength(1);
+    expect(f.receipts[0]!.text.startsWith(`失败 · ${task.id}`)).toBe(true);
+    expect(sh(["git", "-C", repo, "rev-parse", "--verify", "--quiet", `pisa/${task.id}`]).code).not.toBe(0);
+  });
+
+  test("Worker 取消：与失败同一条 settle，一条取消回执", async () => {
+    const cancelling: WorkerRunner = {
+      async run(): Promise<WorkerResult> {
+        return { ok: false, summary: "", error: "任务已取消", exitCode: 130 };
+      },
+    };
+    const task = await runOnce(cancelling);
+
+    expect(task.status).toBe("cancelled");
+    const f = facts(task.id);
+    expect(f.worktreeGone).toBe(true);
+    expect([...f.worktreeRows, ...f.branchRows]).toEqual([]);
+    expect(f.unfinished).toBe(0);
+    expect(f.receipts).toHaveLength(1);
+    expect(f.receipts[0]!.text).toBe(`已取消 · ${task.id}`);
+    expect(sh(["git", "-C", repo, "rev-parse", "--verify", "--quiet", `pisa/${task.id}`]).code).not.toBe(0);
+  });
+
+  test("交付阶段取消：回收已建资源，一条取消回执", async () => {
+    const deliverer = stubDeliverer(async (t) => {
+      store.requestCancel(t.id);
+      return { files: [], pushed: false, blocked: [], cancelled: true };
+    });
+    const task = await runOnce(okWorker, deliverer);
+
+    expect(task.status).toBe("cancelled");
+    const f = facts(task.id);
+    expect(f.worktreeGone).toBe(true);
+    expect([...f.worktreeRows, ...f.branchRows]).toEqual([]);
+    expect(f.unfinished).toBe(0);
+    expect(f.receipts).toHaveLength(1);
+    expect(f.receipts[0]!.text).toBe(`已取消 · ${task.id}`);
+    expect(sh(["git", "-C", repo, "rev-parse", "--verify", "--quiet", `pisa/${task.id}`]).code).not.toBe(0);
+  });
+
+  test("交付抛异常：回收已建资源，一条失败回执", async () => {
+    const deliverer = stubDeliverer(async () => {
+      throw new Error("交付爆炸");
+    });
+    const task = await runOnce(okWorker, deliverer);
+
+    expect(task.status).toBe("failed");
+    expect(task.error).toBe("交付爆炸");
+    const f = facts(task.id);
+    expect(f.worktreeGone).toBe(true);
+    expect([...f.worktreeRows, ...f.branchRows]).toEqual([]);
+    expect(f.unfinished).toBe(0);
+    expect(f.receipts).toHaveLength(1);
+    expect(f.receipts[0]!.text.startsWith(`失败 · ${task.id}`)).toBe(true);
+    expect(sh(["git", "-C", repo, "rev-parse", "--verify", "--quiet", `pisa/${task.id}`]).code).not.toBe(0);
+  });
+});

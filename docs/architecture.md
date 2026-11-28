@@ -140,8 +140,8 @@ cancelled ─┘
 触发源 → IncomingMessage → Router.handle → 落库(queued) → 回执
         → fill(800ms) → claimQueued → runTask
         → createWorktree → Worker.run(omp 进程) ⇄ progress jsonl
-        → deliver(commit → outbox: push → PR) → 记账 → succeeded
-        → dropWorktree → replyToSource → 最终回执
+        → deliver(commit → outbox: push → PR) → 记账 → 成功
+        → replyToSource → settle(删工作副本 + 落状态 + 最终回执)
 ```
 
 逐步（括号内是代码位置）：
@@ -162,7 +162,7 @@ cancelled ─┘
 7. **执行**（`Worker.run`，`src/worker.ts`）。`adapter.buildArgs` 生成命令行（omp：`-e <extension> [-r <sessionId>] --mode=json -p <prompt> --cwd <workdir>`），`Bun.spawn` 的 cwd 就是工作副本，环境变量附带 `PISA_WORKDIR`、`PISA_PROGRESS_FILE`。超时按 `worker.timeoutSec`（默认 3600s）`SIGTERM`，10s 后 `SIGKILL`；取消每 2s 轮询一次，同样先礼后兵。stdout 按行交给 `adapter.parseLine`，最终 `summary` 与 `error` 都过 `redact`。
 8. **进度回传**。skill 把 `session`/`tool`/`blocked`/`done` 追加进 `.pisa/progress/<taskId>.jsonl`；`watchProgress`（`src/router.ts`）每 2s 读增量，节流 6s，转成 `🛠`/`✏️`/`⛔` 消息发到原对话。文本出站前先过 `redact`（再截断 120 字），凭据不会随进度广播。progress 只是旁路，丢了不影响任务结果。
 9. **交付**（`GitDeliverer.deliver`，`src/deliver.ts`）。`git status --porcelain` 无改动直接返回；有改动则 `commitAll`（`pisa: <首行>`，正文带任务号）：`git add -A` 后按路径与内容分拣：路径命中 `.github/workflows/**`、`.github/actions/**`、`.env*`、`*.pem`、`*.key`、`id_*`、`.npmrc`、`.netrc`、`**/secrets*`，或 `git diff --cached -U0` 的新增行命中私钥块、`AKIA`/`ghp_`/`github_pat_`/`sk-`/`xox*` token 与 JWT 特征，整份文件即 `git reset` 剔出索引，不信任 `.gitignore`；全被拦下时不产生空提交，任务照常成功，回执追加「⚠️ 未提交的敏感路径」。推送与建 PR 都经 outbox（`src/effects.ts`）：先按 `(kind,key)` 落 `effects` 行再执行；每个 git/gh 调用带 `delivery.timeoutSec`（默认 600 秒）上限，到点 SIGKILL，交付调用本身也有同样预算的等待上限，网络半挂不会占住槽位。推送失败或超时不抛错、不判任务失败：任务照常 `succeeded`，`tasks.delivery_error` 记「推送未完成，已入队重试」，回执与看板标出交付未完成，行留在队列退避重试；推送没落地就不建 PR、也不给分支链接。`pr` 失败同样留在队列重试、本轮退回 `compare` 链接。取消在交付阶段同样生效：进入交付先查一次 `cancel_requested`，命中则连提交都不做；推送返回后、建 PR 之前再查一次，命中则不再建 PR（已发生的推送收不回来，由 `rewind` 负责清理）。两种命中都由 `runTask` 按取消收尾：删工作副本与自建分支、清未完成 effect、任务转 `cancelled`。
-10. **收尾**。`transition(succeeded)` 写入 `summary/branch/prUrl/deliveryError/endedAt` → 删工作副本（保留分支与副作用账本）→ `replyToSource` 经 outbox 回 PR/Issue（正文带隐藏标记 `<!-- pisa:reply task=… -->`，线程里已有同标记即视为发过，`posted`/`skipped` 都写副作用账本，退避重试也不会重复回帖）→ 最终回执经 outbox（键 `<任务号>:done:<代次>`；摘要、文件清单、分支、链接、会话 id，交付没落地时追加「⚠️ 推送未完成，已入队重试」与重试命令）。交付动作重试耗尽时 `EffectQueue.onTerminal` 把「推送失败，已停止重试」写回任务，同一任务只提醒一次；`/pisa status` 标「交付未完成」，`/pisa reconcile` 列出该任务与 `/pisa retry <任务号>`。任务失败或取消时清掉该任务未完成的交付 effect 行，生命周期回执（`notify`）保留补发。
+10. **收尾**。成功、Worker 失败、Worker 取消、交付阶段取消、交付抛异常与评审任务共用同一条路径 `Router.settle(task, {status, error?, summary?, keepWorktree?})`（`src/router.ts`）：删工作副本（评审任务删临时目录；成功时保留分支与副作用账本）→ 失败/取消再删任务自建分支、清掉未完成的交付 effect 行（`notify` 保留补发）→ 落状态（成功写 `summary/branch/prUrl/deliveryError/endedAt`）→ 发一条生命周期回执经 outbox。成功路径在 settle 之前 `replyToSource` 经 outbox 回 PR/Issue（正文带隐藏标记 `<!-- pisa:reply task=… -->`，线程里已有同标记即视为发过，`posted`/`skipped` 都写副作用账本，退避重试也不会重复回帖）；完成回执键 `<任务号>:done:<代次>`，摘要、文件清单、分支、链接、会话 id，交付没落地时追加「⚠️ 推送未完成，已入队重试」与重试命令。交付动作重试耗尽时 `EffectQueue.onTerminal` 把「推送失败，已停止重试」写回任务，同一任务只提醒一次；`/pisa status` 标「交付未完成」，`/pisa reconcile` 列出该任务与 `/pisa retry <任务号>`。
 
 一次成功任务落盘的东西：
 
