@@ -6,6 +6,7 @@
 
 ### 新增
 
+- 提示词分层与版本：Worker、PR 评审与主动接单的提示词移到 `prompts/prompts.json`（带 `version`、段落与模板顺序），`pisa.config.json` 的 `prompts.blocks` / `prompts.templates` 可在不改代码的情况下覆盖团队段落并声明覆盖版本；启动时加载一次，未知键、空正文、模板引用缺失的段落或覆盖缺版本号都拒绝启动；`/pisa prompts [键]` 查看内置/覆盖版本、段落清单与逐行 diff（`src/prompts.ts`、`tests/prompts.test.ts`、`docs/specs/023-prompt-layers/`）
 - 来源准入与策略版本：`policy.sources.<来源>` 按「名单内/外 × 是否 @」四格与 `accept`（`auto`/`observe`/`off`）决定谁能派活，名单留空沿用不限制；任务落库记下 mandate 与 8 位策略版本，`/pisa policy` 查看规则、版本与未结束任务的版本分布；飞书群消息按 `@_user_N`/`@_all` 判定是否 @（`src/policy.ts`、`tests/policy.test.ts`、`docs/specs/022-policy-admission/`）
 - Web 控制台 Phase 2：页面新增趋势图（成功率、耗时 P50/P95、队列深度与运行数，按小时分桶，`GET /api/metrics?hours=`）、配置编辑（`GET/POST /api/config`，保存前校验别名与 id、并发 1–64、超时 1–86400、cron 与仓库引用，原子写回并提示重启生效，未开放的 `worker.extraArgs`/`envAllow` 原样保留）、撤销预览与执行（`GET/POST /api/tasks/:id/rewind`，复用 `Router.rewindPreview/rewindExecute`）与审计视图（`GET /api/audit`，写操作追加到 `<stateDir>/audit.log`，超 1 MiB 轮转）；派活、取消也要求 `confirm: true`（`src/config-edit.ts`、`src/audit.ts`、`tests/config-edit.test.ts`）
 - PR 自动评审：`github.review.enabled` 打开后，`GithubWatcher` 每轮列出 open PR，对未评审的 head SHA 拉取 diff 并投递只读评审任务（不建分支/worktree、不交付）；结论以评论回帖到 PR，同一 PR 同一 head SHA 只评审一次，新提交重新评审（`src/pr-review.ts`、`tests/github-review.test.ts`）

@@ -54,6 +54,7 @@ import { makeTrigger, threadKeyOf } from "./trigger";
 import { continuationContext } from "./task-context";
 import { formatStatusBoard } from "./status";
 import { decide, formatPolicy, resolvePolicy, type Policy } from "./policy";
+import { loadPrompts, type PromptSet } from "./prompts";
 
 export { formatDuration } from "./status";
 
@@ -67,6 +68,8 @@ export interface RouterDeps {
   ghRunner?: Runner;
   /** 外部动作的 outbox；默认由 Router 按 store 创建，测试可注入以观察队列 */
   effects?: EffectQueue;
+  /** 提示词：缺省按配置加载内置 + 覆盖 */
+  prompts?: PromptSet;
   /** 注入以便测试 */
   now?: () => number;
 }
@@ -98,12 +101,15 @@ export class Router {
   private readonly effects: EffectQueue;
   /** 启动时解析一次的准入策略：改配置要重启，重启后旧任务按新版本重校验 */
   private readonly policy: Policy;
+  /** 启动时加载一次的提示词：版本与覆盖在进程生命周期内不变 */
+  private readonly prompts: PromptSet;
 
   constructor(private deps: RouterDeps) {
     this.now = deps.now ?? Date.now;
     this.progressOn = deps.cfg.notifications?.progress ?? false;
     this.effects = deps.effects ?? new EffectQueue(deps.store, { now: this.now });
     this.policy = resolvePolicy(deps.cfg);
+    this.prompts = deps.prompts ?? loadPrompts(deps.cfg.prompts);
     this.registerEffects(deps.deliverer);
   }
 
@@ -290,6 +296,8 @@ export class Router {
       else if (t === "/schedules" || t === "定时") cmd = { kind: "schedules", body: "" };
       else if (t === "/examples" || t === "示例") cmd = { kind: "examples", body: "" };
       else if (t === "/policy" || t === "策略") cmd = { kind: "policy", body: "" };
+      else if (t === "/prompts" || t === "提示词" || t.startsWith("/prompts "))
+        cmd = { kind: "prompts", body: t.startsWith("/prompts ") ? t.slice(9).trim() : "" };
       else if (t === "/confirm") cmd = { kind: "confirm", body: "" };
       else if (t === "/cancel" || t.startsWith("/cancel ")) cmd = { kind: "cancel", body: t.slice(7).trim() };
       else if (t === "/resume" || t.startsWith("/resume ")) cmd = { kind: "resume", body: t.slice(7).trim() };
@@ -437,6 +445,11 @@ export class Router {
 
     if (cmd.kind === "policy") {
       await this.reply(msg.chatId, formatPolicy(this.policy, store.countActiveByPolicyVersion()));
+      return;
+    }
+
+    if (cmd.kind === "prompts") {
+      await this.reply(msg.chatId, this.prompts.format(cmd.body.trim() || undefined));
       return;
     }
 

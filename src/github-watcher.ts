@@ -11,6 +11,7 @@ import {
   type Runner,
 } from "./github";
 import { buildReviewPrompt, reviewEventId, reviewThreadKey } from "./pr-review";
+import { builtinPrompts, type PromptSet } from "./prompts";
 
 type Enqueue = (m: IncomingMessage) => Promise<void> | void;
 
@@ -20,6 +21,8 @@ export interface GithubWatcherDeps {
   enqueue: Enqueue;
   /** 默认走真实 gh 命令，测试注入假实现 */
   runner?: Runner;
+  /** 评审提示词；缺省用内置段落 */
+  prompts?: PromptSet;
   now?: () => number;
 }
 
@@ -163,7 +166,7 @@ export class GithubWatcher {
         channel: "github",
         chatId,
         userId,
-        text: prefix + buildReviewPrompt(repo, pr, diff.value),
+        text: prefix + buildReviewPrompt(repo, pr, diff.value, this.deps.prompts ?? builtinPrompts()),
         mode: "review",
         replyRepo: repo,
         replyPr: pr.number,

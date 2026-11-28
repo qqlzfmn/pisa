@@ -12,6 +12,7 @@ import { Store } from "./store";
 import { Router } from "./router";
 import { Worker, workerEnv } from "./worker";
 import { GitDeliverer } from "./deliver";
+import { loadPrompts, type PromptSet } from "./prompts";
 import { Proactive } from "./proactive";
 import { GithubWatcher } from "./github-watcher";
 import { Scheduler } from "./scheduler";
@@ -30,6 +31,15 @@ async function main(): Promise<void> {
   const wantCli = process.argv.includes("--channel") && process.argv[process.argv.indexOf("--channel") + 1] === "cli";
   // `--web` 强制开启控制台；没有可用通道时回落到 CLI 通道，只当服务宿主
   const web: WebConfig = { ...(cfg.web ?? DEFAULT_WEB), enabled: cfg.web?.enabled === true || process.argv.includes("--web") };
+
+  // 提示词只加载一次：内置段落随 prompts/ 发布，配置覆盖在这里合并；非法覆盖直接拒绝启动
+  let prompts: PromptSet;
+  try {
+    prompts = loadPrompts(cfg.prompts);
+  } catch (err) {
+    console.error(`[pisa] 提示词配置无效：${(err as Error).message}`);
+    process.exit(1);
+  }
 
   const store = new Store(join(cfg.stateDir, "pisa.db"));
 
@@ -74,9 +84,10 @@ async function main(): Promise<void> {
     router = new Router({
       cfg,
       store,
-      worker: new Worker(cfg.worker, cfg.stateDir),
+      worker: new Worker(cfg.worker, cfg.stateDir, prompts),
       deliverer: new GitDeliverer(cfg),
       channel: bus,
+      prompts,
     });
     if (!cfg.whitelist.users.includes(web.userId)) {
       console.warn(`[pisa] web.userId=${web.userId} 不在 whitelist.users，页面派活会被拒绝`);
@@ -86,9 +97,10 @@ async function main(): Promise<void> {
     router = new Router({
       cfg,
       store,
-      worker: new Worker(cfg.worker, cfg.stateDir),
+      worker: new Worker(cfg.worker, cfg.stateDir, prompts),
       deliverer: new GitDeliverer(cfg),
       channel,
+      prompts,
     });
   }
 
@@ -99,8 +111,8 @@ async function main(): Promise<void> {
     );
   }
 
-  const proactive = new Proactive(cfg, (m) => router.handle(m), { store });
-  const githubWatcher = new GithubWatcher({ cfg, store, enqueue: (m) => router.handle(m) });
+  const proactive = new Proactive(cfg, (m) => router.handle(m), { store, prompts });
+  const githubWatcher = new GithubWatcher({ cfg, store, enqueue: (m) => router.handle(m), prompts });
   const scheduler = new Scheduler({ cfg, store, enqueue: (m) => router.handle(m) });
   const retention = new Retention({ cfg, store });
   router.start();

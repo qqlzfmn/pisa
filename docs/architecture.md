@@ -64,6 +64,7 @@ core 内部模块关系：
 | `github.ts` | 所有 `gh` 调用与回帖去重标记 | 测试可注入 `Runner` |
 | `github-watcher.ts` | 轮询 GitHub 评论与 open PR，把命中触发词的评论、未评审的 PR 版本转成事件 | 构造时注入 `enqueue` |
 | `pr-review.ts` | 评审线程键、事件键与提示词（纯函数） | `reviewThreadKey`、`reviewEventId`、`buildReviewPrompt` |
+| `prompts.ts` | 提示词分层：加载 `prompts/prompts.json`、合并 `prompts` 配置覆盖、校验版本与键、渲染段落模板、生成 diff | `loadPrompts()`、`PromptSet.render()`、`PromptSet.format()` |
 | `scheduler.ts` | cron 到点开单 | 构造时注入 `enqueue` |
 | `proactive.ts` | 群聊关键词与定时探针 | 构造时注入 `enqueue` |
 | `rewind.ts` | 撤销计划与执行（纯逻辑 + 探测接口注入） | `planRewind`、`applyRewind` |
@@ -197,7 +198,7 @@ interface WorkerAdapter {
 }
 ```
 
-`AdapterInput` 给 `task`、`workdir`、`extensionPath`、`progressFile`、`cfg`（`worker.*`）、`resumeSessionId`。registry 在 `src/adapters/index.ts`，目前只有 `omp`。
+`AdapterInput` 给 `task`、`workdir`、`extensionPath`、`progressFile`、`cfg`（`worker.*`）、`prompts`（提示词分层，缺省时适配器回退内置段落）、`resumeSessionId`。registry 在 `src/adapters/index.ts`，目前只有 `omp`。
 
 接入一个新 agent 需要满足的契约：
 

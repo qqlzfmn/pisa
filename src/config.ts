@@ -148,6 +148,16 @@ export const DEFAULT_RETENTION_DAYS = 30;
 /** `/pisa merge` 验证副本跑测试的默认超时 */
 export const DEFAULT_VERIFY_TIMEOUT_SEC = 600;
 
+/**
+ * 提示词覆盖：版本号标识这一层改动的批次，`/pisa prompts` 用它对照内置版本。
+ * blocks 只替换已有段落的正文；templates 只重排已有段落，不能新增键。
+ */
+export interface PromptOverrides {
+  version?: number;
+  blocks?: Record<string, string>;
+  templates?: Record<string, string[]>;
+}
+
 export interface Config {
   trigger: string;
   /** 私聊里不带触发词也当成任务 */
@@ -185,6 +195,8 @@ export interface Config {
   schedules?: ScheduleJob[];
   /** events 与 progress 的保留天数；≤ 0 关闭每日清理，默认 30 */
   retentionDays?: number;
+  /** 提示词覆盖层：内置段落随 prompts/ 发布，这里替换正文或模板顺序；未知键启动即拒绝 */
+  prompts?: PromptOverrides;
   proactive?: {
     keywords?: { enabled: boolean; words: string[]; cooldownSec?: number; chatId?: string; userId?: string; prompt?: string };
     probe?: {
@@ -360,7 +372,8 @@ export type CommandKind =
   | "verbose"
   | "gc"
   | "reconcile"
-  | "policy";
+  | "policy"
+  | "prompts";
 
 /** 帮助分组：派活（新任务与续跑）、查询（状态与用法）、维护（改撤合）、集成（不经 IM 的入口） */
 export type HelpGroup = "派活" | "查询" | "维护" | "集成";
@@ -387,6 +400,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   { command: "schedules", alias: "定时", description: "查看定时任务", group: "查询", menu: true },
   { command: "examples", alias: "示例", description: "查看可直接照抄的场景", group: "查询", menu: true },
   { command: "policy", alias: "策略", description: "查看来源准入策略与版本", group: "查询", menu: true },
+  { command: "prompts", alias: "提示词", description: "查看提示词版本、段落与覆盖 diff", args: "[键]", group: "查询", menu: true },
   { command: "verbose", alias: "进度", description: "过程消息开关（on/off）", args: "[on|off]", group: "查询", menu: true },
   { command: "gc", alias: "清理", description: "清理已结束任务的分支/工作副本/PR", args: "[天数] [--dry]", group: "维护", menu: true },
   { command: "reconcile", alias: "对账", description: "对比任务记录与分支/工作副本/PR", args: "[任务号] [--fix]", group: "维护", menu: true },
