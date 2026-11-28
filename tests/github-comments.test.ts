@@ -679,6 +679,34 @@ describe("GitHub 评论 → 任务", () => {
     expect(log).toContain("已存在同标记回帖，跳过");
   });
 
+  test("跳过的回帖也记账本，撤销预览列出这条已发评论", async () => {
+    // 模拟「上次已发出、记账前崩溃」：线程里已有本任务的隐藏标记
+    const ghRunner: Runner = (args) => {
+      if (args[1] === "api") return threadBodies([`上一轮回帖\n\n${replyMarker(store.recentTasks()[0]!.id, "pr")}`]);
+      return reply(0);
+    };
+    const router = new Router({ cfg, store, worker: okWorker, deliverer: new GitDeliverer(cfg), channel, ghRunner });
+    await router.handle({
+      eventId: "github:comment:15",
+      channel: "github",
+      chatId: "c1",
+      userId: "u1",
+      text: "/pisa 修一下登录",
+      replyPr: 12,
+    });
+    await router.drainOnce();
+
+    const task = store.recentTasks()[0]!;
+    expect(task.status).toBe("succeeded");
+    // 动作已存在也是事实：账本必须记下这条评论
+    expect(store.effectsOf(task.id).map((e) => [e.kind, e.target])).toContainEqual(["comment", "o/r#12"]);
+
+    const preview = router.rewindPreview(task.id);
+    expect(preview.ok).toBe(true);
+    if (!preview.ok) return;
+    expect(preview.plan.irreversible.join("\n")).toContain("o/r#12");
+  });
+
   test("任务成功后向来源 Issue 回帖", async () => {
     const { runner: ghRunner, calls } = scripted(reply(0));
     const router = new Router({
