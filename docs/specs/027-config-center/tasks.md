@@ -1,0 +1,21 @@
+# 027 管理页面配置中心任务
+
+- [x] T001 `src/config-edit.ts` 重写：全量可编辑投影（trigger/whitelist/repos/worker/delivery/channels/web/webhook/github/scheduler/schedules/proactive/retentionDays）与 `activeRepo` (FR-001/002)
+  - 验证：缺文件投影回落默认值；`repos[].enabled` 来自 `whitelist.repos`，`gitRepo` 来自路径探测
+- [x] T002 按段校验：未知键、类型、范围、别名唯一、git 仓库路径、白名单引用、scheduler 身份；部分段可省略以兼容旧补丁 (FR-004)
+  - 验证：`tests/config-edit.test.ts` 覆盖非法别名、重复、非 git 路径、端口/并发/超时/保留天数越界、未知键、空关键词、探针缺字段
+- [x] T003 保存：同目录临时文件 + rename，原文件复制为 `.bak`，失败清理临时文件且不动原文件；坏 JSON 拒绝读写 (FR-005/FR-010)
+  - 验证：备份内容等于保存前文件；`<path>.tmp` 被目录占住时抛错且原文件不变
+- [x] T004 `src/config.ts`：`activeRepos()`；`repoByAlias()` 无别名时取第一个启用仓库；`src/router.ts` 两处改用 (FR-002)
+  - 验证：既有路由/合并/恢复测试通过
+- [x] T005 `src/web.ts`：`/api/config` 与 `/settings` 共用 `configResponse`；保存返回 `backup`/`changed`/`restart`；新增 `/api/restart` 与 `/restart` (FR-003/006/008)
+  - 验证：`tests/web.test.ts` 覆盖校验失败、全段保存+备份、重启 409/200
+- [x] T006 `src/index.ts` 注入 `supervised` 与 `restartPisa`（shutdown）；`src/audit.ts` 增加 `restart` 动作 (FR-006)
+  - 验证：看护模式测试用 fake timers 确认回调被调用；审计留痕
+- [x] T007 `src/web-ui-config.ts` + `src/web-ui.ts`：配置中心表单、当前迭代仓库、保存错误逐条显示、重启按钮与命令 (FR-009)
+  - 验证：页面测试检查关键文案、脚本可 `new Function` 解析、脚本引用的 id 都存在于 HTML
+- [x] T008 `tests/config-edit.test.ts`、`tests/web.test.ts` 更新与新增；`tests/mgmt.test.ts` 旧补丁路径保持通过 (FR-004/005/009)
+  - 验证：`bun test` 全绿
+- [x] T009 文档：`docs/specs/027-config-center/`、`docs/operations.md`、`docs/architecture.md`、`CHANGELOG.md`
+  - 验证：`tests/docs-links.test.ts`、`tests/architecture-doc.test.ts` 通过
+- [x] T010 `bunx tsc --noEmit` 无错误

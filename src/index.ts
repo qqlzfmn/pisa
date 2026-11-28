@@ -68,6 +68,8 @@ async function main(): Promise<void> {
   }
   let router: Router;
   let webServer: WebServer | null = null;
+  // 重启入口要等所有部件装配完才有 shutdown：先放转发器，装配好后填入
+  let restartPisa: (() => void) | null = null;
   if (web.enabled) {
     // 控制台的写操作共用 Router，回执由总线收集；其它 chatId 的回执转发给真实通道
     const bus = new ReplyBus(web.chatId, channel);
@@ -81,7 +83,19 @@ async function main(): Promise<void> {
     if (!cfg.whitelist.users.includes(web.userId)) {
       console.warn(`[pisa] web.userId=${web.userId} 不在 whitelist.users，页面派活会被拒绝`);
     }
-    webServer = startWebServer({ cfg, store, router, bus, configPath, audit: new AuditLog(cfg.stateDir) }, web);
+    webServer = startWebServer(
+      {
+        cfg,
+        store,
+        router,
+        bus,
+        configPath,
+        audit: new AuditLog(cfg.stateDir),
+        supervised: process.env.PISA_SUPERVISED === "1",
+        restartPisa: () => restartPisa?.(),
+      },
+      web,
+    );
   } else {
     router = new Router({
       cfg,
@@ -180,6 +194,7 @@ async function main(): Promise<void> {
     store.close();
     process.exit(75);
   };
+  restartPisa = shutdown;
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -113,13 +113,39 @@ interface MetricsResponse {
   buckets: Array<{ start: number; finished: number; successRate: number | null; p50Ms: number | null; queueDepth: number; running: number }>;
 }
 
+interface RestartInfo {
+  supervised: boolean;
+  endpoint: string;
+  command: string;
+}
+
 interface ConfigResponse {
   ok: boolean;
   path: string;
-  repos: Array<{ alias: string; path: string; baseBranch?: string }>;
-  worker: { adapter: string; command: string; concurrency: number; timeoutSec: number; extraArgs: string[] };
+  trigger: string;
+  whitelist: { users: string[]; repos: string[] };
+  repos: Array<{ alias: string; path: string; baseBranch?: string; enabled: boolean; gitRepo: boolean }>;
+  worker: {
+    adapter: string;
+    command: string;
+    concurrency: number;
+    timeoutSec: number;
+    verifyTimeoutSec: number;
+    envAllow: string[];
+    extraArgs: string[];
+  };
+  delivery: { push: boolean; pr: boolean; commitName: string; commitEmail: string };
+  channels: { cli: boolean; telegram: { enabled: boolean; tokenEnv: string; proxy: string } };
+  web: { enabled: boolean; port: number; tokenEnv: string; userId: string; chatId: string };
+  webhook: { enabled: boolean; port: number; tokenEnv: string; chatId: string; userId: string };
+  github: { enabled: boolean; intervalSec: number; tokenEnv: string; review: { enabled: boolean }; repos: unknown[] };
+  scheduler: { chatId: string; userId: string };
   schedules: Array<{ id: string; cron: string; prompt: string; repo?: string; enabled?: boolean }>;
+  proactive: { keywords: { enabled: boolean }; probe: { enabled: boolean } };
+  retentionDays: number;
+  activeRepo: { alias: string; path: string; baseBranch: string; gitRepo: boolean } | null;
   schedulerConfigured: boolean;
+  restart: RestartInfo;
 }
 
 interface AuditResponse {
@@ -586,27 +612,85 @@ describe("web 控制台", () => {
   });
 
   describe("配置", () => {
-    const patch = {
-      repos: [{ alias: "demo", path: "/srv/demo", baseBranch: "main" }],
-      worker: { adapter: "omp", command: "omp", concurrency: 3, timeoutSec: 900 },
-      schedules: [{ id: "nightly", cron: "0 3 * * *", prompt: "夜间回归", repo: "demo", enabled: true }],
-    };
+    function fullPatch() {
+      return {
+        trigger: "!do",
+        whitelist: { users: ["u1"], repos: ["demo"] },
+        repos: [{ alias: "demo", path: repo, baseBranch: "main", remote: "origin" }],
+        worker: {
+          adapter: "omp",
+          command: "omp",
+          concurrency: 3,
+          timeoutSec: 900,
+          verifyTimeoutSec: 300,
+          envAllow: ["PATH", "HOME"],
+        },
+        delivery: { push: true, pr: false, commitName: "pisa", commitEmail: "pisa@localhost" },
+        channels: { cli: true, telegram: { enabled: false, tokenEnv: "PISA_TELEGRAM_TOKEN", proxy: "" } },
+        web: { enabled: true, port: 8787, tokenEnv: "PISA_WEB_TOKEN", userId: "u1", chatId: "web" },
+        webhook: { enabled: false, port: 8799, tokenEnv: "PISA_WEBHOOK_TOKEN", chatId: "c1", userId: "u1" },
+        github: { enabled: false, intervalSec: 120, tokenEnv: "GH_TOKEN", review: { enabled: true }, repos: [] },
+        scheduler: { chatId: "c1", userId: "u1" },
+        schedules: [{ id: "nightly", cron: "0 3 * * *", prompt: "夜间回归", repo: "demo", enabled: true }],
+        proactive: {
+          keywords: { enabled: false, words: ["挂了"], cooldownSec: 600, chatId: "", userId: "", prompt: "" },
+          probe: { enabled: false, command: "", intervalSec: 300, cooldownSec: 1800, chatId: "", userId: "", repo: "", prompt: "" },
+        },
+        retentionDays: 14,
+      };
+    }
 
     test("没有配置文件时返回默认投影", async () => {
       const body = (await (await call("/api/config", { headers: auth })).json()) as ConfigResponse;
       expect(body.ok).toBe(true);
       expect(body.path).toBe(configFile);
+      expect(body.trigger).toBe("/pisa");
       expect(body.repos).toEqual([]);
+      expect(body.activeRepo).toBeNull();
       expect(body.schedules).toEqual([]);
       expect(body.worker.concurrency).toBe(2);
+      expect(body.worker.verifyTimeoutSec).toBe(600);
+      expect(body.delivery.commitName).toBe("pisa");
+      expect(body.channels.cli).toBe(true);
+      expect(body.web.port).toBe(8787);
+      expect(body.webhook.port).toBe(8799);
+      expect(body.github.intervalSec).toBe(120);
+      expect(body.retentionDays).toBe(30);
       expect(body.schedulerConfigured).toBe(false);
+      expect(body.restart.supervised).toBe(false);
+      expect(body.restart.endpoint).toBe("/api/restart");
+      expect(body.restart.command).toContain("x-pisa-token");
+    });
+
+    test("仓库投影标出启用状态与当前迭代仓库", async () => {
+      const other = makeRepo();
+      try {
+        writeFileSync(
+          configFile,
+          JSON.stringify({
+            repos: [
+              { alias: "demo", path: repo },
+              { alias: "other", path: other },
+            ],
+            whitelist: { users: ["u1"], repos: ["other"] },
+          }),
+        );
+        const body = (await (await call("/api/config", { headers: auth })).json()) as ConfigResponse;
+        expect(body.repos.map((r) => [r.alias, r.enabled, r.gitRepo])).toEqual([
+          ["demo", false, true],
+          ["other", true, true],
+        ]);
+        expect(body.activeRepo).toMatchObject({ alias: "other", path: other, baseBranch: "main" });
+      } finally {
+        rmSync(other, { recursive: true, force: true });
+      }
     });
 
     test("保存缺少 confirm 时 400 且不写文件", async () => {
       const res = await call("/api/config", {
         method: "POST",
         headers: { ...auth, "content-type": "application/json" },
-        body: JSON.stringify({ patch }),
+        body: JSON.stringify({ patch: fullPatch() }),
       });
       expect(res.status).toBe(400);
       expect(existsSync(configFile)).toBe(false);
@@ -615,55 +699,204 @@ describe("web 控制台", () => {
     test("校验失败 400，返回全部错误且不动文件", async () => {
       writeFileSync(configFile, JSON.stringify({ whitelist: { users: ["u1"], repos: ["demo"] } }));
       const before = readFileSync(configFile, "utf8");
+      const patch = fullPatch();
       const res = await post("/api/config", {
         confirm: true,
-        patch: { ...patch, worker: { ...patch.worker, concurrency: 0 }, schedules: [{ id: "x", cron: "bad", prompt: "" }] },
+        patch: {
+          ...patch,
+          repos: [{ alias: "demo", path: stateDir }],
+          whitelist: { users: ["u1"], repos: ["demo"] },
+          worker: { ...patch.worker, concurrency: 0 },
+          schedules: [{ id: "x", cron: "bad", prompt: "" }],
+        },
       });
       const body = (await res.json()) as { ok: boolean; errors: string[] };
       expect(res.status).toBe(400);
       expect(body.ok).toBe(false);
-      expect(body.errors.join("\n")).toContain("worker.concurrency");
-      expect(body.errors.join("\n")).toContain("schedules[0].cron");
+      const text = body.errors.join("\n");
+      expect(text).toContain("repos[0].path 不是 git 仓库");
+      expect(text).toContain("worker.concurrency");
+      expect(text).toContain("schedules[0].cron");
       expect(readFileSync(configFile, "utf8")).toBe(before);
+      expect(existsSync(`${configFile}.bak`)).toBe(false);
 
       const audit = (await (await call("/api/audit", { headers: auth })).json()) as AuditResponse;
       expect(audit.entries.at(-1)).toMatchObject({ action: "config.save", ok: false });
     });
 
-    test("保存后落盘、提示重启并按新值回读", async () => {
+    test("保存全部配置段、备份上一版并按新值回读", async () => {
       writeFileSync(
         configFile,
-        JSON.stringify({ worker: { extraArgs: ["--yolo"], envAllow: ["PATH"] }, whitelist: { users: ["u1"], repos: ["demo"] } }),
+        JSON.stringify({
+          worker: { extraArgs: ["--yolo"], envAllow: ["PATH"] },
+          whitelist: { users: ["u1"], repos: ["demo"] },
+          stateDir: "/var/pisa",
+        }),
       );
-      const res = await post("/api/config", { confirm: true, patch });
-      const body = (await res.json()) as { ok: boolean; saved: boolean; restartRequired: boolean; message: string; path: string };
+      const before = readFileSync(configFile, "utf8");
+      const res = await post("/api/config", { confirm: true, patch: fullPatch() });
+      const body = (await res.json()) as {
+        ok: boolean;
+        saved: boolean;
+        restartRequired: boolean;
+        message: string;
+        path: string;
+        backup: string;
+        changed: string[];
+        restart: RestartInfo;
+      };
       expect(res.status).toBe(200);
-      expect(body).toMatchObject({ ok: true, saved: true, restartRequired: true, path: configFile });
+      expect(body).toMatchObject({
+        ok: true,
+        saved: true,
+        restartRequired: true,
+        path: configFile,
+        backup: `${configFile}.bak`,
+      });
       expect(body.message).toContain("重启 pisa 后生效");
+      expect(body.changed).toContain("repos");
+      expect(body.changed).toContain("proactive");
+      expect(readFileSync(`${configFile}.bak`, "utf8")).toBe(before);
 
       const saved = JSON.parse(readFileSync(configFile, "utf8")) as {
-        worker?: unknown;
-        whitelist?: { repos: string[] };
+        trigger: string;
+        worker: Record<string, unknown>;
+        whitelist: { repos: string[] };
+        delivery: unknown;
+        channels: unknown;
+        web: unknown;
+        webhook: unknown;
+        github: unknown;
+        scheduler: unknown;
+        proactive: unknown;
+        retentionDays: number;
+        stateDir: string;
       };
-      expect(saved.worker).toEqual({
+      expect(saved.trigger).toBe("!do");
+      expect(saved.worker).toMatchObject({
         adapter: "omp",
         command: "omp",
         concurrency: 3,
         timeoutSec: 900,
+        verifyTimeoutSec: 300,
+        envAllow: ["PATH", "HOME"],
         extraArgs: ["--yolo"],
-        envAllow: ["PATH"],
       });
-      expect(saved.whitelist?.repos).toEqual(["demo"]);
+      expect(saved.whitelist.repos).toEqual(["demo"]);
+      expect(saved.delivery).toEqual({ push: true, pr: false, commitName: "pisa", commitEmail: "pisa@localhost" });
+      expect(saved.scheduler).toEqual({ chatId: "c1", userId: "u1" });
+      expect(saved.retentionDays).toBe(14);
+      expect(saved.stateDir).toBe("/var/pisa");
 
       const view = (await (await call("/api/config", { headers: auth })).json()) as ConfigResponse;
-      expect(view.repos).toEqual(patch.repos);
-      expect(view.schedules).toEqual(patch.schedules);
+      expect(view.repos[0]).toMatchObject({ alias: "demo", path: repo, enabled: true, gitRepo: true });
+      expect(view.activeRepo).toMatchObject({ alias: "demo", path: repo });
+      expect(view.schedules).toEqual(fullPatch().schedules);
       expect(view.worker.concurrency).toBe(3);
+      expect(view.trigger).toBe("!do");
+      expect(view.retentionDays).toBe(14);
+      expect(view.schedulerConfigured).toBe(true);
 
       const audit = (await (await call("/api/audit", { headers: auth })).json()) as AuditResponse;
       expect(audit.entries.at(-1)).toMatchObject({ action: "config.save", ok: true, target: configFile });
     });
+
+    test("仓库停用后不再出现在派活仓库列表", async () => {
+      writeFileSync(
+        configFile,
+        JSON.stringify({
+          whitelist: { users: ["u1"], repos: ["demo"] },
+          repos: [{ alias: "demo", path: repo }],
+        }),
+      );
+      const body = (await (await call("/api/tasks", { headers: auth })).json()) as BoardResponse;
+      expect(body.repos).toEqual(["demo"]);
+
+      const patch = fullPatch();
+      patch.whitelist = { users: ["u1"], repos: [] };
+      const res = await post("/api/config", { confirm: true, patch });
+      expect(res.status).toBe(400);
+      const problem = (await res.json()) as { errors: string[] };
+      expect(problem.errors.join("\n")).toContain("至少要启用一个仓库");
+    });
   });
+
+  describe("重启入口", () => {
+    test("未在看护模式下拒绝重启并留痕", async () => {
+      const res = await post("/api/restart", { confirm: true });
+      expect(res.status).toBe(409);
+      const body = (await res.json()) as { ok: boolean; error: string; restart: RestartInfo };
+      expect(body.ok).toBe(false);
+      expect(body.error).toContain("PISA_SUPERVISED");
+      expect(body.restart.supervised).toBe(false);
+
+      const audit = (await (await call("/api/audit", { headers: auth })).json()) as AuditResponse;
+      expect(audit.entries.at(-1)).toMatchObject({ action: "restart", ok: false });
+    });
+
+    test("缺少 confirm 时 400", async () => {
+      expect((await post("/api/restart", {})).status).toBe(400);
+    });
+
+    test("看护模式下调用重启回调", async () => {
+      vi.useFakeTimers();
+      try {
+        let called = false;
+        const app2 = createWebApp({
+          cfg,
+          store,
+          router,
+          bus,
+          token: TOKEN,
+          configPath: configFile,
+          supervised: true,
+          restartPisa: () => {
+            called = true;
+          },
+        });
+        const res = await app2(
+          new Request("http://127.0.0.1:8787/api/restart", {
+            method: "POST",
+            headers: { ...auth, "content-type": "application/json" },
+            body: JSON.stringify({ confirm: true }),
+          }),
+        );
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { ok: boolean; restarting: boolean; restart: RestartInfo };
+        expect(body).toMatchObject({ ok: true, restarting: true });
+        expect(body.restart.supervised).toBe(true);
+        expect(called).toBe(false);
+        vi.advanceTimersByTime(150);
+        expect(called).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe("页面", () => {
+    test("配置中心与重启入口在页面上，脚本可解析，且不回显 token", async () => {
+      const res = await call("/ui", { headers: auth });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("text/html");
+      const html = await res.text();
+      for (const marker of ["配置中心", "当前迭代仓库", "重启 pisa", "envAllow", "GitHub", "主动发现"]) {
+        expect(html).toContain(marker);
+      }
+      expect(html).not.toContain(TOKEN);
+      const script = html.slice(html.indexOf("<script>") + 8, html.lastIndexOf("</script>"));
+      expect(script).toContain("loadConfigForm()");
+      expect(() => new Function(script)).not.toThrow();
+      // 脚本引用的每个 id 都必须在页面里存在：漏一个就是运行时 null
+      const ids = new Set([...html.matchAll(/id="([\w-]+)"/g)].map((match) => match[1] as string));
+      const used = new Set(
+        [...script.matchAll(/(?:getElementById|field)\('([\w-]+)'\)/g)].map((match) => match[1] as string),
+      );
+      expect(used.size).toBeGreaterThan(20);
+      expect([...used].filter((id) => !ids.has(id))).toEqual([]);
+    });
+  });
+
 
   describe("撤销", () => {
     test("没有副作用时预览为空并可直接标记撤销", async () => {

@@ -257,7 +257,12 @@ PISA_WEB_TOKEN=<自定义 token> bun run web
 - 支持派活、取消、合并、撤销与复制任务号；每个写操作都在浏览器里二次确认
 - 撤销先拉预览（合并状态、待执行动作、不可撤销项、保留项），确认后才执行；预览与执行复用 IM 的同一套计划逻辑
 - 趋势三段：成功率、耗时 P50/P95、队列深度与运行数，按小时分桶（默认 24 小时，`?hours=` 可调 1–168）
-- 配置编辑：仓库、Worker（adapter/command/并发/超时）与定时任务列表；保存前校验别名与 id、并发 1–64、超时 1–86400、cron 与仓库引用，失败时逐条列出原因且不写文件。保存只改文件，**重启 pisa 后生效**；`worker.extraArgs`、`envAllow` 等未开放编辑的键原样保留
+- 配置中心：页面直接编辑 `trigger`、`whitelist`、`repos`（新增/删除/启用/别名/路径/主干/remote）、`worker`（adapter/command/并发/任务与验证超时/envAllow）、`delivery`、`channels`、`web`、`webhook`、`github`、`scheduler`、`schedules`、`proactive`、`retentionDays`；`triggers`、`policy`、`stateDir`、`worker.capabilities`、`worker.extraArgs`、`worker.idleTimeoutSec` 继续在文件里维护，保存时原样保留
+- 仓库的「启用」就是 `whitelist.repos` 成员关系：只有启用的仓库能接新任务，页面单独显示当前迭代仓库（第一个启用仓库）
+- 保存前校验：未知键、别名格式与唯一、路径存在且是 git 仓库、`whitelist.repos` 必须引用已配置仓库、端口 1–65535、并发 1–64、超时 1–86400、保留天数 0–3650、有定时任务必须有 `scheduler.chatId/userId`；失败逐条列出原因且不写文件
+- 保存先写同目录临时文件再 rename，原文件复制为 `pisa.config.json.bak`；任何一步失败都不覆盖原文件。保存后返回 `restartRequired`、`backup` 与重启命令
+- 重启：页面「重启 pisa」或 `POST /api/restart`（要求 `confirm: true`）。只有 `PISA_SUPERVISED=1`（launchd plist 注入）时进程退出 75 交给看护拉起；否则 409 并给出手动命令
+- token/secret：配置文件里只存环境变量名，页面也只显示名字，不读取也不回显值
 - 审计：每次写操作追加一行 JSON 到 `<stateDir>/audit.log`（时间、操作者、动作、对象、结果、详情），页面可查最近记录，文件超 1 MiB 轮转为 `audit.log.1`
 - 没配 `${web.tokenEnv}` 时启动生成一次性 token，只打印到日志，不落盘
 - 写操作走同一个 `Router`：白名单、状态机、合并前的验证与快进逻辑与 IM 完全一致
@@ -279,7 +284,8 @@ curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/settings
 - `ticket` 就是 pisa 的任务；`/state` 与 `pisa status --json` 同一份投影，额外给出 `executor.paused`
 - `retry` 只对 `paused` 任务生效；`stop` 对 queued/paused 直接取消、running 登记取消请求；终态返回 409
 - `executor/pause` 只停止领取新任务，执行中的任务照常收尾；状态落库，重启后仍生效
-- `/settings` 保存要求 `confirm: true`，成功返回 `restartRequired: true`
+- `/settings`（等价 `/api/config`）返回配置中心同一份投影；保存要求 `confirm: true`，补丁可按段提交（省略的段保持原值），成功返回 `restartRequired`、`backup` 与重启命令
+- `POST /restart`（等价 `/api/restart`）要求 `confirm: true`；看护模式（`PISA_SUPERVISED=1`）下退出 75 由看护拉起，否则 409
 - 所有管理路由只监听 `127.0.0.1`；缺失或错误 token 返回 401
 
 ### 健康采集

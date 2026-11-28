@@ -1,8 +1,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import type { Server } from "bun";
-import { DEFAULT_WEB, resolveConfigPath, type Config, type WebConfig } from "./config";
+import { DEFAULT_WEB, activeRepos, resolveConfigPath, type Config, type WebConfig } from "./config";
 import type { Store } from "./store";
 import type { ChannelAdapter, DeliveryReceipt, IncomingMessage, Task, TaskStatus } from "./types";
 import type { ExecutorState } from "./executor";
@@ -11,7 +11,7 @@ import { queueReason, slotState } from "./slots";
 import { computeWindowMetrics, metricHistory, windowMetrics, METRICS_WINDOW_MS } from "./metrics";
 import { readTail, redact, tailLines } from "./log";
 import { AuditLog, type AuditEntry } from "./audit";
-import { editableConfig, saveConfigPatch, validateConfigPatch } from "./config-edit";
+import { backupPath, editableConfig, saveConfigPatch, validateConfigPatch } from "./config-edit";
 import { formatRewindPlan, formatRewindResult, type RewindExecution, type RewindPlan, type RewindPreviewResult } from "./rewind";
 import { WEB_UI } from "./web-ui";
 import { HttpError, readJson, safeEqual } from "./http";
@@ -74,6 +74,10 @@ export interface WebDeps {
   configPath?: string;
   /** 审计日志；缺省写到 cfg.stateDir/audit.log */
   audit?: AuditLog;
+  /** 是否由看护进程拉起（PISA_SUPERVISED=1）；重启入口只在这种情况下退出 75 */
+  supervised?: boolean;
+  /** 优雅退出（index.ts 的 shutdown，退出码 75 交给看护）；缺省时重启入口返回 409 */
+  restartPisa?: () => void;
 }
 
 /** Web 依赖 Router 的三个能力；Router 结构化满足它 */
@@ -189,6 +193,40 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
   function record(action: AuditEntry["action"], target: string, ok: boolean, detail?: string): void {
     audit.append({ actor: web.userId, action, target, ok, detail: detail ?? null });
   }
+
+  /** 重启入口的说明：只有看护模式下能自重启，命令给出可脚本化的等价调用 */
+  function restartInfo() {
+    const supervised = deps.supervised ?? process.env.PISA_SUPERVISED === "1";
+    return {
+      supervised,
+      endpoint: "/api/restart",
+      command: `curl -s -X POST -H "x-pisa-token: $${web.tokenEnv}" -d '{"confirm":true}' http://127.0.0.1:${web.port}/api/restart`,
+    };
+  }
+
+  /** 重启：退出码 75 交给看护；不在看护模式下拒绝，避免把服务停死 */
+  async function restartResponse(req: Request, headers: Record<string, string>): Promise<Response> {
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST", ...headers });
+    const body = await readJson(req);
+    if (body.confirm !== true) throw new HttpError(400, "重启需要二次确认（confirm: true）");
+    const restart = restartInfo();
+    if (!restart.supervised || !deps.restartPisa) {
+      record("restart", "pisa", false, "未在看护模式下运行");
+      return json(
+        { ok: false, error: "当前进程不在看护模式下运行（PISA_SUPERVISED=1），请手动重启", restart },
+        409,
+        headers,
+      );
+    }
+    record("restart", "pisa", true, "退出 75，等待看护拉起");
+    // 先把响应发出去，再走段优雅退出
+    setTimeout(() => deps.restartPisa?.(), 100);
+    return json(
+      { ok: true, restarting: true, message: "正在重启：进程退出 75，看护会拉起新进程（约 1–30 秒）", restart },
+      200,
+      headers,
+    );
+  }
   // 写操作串行：回执总线按 chatId 收集，并发派活会互相偷走回复；合并也需要独占仓库
   let lock: Promise<unknown> = Promise.resolve();
   const serialize = <T,>(fn: () => Promise<T>): Promise<T> => {
@@ -231,7 +269,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
         slots,
         counts: snapshot.counts,
         total: snapshot.total,
-        repos: cfg.repos.map((r) => r.alias),
+        repos: activeRepos(cfg).map((r) => r.alias),
         repo: repo ?? null,
         running: snapshot.running.map((t) => boardTask(t, at)),
         queued: snapshot.queued.map((t) => ({
@@ -347,21 +385,19 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     );
   }
 
-  /** 配置读写：Web 控制台与管理 API 共用，保存后需要重启 */
-  async function configResponse(
-    req: Request,
-    headers: Record<string, string>,
-    requireConfirm: boolean,
-  ): Promise<Response> {
-    if (req.method === "GET") return json({ ok: true, ...editableConfig(configFile) }, 200, headers);
+  /** 配置读写：Web 控制台与管理 API 共用；保存后需要重启 */
+  async function configResponse(req: Request, headers: Record<string, string>): Promise<Response> {
+    if (req.method === "GET") return json({ ok: true, ...editableConfig(configFile), restart: restartInfo() }, 200, headers);
     if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST", ...headers });
     const body = await readJson(req);
-    if (requireConfirm && body.confirm !== true) throw new HttpError(400, "保存配置需要二次确认（confirm: true）");
-    const checked = validateConfigPatch(body.patch);
+    if (body.confirm !== true) throw new HttpError(400, "保存配置需要二次确认（confirm: true）");
+    const checked = validateConfigPatch(body.patch, { baseDir: dirname(configFile) });
     if (!checked.ok) {
       record("config.save", configFile, false, checked.errors.join("；").slice(0, 400));
       return json({ ok: false, error: checked.errors[0], errors: checked.errors }, 400, headers);
     }
+    const changed = Object.keys(checked.patch);
+    if (changed.length === 0) return json({ ok: false, error: "补丁里没有可保存的配置段" }, 400, headers);
     try {
       saveConfigPatch(configFile, checked.patch);
     } catch (err) {
@@ -369,20 +405,17 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       record("config.save", configFile, false, reason);
       throw new HttpError(500, `写入配置失败：${reason}`);
     }
-    const { patch } = checked;
-    record(
-      "config.save",
-      configFile,
-      true,
-      `repos=${patch.repos.length} concurrency=${patch.worker.concurrency} timeoutSec=${patch.worker.timeoutSec} schedules=${patch.schedules.length}`,
-    );
+    record("config.save", configFile, true, `sections=${changed.join(",")}`);
     return json(
       {
         ok: true,
         saved: true,
         path: configFile,
+        backup: backupPath(configFile),
+        changed,
         restartRequired: true,
-        message: `已保存 ${configFile}，重启 pisa 后生效`,
+        message: `已保存 ${configFile}（上一版备份 ${backupPath(configFile)}），重启 pisa 后生效`,
+        restart: restartInfo(),
       },
       200,
       headers,
@@ -453,8 +486,11 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       record(paused ? "executor.pause" : "executor.resume", "executor", true, paused ? "暂停调度" : "恢复调度");
       return json({ ok: true, executor: state }, 200, setCookie);
     }
-    if (url.pathname === "/settings") {
-      return configResponse(req, setCookie, true);
+    if (url.pathname === "/settings" || url.pathname === "/api/config") {
+      return configResponse(req, setCookie);
+    }
+    if (url.pathname === "/restart" || url.pathname === "/api/restart") {
+      return restartResponse(req, setCookie);
     }
 
     const ticketMatch = TICKET_ROUTE.exec(url.pathname);
@@ -496,45 +532,6 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       return json({ ok: true, hours, ...metricHistory(tasks, at, hours) }, 200, setCookie);
     }
 
-    if (url.pathname === "/api/config") {
-      if (req.method === "GET") return json({ ok: true, ...editableConfig(configFile) }, 200, setCookie);
-      if (req.method === "POST") {
-        const body = await readJson(req);
-        if (body.confirm !== true) throw new HttpError(400, "保存配置需要二次确认（confirm: true）");
-        const checked = validateConfigPatch(body.patch);
-        if (!checked.ok) {
-          record("config.save", configFile, false, checked.errors.join("；").slice(0, 400));
-          return json({ ok: false, error: checked.errors[0], errors: checked.errors }, 400, setCookie);
-        }
-        try {
-          saveConfigPatch(configFile, checked.patch);
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : String(err);
-          record("config.save", configFile, false, reason);
-          throw new HttpError(500, `写入配置失败：${reason}`);
-        }
-        const { patch } = checked;
-        record(
-          "config.save",
-          configFile,
-          true,
-          `repos=${patch.repos.length} concurrency=${patch.worker.concurrency} timeoutSec=${patch.worker.timeoutSec} schedules=${patch.schedules.length}`,
-        );
-        return json(
-          {
-            ok: true,
-            saved: true,
-            path: configFile,
-            restartRequired: true,
-            message: `已保存 ${configFile}，重启 pisa 后生效`,
-          },
-          200,
-          setCookie,
-        );
-      }
-      return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST" });
-    }
-
     if (url.pathname === "/api/audit") {
       if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
       const rawLimit = Number(url.searchParams.get("limit") ?? 50);
@@ -554,7 +551,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
             daemon,
             slots,
             counts: store.countByStatus(),
-            repos: cfg.repos.map((r) => r.alias),
+            repos: activeRepos(cfg).map((r) => r.alias),
             repo: repo ?? null,
             running: store.listTasks({ repo, status: "running", limit: 50 }).map((t) => boardTask(t, at)),
             queued: store.listTasks({ repo, status: "queued", limit: 50 }).map((t) => ({

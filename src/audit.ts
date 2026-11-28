@@ -10,6 +10,7 @@ export type AuditAction =
   | "merge"
   | "rewind"
   | "config.save"
+  | "restart"
   | "executor.pause"
   | "executor.resume";
 

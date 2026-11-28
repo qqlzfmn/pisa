@@ -345,8 +345,18 @@ export function resolveConfigPath(explicit?: string, start = process.cwd()): str
   return explicit ?? process.env.PISA_CONFIG ?? findConfig(start);
 }
 
+/**
+ * 允许接单的仓库：`repos` 与 `whitelist.repos` 的交集，保持 repos 的顺序。
+ * 白名单是唯一开关：不在里面的仓库不派新任务，但历史任务仍能按别名找到路径。
+ */
+export function activeRepos(cfg: Config): RepoConfig[] {
+  const allowed = new Set(cfg.whitelist.repos);
+  return cfg.repos.filter((r) => allowed.has(r.alias));
+}
+
+/** 不带别名时的默认仓库：第一个启用仓库；全部未启用时回落到 repos[0]，让「不在白名单」的提示保持原样 */
 export function repoByAlias(cfg: Config, alias?: string): RepoConfig | undefined {
-  if (!alias) return cfg.repos[0];
+  if (!alias) return activeRepos(cfg)[0] ?? cfg.repos[0];
   return cfg.repos.find((r) => r.alias === alias);
 }
 

@@ -591,7 +591,7 @@ export class Router {
       }
     }
 
-    const repo = repoByAlias(cfg, msg.repo ?? cfg.repos[0]?.alias);
+    const repo = repoByAlias(cfg, msg.repo);
 
     const denied = this.checkAccess(msg, repo);
     if (denied) {
@@ -762,7 +762,7 @@ export class Router {
       // can still handle it later.  This also keeps startup GC from blocking
       // the event loop on hundreds of dead remote-branch deletes.
       if (t.status === "succeeded" && t.prUrl) continue;
-      const repo = repoByAlias(cfg, t.repo) ?? cfg.repos[0];
+      const repo = repoByAlias(cfg, t.repo);
       if (!repo) continue;
       const dir = resolve(cfg.stateDir, "worktrees", t.id);
       if (existsSync(dir)) {
