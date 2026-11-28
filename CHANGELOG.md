@@ -16,7 +16,7 @@
 - Web 控制台 Phase 2：页面新增趋势图（成功率、耗时 P50/P95、队列深度与运行数，按小时分桶，`GET /api/metrics?hours=`）、配置编辑（`GET/POST /api/config`，保存前校验别名与 id、并发 1–64、超时 1–86400、cron 与仓库引用，原子写回并提示重启生效，未开放的 `worker.extraArgs`/`envAllow` 原样保留）、撤销预览与执行（`GET/POST /api/tasks/:id/rewind`，复用 `Router.rewindPreview/rewindExecute`）与审计视图（`GET /api/audit`，写操作追加到 `<stateDir>/audit.log`，超 1 MiB 轮转）；派活、取消也要求 `confirm: true`（`src/config-edit.ts`、`src/audit.ts`、`tests/config-edit.test.ts`）
 - PR 自动评审：`github.review.enabled` 打开后，`GithubWatcher` 每轮列出 open PR，对未评审的 head SHA 拉取 diff 并投递只读评审任务（不建分支/worktree、不交付）；结论以评论回帖到 PR，同一 PR 同一 head SHA 只评审一次，新提交重新评审（`src/pr-review.ts`、`tests/github-review.test.ts`）
 - 通用触发适配层：`src/triggers/` 下定义 `TriggerAdapter`（验证、归一化、去重键）与 `dispatch`，新增 GitHub Actions（`X-Hub-Signature-256`）、飞书（`X-Lark-Signature` + 时间窗口）、企业微信（`msg_signature` + AES-256-CBC）三个 HTTP 入口与 `fs.watch` 文件监听，四个入口分别按仓库、群/发送者、发送者、路径白名单过滤；`triggers` 配置项控制启用、端口与密钥环境变量，密钥缺失时入口回 503 而不是退化免签
-- 健康与任务指标：`GET /health` 返回 `ok`、`uptimeSec`、队列深度、running 数与最近 24h 成功率/耗时分位/每仓库任务数；`ok` 取守护进程心跳，心跳停止时返回 503。看板与 `pisa status --json` 附带同一口径的 24h 汇总（`src/metrics.ts`）
+- 健康与任务指标：健康检查分两层——不鉴权的 `GET /health` 只回 `ok` 与 `uptimeSec`，需 token 的 `GET /api/health` 返回队列深度、running 数与最近 24h 成功率/耗时分位/每仓库任务数；`ok` 取守护进程心跳，心跳停止时返回 503。看板与 `pisa status --json` 附带同一口径的 24h 汇总（`src/metrics.ts`）
 - `triggers` 表：任务创建改为按触发身份（`source` + 线程 + 消息 + 版本 + 载荷指纹）落库，触发器与任务同一事务；旧库在 `Store` 构造时按任务自身信息补齐，重放旧事件不会重复建单
 - 编辑与线程归属：同一消息的新版本按 `version` 留痕，任务仍在排队就更新需求正文；同线程不带命令的后续消息并进未结束任务的上下文
 - 入口身份字段：`IncomingMessage` 新增 `threadKey` / `messageKey` / `version` / `actor`；Telegram 处理 `edited_message` 与论坛话题线程，GitHub 评论用 `updated_at` 作版本、评论作者作 actor，webhook 接受 `threadKey` / `version`

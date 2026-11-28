@@ -71,7 +71,7 @@ export interface WebDeps {
   /** 已解析的访问 token */
   token: string;
   now?: () => number;
-  /** 进程启动时间（毫秒）；缺省取创建 Web 应用的时刻，作为 /health 的 uptime 起点 */
+  /** 进程启动时间（毫秒）；缺省取创建 Web 应用的时刻，作为 /health 与 /api/health 的 uptime 起点 */
   startedAt?: number;
   /** 配置文件路径；缺省按 resolveConfigPath() 解析，与进程启动时加载的是同一份 */
   configPath?: string;
@@ -709,8 +709,19 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
   }
 
   /**
-   * 健康快照：只给本机监控用，不上鉴权（不含任务正文），
-   * 但要求服务只监听 127.0.0.1；ok 取守护进程心跳，心跳停了即使 HTTP 还能应答也算不健康。
+   * 存活探针：不鉴权，只回 ok 与 uptimeSec。
+   * ok 取守护进程心跳，心跳停了即使 HTTP 还能应答也算不健康。
+   */
+  function livenessResponse(): Response {
+    const at = now();
+    const alive = daemonState(store, at).alive;
+    const uptimeSec = Math.max(0, Math.floor((at - startedAt) / 1000));
+    return json({ ok: alive, uptimeSec }, alive ? 200 : 503);
+  }
+
+  /**
+   * 完整健康快照：队列、24h 指标、每仓库视图与心跳，只在 token 鉴权后由 /api/health 返回。
+   * 打开读面只给监控要用的最小字段，组织节奏与仓库清单不放在不鉴权的 /health 上。
    */
   function healthResponse(): Response {
     const at = now();
@@ -750,7 +761,7 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     const url = new URL(req.url);
     if (url.pathname === "/health") {
       if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
-      return healthResponse();
+      return livenessResponse();
     }
     const credential = requestToken(req, url);
     if (!credential || !safeEqual(credential.token, token)) {
@@ -761,6 +772,10 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
       : {};
 
     // ---- 管理 API：脚本与 agent 的稳定入口，与 Web 共用同一个 127.0.0.1 服务与 token ----
+    if (url.pathname === "/api/health") {
+      if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
+      return healthResponse();
+    }
     if (url.pathname === "/state") {
       if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
       return stateResponse(url.searchParams.get("repo") || undefined, setCookie);

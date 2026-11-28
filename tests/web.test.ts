@@ -66,6 +66,11 @@ interface BoardResponse {
   finished: Array<{ id: string; statusLabel: string; stage: string }>;
 }
 
+interface LivenessResponse {
+  ok: boolean;
+  uptimeSec: number;
+}
+
 interface HealthResponse {
   ok: boolean;
   uptimeSec: number;
@@ -372,7 +377,21 @@ describe("web 控制台", () => {
       store.db.query("UPDATE tasks SET started_at = ?, ended_at = ? WHERE id = ?").run(startedAt, endedAt, id);
     }
 
-    test("无需 token 即可读取健康快照", async () => {
+    test("无 token 只拿到存活信息", async () => {
+      const now = Date.now();
+      seedTask({ id: "t_queue", status: "queued" });
+      seedTask({ id: "t_run", status: "running", startedAt: now - 10_000 });
+      store.beat();
+
+      const res = await call("/health");
+      const body = (await res.json()) as LivenessResponse;
+      expect(res.status).toBe(200);
+      expect(Object.keys(body).sort()).toEqual(["ok", "uptimeSec"]);
+      expect(body.ok).toBe(true);
+      expect(body.uptimeSec).toBeGreaterThanOrEqual(0);
+    });
+
+    test("完整快照带 token 才可读取", async () => {
       const now = Date.now();
       seedTask({ id: "t_queue", status: "queued" });
       seedTask({ id: "t_run", status: "running", startedAt: now - 10_000 });
@@ -381,7 +400,7 @@ describe("web 控制台", () => {
       seedTask({ id: "t_other", status: "running", repo: "other", startedAt: now - 5_000 });
       store.beat();
 
-      const res = await call("/health");
+      const res = await call("/api/health", { headers: { "x-pisa-token": TOKEN } });
       const body = (await res.json()) as HealthResponse;
       expect(res.status).toBe(200);
       expect(body.ok).toBe(true);
@@ -403,9 +422,16 @@ describe("web 控制台", () => {
       ]);
     });
 
+    test("完整快照缺少 token 返回 401", async () => {
+      const res = await call("/api/health");
+      expect(res.status).toBe(401);
+      const body = (await res.json()) as LivenessResponse;
+      expect(body.ok).toBe(false);
+    });
+
     test("配置内没有任务的仓库也出现在视图里", async () => {
       store.beat();
-      const body = (await (await call("/health")).json()) as HealthResponse;
+      const body = (await (await call("/api/health", { headers: { "x-pisa-token": TOKEN } })).json()) as HealthResponse;
       expect(body.repos).toEqual([{ repo: "demo", running: 0, queued: 0, finished24h: 0 }]);
       expect(body.last24h.finished).toBe(0);
       expect(body.last24h.successRate).toBeNull();
@@ -413,16 +439,30 @@ describe("web 控制台", () => {
     });
 
     test("心跳过期时 ok 为 false 且返回 503", async () => {
-      const body = (await (await call("/health")).json()) as HealthResponse;
+      const live = await call("/health");
+      expect(live.status).toBe(503);
+      const liveness = (await live.json()) as LivenessResponse;
+      expect(liveness.ok).toBe(false);
+
+      const full = await call("/api/health", { headers: { "x-pisa-token": TOKEN } });
+      const body = (await full.json()) as HealthResponse;
+      expect(full.status).toBe(503);
       expect(body.ok).toBe(false);
       expect(body.daemon.ageMs).toBeNull();
-      expect((await call("/health")).status).toBe(503);
     });
 
     test("只接受 GET", async () => {
       const res = await call("/health", { method: "POST", body: "{}" });
       expect(res.status).toBe(405);
       expect(res.headers.get("allow")).toBe("GET");
+
+      const full = await call("/api/health", {
+        method: "POST",
+        headers: { "x-pisa-token": TOKEN },
+        body: "{}",
+      });
+      expect(full.status).toBe(405);
+      expect(full.headers.get("allow")).toBe("GET");
     });
   });
 
