@@ -60,7 +60,7 @@ core 内部模块关系：
 | `capabilities.ts` | 按仓库解析运行能力清单（目录、环境变量、域名、GUI、禁止命令）；Worker、guard、提示词与任务记录共用一份 | `resolveCapabilities()`、`capabilityEnv()`、`describeCapabilities()` |
 | `adapters/` | 把 pisa 的任务翻译成某个 agent 的命令行与输出格式 | `getAdapter(name)` |
 | `deliver.ts` | 提交 → 推送 → 开 PR；推送与建 PR 交给 outbox 执行 | `GitDeliverer.deliver()`、`effectHandlers()` |
-| `effects.ts` | 外部动作 outbox：推送/PR/回帖与生命周期回执先落库再执行，按 `(kind,key)` 去重，失败指数退避，重启后重放 | `EffectQueue.exec()`、`start()/stop()`、`cancelTask()` |
+| `effects.ts` | 外部动作 outbox：推送/PR/回帖与生命周期回执先落库再执行，按 `(kind,key)` 去重，单行执行有截止时间（默认 30 秒），失败指数退避，重启后重放 | `EffectQueue.exec()`、`start()/stop()`、`cancelTask()` |
 | `git.ts` | worktree、分支、提交、推送的封装 | `sh()` 之上的命令封装；`merge`、`rev-parse` 这类一次性命令在 `router.ts` 里直接调 `sh` |
 | `github.ts` | 所有 `gh` 调用与回帖去重标记 | 测试可注入 `Runner` |
 | `github-watcher.ts` | 轮询 GitHub 评论与 open PR，把命中触发词的评论、未评审的 PR 版本转成事件 | 构造时注入 `enqueue` |
@@ -117,7 +117,7 @@ cancelled ─┘
 - `queued → running` 只能经 `claimQueued`（在 SQL 里写 `startedAt` 与分支名）；其余跃迁经 `transition`。
 - 终态只有 `rewound` 这一条出边，运行态无法回退；撤销完的任务不能再 resume。
 - 状态写入只有三个来源：事件驱动的 `runTask`、重启时的 `recoverInterrupted`、请求者发起的 `cancel`/`resume`/`rewind`。关停路径刻意不写状态。
-- 对外的写动作（推送、建 PR、回帖、生命周期回执）只经 `EffectQueue.exec`：先按 `(kind,key)` 写 `effects` 行再执行，同一个键至多执行一次；失败留行退避重试（2s 起翻倍、60s 封顶、最多 10 次），进程重启后继续。
+- 对外的写动作（推送、建 PR、回帖、生命周期回执）只经 `EffectQueue.exec`：先按 `(kind,key)` 写 `effects` 行再执行，同一个键至多执行一次；单行执行有截止时间（默认 30 秒，`EffectQueueDeps.timeoutMs` 可注入），到点按一次失败收尾——`attempts` 加一、退避前移，`flush` 与调用方都不再被挂住的 handler 拖住，handler 之后才落地也丢弃结果；失败留行退避重试（2s 起翻倍、60s 封顶、最多 10 次），进程重启后继续。`src/channels/telegram.ts` 的每次 Telegram 调用同样带请求超时（默认 30 秒，`getUpdates` 45 秒），网络半开不会留下永不返回的连接。
 
 恢复语义（对应 005）：
 

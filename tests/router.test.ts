@@ -1630,4 +1630,41 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
     // 接单 / 开始执行 / 一条进度 / 完成，与改动前一致
     expect(channel.sent).toHaveLength(4);
   });
+
+  test("回执永挂：任务在截止时间内收尾、槽位释放、下一轮仍能领取", async () => {
+    /** 网络半开的替身：对「完成」回执永不返回，其它消息照常发出 */
+    class HangingChannel implements ChannelAdapter {
+      name = "hang";
+      sent: string[] = [];
+      async start(): Promise<void> {}
+      async send(_chatId: string, text: string): Promise<{ messageId: string }> {
+        if (text.includes("完成")) return new Promise<never>(() => {});
+        this.sent.push(text);
+        return { messageId: `m${this.sent.length}` };
+      }
+      async stop(): Promise<void> {}
+    }
+
+    queue = new EffectQueue(store, { now, onError: () => {}, timeoutMs: 20 });
+    const channel = new HangingChannel();
+    const router = build(channel);
+
+    const started = Date.now();
+    await router.handle(msg("/pisa 新建 out.txt"));
+    await router.drainOnce();
+
+    const first = store.recentTasks(1)[0]!;
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(first.status).toBe("succeeded");
+    expect(router.slots().used).toBe(0);
+    const hung = store.effectRow("notify", `${first.id}:done`)!;
+    expect(hung.status).toBe("pending");
+    expect(hung.attempts).toBe(1);
+
+    // 槽位已释放：下一轮 fill 仍能领取新任务并收尾
+    await router.handle(msg("/pisa 再改一下 out.txt"));
+    await router.drainOnce();
+    expect(store.recentTasks(2).every((t) => t.status === "succeeded")).toBe(true);
+    expect(router.slots().used).toBe(0);
+  });
 });

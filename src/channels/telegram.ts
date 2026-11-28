@@ -3,6 +3,12 @@ import type { ChannelAdapter, DeliveryReceipt, IncomingMessage } from "../types"
 type Handler = (m: IncomingMessage) => Promise<void> | void;
 
 const API = "https://api.telegram.org";
+/** getUpdates 的服务端长轮询秒数 */
+const POLL_SEC = 30;
+/** 单次调用上限：没有它网络半开会留下永不返回的连接 */
+const API_TIMEOUT_MS = 30_000;
+/** 长轮询要覆盖服务端 30 秒等待，多留 15 秒余量 */
+const POLL_TIMEOUT_MS = (POLL_SEC + 15) * 1000;
 
 interface TgMessage {
   message_id: number;
@@ -48,11 +54,15 @@ export class TelegramChannel implements ChannelAdapter {
     let backoff = 1000;
     while (!this.stopped) {
       try {
-        const data = await this.api<TgUpdate[]>("getUpdates", {
-          offset: this.offset,
-          timeout: 30,
-          allowed_updates: ["message", "edited_message"],
-        });
+        const data = await this.api<TgUpdate[]>(
+          "getUpdates",
+          {
+            offset: this.offset,
+            timeout: POLL_SEC,
+            allowed_updates: ["message", "edited_message"],
+          },
+          POLL_TIMEOUT_MS,
+        );
         backoff = 1000;
         for (const u of data.result ?? []) {
           this.offset = Math.max(this.offset, u.update_id + 1);
@@ -104,11 +114,17 @@ export class TelegramChannel implements ChannelAdapter {
     await this.api("setMyCommands", { commands });
   }
 
-  private async api<T = unknown>(method: string, body: Record<string, unknown>): Promise<{ ok: boolean; result?: T }> {
+  private async api<T = unknown>(
+    method: string,
+    body: Record<string, unknown>,
+    timeoutMs = API_TIMEOUT_MS,
+  ): Promise<{ ok: boolean; result?: T }> {
     const res = await fetch(`${API}/bot${this.token}/${method}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      // 到点断开：挂住的请求不会留下永不返回的连接，失败交给调用方（outbox / 轮询）退避
+      signal: AbortSignal.timeout(timeoutMs),
       ...(this.proxy ? { proxy: this.proxy } : {}),
     } as RequestInit);
     const json = (await res.json()) as { ok: boolean; result?: T; description?: string; parameters?: { retry_after?: number } };

@@ -58,6 +58,45 @@ describe("EffectQueue", () => {
     store.close();
   });
 
+  test("handler 永不返回：按失败计并退避，同批其它行照常执行，锁与在途条目都释放", async () => {
+    const store = new Store(":memory:");
+    let clock = 1_000;
+    const queue = new EffectQueue(store, { now: () => clock, onError: () => {}, timeoutMs: 20 });
+    const hang = Promise.withResolvers<null>();
+    let runs = 0;
+    queue.register("push", async (p) => {
+      runs += 1;
+      if (p.branch === "pisa/hang") await hang.promise;
+      return null;
+    });
+    store.enqueueEffect({ kind: "push", key: "hang", taskId: "hang", payload: JSON.stringify(pushPayload("hang")), at: 0 });
+    store.enqueueEffect({ kind: "push", key: "ok", taskId: "ok", payload: JSON.stringify(pushPayload("ok")), at: 0 });
+
+    const started = Date.now();
+    expect(await queue.flush()).toEqual({ done: 1, failed: 1 });
+    expect(Date.now() - started).toBeLessThan(500);
+
+    const row = store.effectRow("push", "hang")!;
+    expect(row.status).toBe("pending");
+    expect(row.attempts).toBe(1);
+    expect(row.nextAt).toBe(clock + 2000);
+    expect(row.lastError).toContain("未返回");
+    expect(store.effectRow("push", "ok")?.status).toBe("done");
+
+    // 挂住的 handler 之后才成功也不改行状态：结果丢弃，等退避重试（未到期空跑一轮）
+    hang.resolve(null);
+    expect(await queue.flush()).toEqual({ done: 0, failed: 0 });
+    expect(store.effectRow("push", "hang")?.status).toBe("pending");
+    expect(store.effectRow("push", "hang")?.attempts).toBe(1);
+
+    // 在途条目已释放：到期后同一行重新执行
+    clock += 2000;
+    expect(await queue.flush()).toEqual({ done: 1, failed: 0 });
+    expect(runs).toBe(3);
+    expect(store.effectRow("push", "hang")?.status).toBe("done");
+    store.close();
+  });
+
   test("失败后留在库里，2s 退避，到期才重试", async () => {
     const store = new Store(":memory:");
     let clock = 1_000;
@@ -175,7 +214,8 @@ describe("EffectQueue", () => {
       queue.start(10);
       await promise;
       queue.stop();
-      expect(store.effectRow("push", "k")?.status).toBe("done");
+      // 截止时间包装让结果落库晚一个微任务：等库里真的写成 done 再断言
+      while (store.effectRow("push", "k")?.status !== "done") await Promise.resolve();
 
       store.enqueueEffect({ kind: "push", key: "k2", taskId: "t1", payload: JSON.stringify(pushPayload()), at: 0 });
       vi.advanceTimersByTime(100);

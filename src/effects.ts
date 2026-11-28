@@ -60,6 +60,8 @@ const BACKOFF_MAX_MS = 60_000;
 const MAX_ATTEMPTS = 10;
 /** 单轮最多执行的行数，避免一次 flush 长时间占用 */
 const FLUSH_BATCH = 20;
+/** 单行执行的截止时间：到点按一次失败收尾，挂住的回执不拖住 flush 与调用方 */
+const EFFECT_TIMEOUT_MS = 30_000;
 
 /** 第 n 次失败后的等待时间：2s、4s、8s、16s、32s、60s、60s… */
 export function effectBackoff(attempts: number): number {
@@ -70,6 +72,8 @@ export interface EffectQueueDeps {
   now?: () => number;
   /** 后台重试失败回调；默认打一行日志 */
   onError?: (row: EffectRow, err: unknown) => void;
+  /** 单行执行截止时间；默认 30s，测试注入更小的值 */
+  timeoutMs?: number;
 }
 
 /** 行已终止（重试次数耗尽）：调用方据此把「交付未完成」落到任务记录上 */
@@ -182,8 +186,12 @@ export class EffectQueue {
   private async run(kind: OutboxKind, row: EffectRow): Promise<unknown> {
     const handler = this.handlers.get(kind);
     if (!handler) throw new Error(`没有注册 ${kind} 处理器`);
+    const timeoutMs = this.deps.timeoutMs ?? EFFECT_TIMEOUT_MS;
+    // 到点按一次失败收尾：挂住的 handler 之后才落地也丢弃结果，行留在库里等退避重试
+    const { promise: deadline, reject } = Promise.withResolvers<never>();
+    const timer = setTimeout(() => reject(new Error(`${kind}:${row.key} 超过 ${timeoutMs}ms 未返回`)), timeoutMs);
     try {
-      const result = await handler(JSON.parse(row.payload));
+      const result = await Promise.race([handler(JSON.parse(row.payload)), deadline]);
       this.store.completeEffect(kind, row.key, JSON.stringify(result ?? null), this.now());
       return result;
     } catch (err) {
@@ -199,6 +207,8 @@ export class EffectQueue {
         for (const handler of this.terminalHandlers) handler(failed, err);
       }
       throw err;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
