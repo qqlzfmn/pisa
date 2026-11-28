@@ -379,7 +379,7 @@ cron 到点自动开单，链路与 IM 消息相同：排队、独立工作副�
 
 ```json
 {
-  "scheduler": { "chatId": "<telegram chat id>", "userId": "<telegram user id>" },
+  "scheduler": { "chatId": "<telegram chat id>", "userId": "<telegram user id>", "misfire": "skip" },
   "schedules": [
     { "id": "morning", "cron": "0 9 * * 1-5", "prompt": "检查昨天以来的 CI 失败并修复", "repo": "pisa" },
     { "id": "monthly", "cron": "0 0 1 * *", "prompt": "升级依赖并跑测试", "enabled": false }
@@ -389,8 +389,10 @@ cron 到点自动开单，链路与 IM 消息相同：排队、独立工作副�
 
 - cron 为 5 段 `分 时 日 月 周`，按进程本地时区；支持 `*`、`*/n`、逗号列表、区间 `a-b`、区间步长 `a-b/n`，周 `7` 等同周日
 - `scheduler` 决定任务挂在谁的会话下，缺省时 `schedules` 不生效
+- `scheduler.misfire` 决定停机跨过触发点后怎么办：`skip`（默认）只跑当轮，`latest` 在启动时补跑每个 job 错过的最近一次触发，eventId 用原来的分钟键，与正常触发共享同一个占位，重复启动也只补一次；没有上一轮运行记录（首次启动）时不补
 - `enabled: false` 保留配置但不触发；`repo` 省略时走默认仓库
 - 每 30 秒检查一次；同一分钟只投一次，进程重启也不会重投
+- 投递失败时立即释放那一分钟的占位，下一次 tick 用同一 eventId 重投；一直失败就一直重投并在日志告警
 - `id` 重复或 cron 非法的 job 在启动日志告警后跳过，不影响其他 job
 - `/pisa schedules`（私聊 `/schedules`）查看 id、cron、仓库与启用状态
 

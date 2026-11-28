@@ -139,7 +139,8 @@
   },
   "scheduler": {
     "chatId": "<telegram chat id>",
-    "userId": "<telegram user id>"
+    "userId": "<telegram user id>",
+    "misfire": "skip"
   },
   "schedules": [
     {

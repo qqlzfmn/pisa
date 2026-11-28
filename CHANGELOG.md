@@ -23,6 +23,7 @@
 
 ### 修复
 
+- 定时任务投递失败不再吞掉那一分钟：`enqueue` 抛错时同 tick 释放 `events` 里的占位并把消息留在内存队列，下一次 tick 用同一 `eventId` 重新占位重投，Router 的触发去重保证只建一个任务；新增 `scheduler.misfire`（`skip` 默认 / `latest`），`latest` 启动时按 `meta` 水位 `scheduler:lastTick` 补跑每个 job 错过的最近一次触发，`eventId` 用原分钟键、与正常触发共享占位，重复启动不重复补（`src/scheduler.ts`、`src/store.ts`、`tests/scheduler.test.ts`、`docs/specs/009-scheduler/`）
 - 会话 id 不再依赖过程消息开关落库：`notifications.progress` 默认关闭时 Router 仍轮询进度文件写入 `session_id`，Worker 结束时再补读一次最后一行；默认配置下崩溃的中断任务现在能判为 `paused` 并用 `/pisa resume` 续跑，开关只控制转发（`src/router.ts`、`tests/router.test.ts`、`docs/specs/005-crash-resume/`）
 - 恢复前重校验：`/pisa resume` 按任务记录的来源与原发起人用当前策略重判，并重跑白名单与仓库检查；降权、名单外或来源关闭时拒绝恢复并回 `旧版本 → 当前版本`（此前被降权的用户仍能拉起中断任务）
 - 探针告警跨重启幂等：失败签名与触发时间写入 `meta` 的 `probe:<jobId>`，`eventId` 由签名与冷却窗口推导；崩溃循环重启不再为同一故障重复开单、重复提 PR

@@ -18,6 +18,9 @@ export interface ScheduleJob {
   enabled?: boolean;
 }
 
+/** 停机补偿策略：`skip` 只跑当轮，`latest` 启动时补跑错过的最近一次触发 */
+export type Misfire = "skip" | "latest";
+
 /** 一个被监听的 GitHub 仓库；chatId / userId 决定评论产生的任务归属 */
 export interface GithubRepoConfig {
   repo: string;
@@ -208,8 +211,8 @@ export interface Config {
   policy?: PolicyConfig;
   /** 评论 → 任务 → 回帖；repo 形如 owner/repo */
   github?: GithubConfig;
-  /** 定时任务的发送方身份；缺省时 schedules 不生效 */
-  scheduler?: { chatId: string; userId: string };
+  /** 定时任务的发送方身份；缺省时 schedules 不生效。misfire 决定停机跨过触发点后是否补跑，默认 skip */
+  scheduler?: { chatId: string; userId: string; misfire?: Misfire };
   schedules?: ScheduleJob[];
   /** events 与 progress 的保留天数；≤ 0 关闭每日清理，默认 30 */
   retentionDays?: number;
