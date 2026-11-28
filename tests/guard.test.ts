@@ -163,6 +163,25 @@ describe("blockBash · 能力清单", () => {
     expect(withPolicy("cp /opt/src a.ts")).toBeNull();
   });
 
+  test("就地写入与解包类命令的目标同样校验", () => {
+    expect(withPolicy("sed -i s/a/b/ /etc/hosts")).toContain("写入目录");
+    expect(withPolicy("sed -i.bak 's/a/b/' /etc/hosts")).toContain("写入目录");
+    expect(withPolicy("sed -e s/a/b/ --in-place /etc/hosts")).toContain("写入目录");
+    expect(withPolicy("dd if=/dev/zero of=/etc/x")).toContain("写入目录");
+    expect(withPolicy("rsync -a src/ /etc/")).toContain("写入目录");
+    expect(withPolicy("unzip x.zip -d /etc")).toContain("写入目录");
+    expect(withPolicy("tar -xf x.tar -C /etc")).toContain("写入目录");
+    expect(withPolicy("tar xf x.tar --directory=/etc")).toContain("写入目录");
+
+    expect(withPolicy("sed -i s/a/b/ src/a.ts")).toBeNull();
+    expect(withPolicy("sed s/a/b/ /etc/hosts")).toBeNull();
+    expect(withPolicy("sed -i '/etc/passwd/d' src/a.ts")).toBeNull();
+    expect(withPolicy("dd of=build/out.bin")).toBeNull();
+    expect(withPolicy("rsync -a src/ build/")).toBeNull();
+    expect(withPolicy("unzip x.zip -d src/")).toBeNull();
+    expect(withPolicy("tar -xf x.tar -C .")).toBeNull();
+  });
+
   test("域名默认全部拒绝，清单内与子域放行", () => {
     expect(withPolicy("curl https://evil.example/x")).toContain("访问域名");
     expect(withPolicy("curl https://api.github.com/repos", { domains: ["github.com"] })).toBeNull();

@@ -278,7 +278,105 @@ const WRITE_PATH_HEADS: Record<string, true> = {
   chown: true,
   ln: true,
 };
-const DEST_ONLY_HEADS: Record<string, true> = { cp: true, mv: true, install: true };
+const DEST_ONLY_HEADS: Record<string, true> = { cp: true, mv: true, install: true, rsync: true };
+
+/** `-C v`、`-Cv`、`--directory v`、`--directory=v` 的取值；只用于具体命令，不猜其它参数 */
+function optionValues(args: readonly string[], short: string, long?: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!;
+    if (tok === `-${short}` || (long !== undefined && tok === long)) {
+      const value = args[i + 1];
+      if (value !== undefined) {
+        out.push(value);
+        i++;
+      }
+      continue;
+    }
+    if (long !== undefined && tok.startsWith(`${long}=`)) {
+      out.push(tok.slice(long.length + 1));
+      continue;
+    }
+    const cluster = tok.length > 1 && tok.startsWith("-") && !tok.startsWith("--") ? tok : null;
+    const at = cluster ? cluster.indexOf(short, 1) : -1;
+    if (!cluster || at < 0) continue;
+    const glued = cluster.slice(at + 1);
+    if (glued) {
+      out.push(glued);
+      continue;
+    }
+    const value = args[i + 1];
+    if (value !== undefined) {
+      out.push(value);
+      i++;
+    }
+  }
+  return out;
+}
+
+/** sed 的文件参数：有 -e/-f/--expression/--file 时非选项词都是文件，否则第一个是脚本 */
+function sedFileOperands(args: readonly string[]): string[] {
+  const takesScript = args.some(
+    (t) =>
+      t === "-e" ||
+      t === "-f" ||
+      t === "--expression" ||
+      t === "--file" ||
+      t.startsWith("--expression=") ||
+      t.startsWith("--file=") ||
+      /^-[ef].+/.test(t),
+  );
+  const withValue: Record<string, true> = {
+    "-e": true,
+    "-f": true,
+    "--expression": true,
+    "--file": true,
+    "-l": true,
+    "--line-length": true,
+  };
+  const files: string[] = [];
+  let scripted = takesScript;
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!;
+    if (withValue[tok]) {
+      i++;
+      continue;
+    }
+    if (tok.startsWith("-")) continue;
+    if (!scripted) {
+      scripted = true;
+      continue;
+    }
+    files.push(tok);
+  }
+  return files;
+}
+
+/**
+ * 就地写入/解包类命令的写入目标：sed -i 的文件、dd 的 of=、unzip 的 -d、tar 的 -C。
+ * 其它命令的写入目标由 WRITE_PATH_HEADS / DEST_ONLY_HEADS 处理。
+ */
+function implicitWriteTargets(head: string, args: readonly string[]): string[] {
+  switch (head) {
+    case "sed": {
+      const inPlace = args.some(
+        (t) =>
+          t === "--in-place" ||
+          t.startsWith("--in-place=") ||
+          (t.length > 1 && t.startsWith("-") && !t.startsWith("--") && t.includes("i")),
+      );
+      return inPlace ? sedFileOperands(args) : [];
+    }
+    case "dd":
+      return args.filter((t) => t.startsWith("of=")).map((t) => t.slice(3));
+    case "unzip":
+      return optionValues(args, "d");
+    case "tar":
+      return optionValues(args, "C", "--directory");
+    default:
+      return [];
+  }
+}
 
 const URL_HOST = /\b(?:https?|wss?|ftp):\/\/([^\s/'"<>`?#]+)/gi;
 const SCP_HOST = /\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,}):/g;
@@ -394,6 +492,10 @@ function checkSegment(tokens: string[], workdir: string, depth: number, policy?:
       }
     } else if (DEST_ONLY_HEADS[head] && args.length >= 2) {
       const reason = writeTargetReason(args[args.length - 1]!, workdir, policy);
+      if (reason) return reason;
+    }
+    for (const target of implicitWriteTargets(head, args)) {
+      const reason = writeTargetReason(target, workdir, policy);
       if (reason) return reason;
     }
   }

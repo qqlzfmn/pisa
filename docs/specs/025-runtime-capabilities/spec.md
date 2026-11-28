@@ -74,7 +74,7 @@ DEFAULT_CONFIG.worker 没有 capabilities 字段
 | FR-001 | `worker.capabilities?: { default?, repos? }`；`src/capabilities.ts` 的纯函数 `resolveCapabilities(worker, workdir, repo)` 返回完整清单（目录解析成绝对路径、去重、工作副本与临时目录始终可写） |
 | FR-002 | 解析结果写进任务对象 `Task.capabilities` 并落到 `tasks.capabilities`（JSON 快照）；启动日志按仓库列出生效清单 |
 | FR-003 | Worker 子进程按清单的 `envAllow` 构造继承环境，并通过 `PISA_CAPABILITIES` 把清单 JSON 交给 guard；提示词带一段由清单生成的「运行能力」 |
-| FR-004 | `extensions/guard.ts` 新增 `parseGuardPolicy`、`blockToolCall`、`outsideAllowed`；`blockBash(cmd, workdir, policy?)` 增加能力判定：额外禁止命令、域名、重定向/`tee`/破坏性命令的写入目标 |
+| FR-004 | `extensions/guard.ts` 新增 `parseGuardPolicy`、`blockToolCall`、`outsideAllowed`；`blockBash(cmd, workdir, policy?)` 增加能力判定：额外禁止命令、域名、重定向/`tee`/破坏性命令的写入目标，以及就地写入与解包类命令的写入目标（`sed -i` 的文件、`dd` 的 `of=`、`rsync` 的目标、`unzip -d`、`tar -C`） |
 | FR-005 | 文件工具：路径必须落在可读目录（读类工具）或可写目录（写类工具，按工具名判定）内；GUI 类工具在 `gui=false` 时拒绝 |
 | FR-006 | 每次拒绝 emit `type=blocked`（含 tool、detail、reason）；`Worker.run` 结束时从进度文件提取越界记录放进 `WorkerResult.violations`，Router 写入 `task_violations` |
 | FR-007 | 未配置 `capabilities` 时行为是「只有工作副本、只有基础环境变量、只有基础 denylist、无域名、无 GUI」，即新的默认就是最紧的清单 |
