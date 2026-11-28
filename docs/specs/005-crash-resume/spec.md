@@ -42,6 +42,8 @@
 
 任一不满足 → 任务不可恢复，标 `failed` 并写明原因。
 
+会话 id 来自 Router 对 `.pisa/progress/<任务号>.jsonl` 的轮询，与过程消息开关（`notifications.progress`）无关：开关只决定是否把工具调用转发到对话，关闭时轮询照常运行并在 Worker 结束时补读最后一行，保证崩溃后仍有会话可续。
+
 ## 4. 需求
 
 | ID | 需求 |

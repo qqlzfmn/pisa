@@ -84,6 +84,14 @@ interface PendingTask {
   at: number;
 }
 
+/** 扩展写出的进度行：字段按需读取，未知类型一律忽略 */
+interface ProgressLine {
+  type?: unknown;
+  sessionId?: unknown;
+  tool?: unknown;
+  detail?: unknown;
+}
+
 /** 执行中的任务：槽位按任务通道显式计数，promise 用于关停时等待收尾 */
 interface ActiveRun {
   task: Task;
@@ -1225,57 +1233,85 @@ export class Router {
   private progressSeen(id: string): number {
     let buf = "";
     try {
-      buf = readFileSync(join(resolve(this.deps.cfg.stateDir), "progress", `${id}.jsonl`), "utf8");
+      buf = readFileSync(this.progressFile(id), "utf8");
     } catch {
       return 0;
     }
     return buf.lastIndexOf("\n") + 1;
   }
 
-  /** 轮询 pi 扩展写出的进度文件，节流后转发到对话；start 为已转发过的位置 */
-  private watchProgress(task: Task, start: number): () => void {
-    const file = join(resolve(this.deps.cfg.stateDir), "progress", `${task.id}.jsonl`);
+  /** 进度文件路径：轮询、续跑跳过与收尾补读共用一处 */
+  private progressFile(id: string): string {
+    return join(resolve(this.deps.cfg.stateDir), "progress", `${id}.jsonl`);
+  }
+
+  /**
+   * 读进度文件 [from, EOF) 的完整行，逐行交给 onLine，返回新的读取位置。
+   * 末尾没有换行的半行不消费，等下一轮写完整再解析。
+   */
+  private readProgress(id: string, from: number, onLine: (o: ProgressLine) => void): number {
+    let buf: string;
+    try {
+      buf = readFileSync(this.progressFile(id), "utf8");
+    } catch {
+      return from;
+    }
+    if (buf.length <= from) return from;
+    const chunk = buf.slice(from);
+    const end = chunk.lastIndexOf("\n");
+    if (end < 0) return from;
+    for (const line of chunk.slice(0, end).split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        onLine(JSON.parse(line) as ProgressLine);
+      } catch {
+        // 坏行跳过，不影响后续行
+      }
+    }
+    return from + end + 1;
+  }
+
+  /** 单行进度的分流：会话 id 永远落库；其余消息只在给了 push（开启过程消息）时转发 */
+  private progressLine(task: Task, o: ProgressLine, push?: (text: string) => void): void {
+    if (o.type === "session" && o.sessionId) this.deps.store.setSessionId(task.id, String(o.sessionId));
+    if (!push) return;
+    if (o.type === "blocked") push(`⛔ 拦下一条命令：${String(o.detail ?? "").slice(0, 120)}`);
+    if (o.type !== "tool") return;
+    const tool = String(o.tool ?? "");
+    const detail = String(o.detail ?? "").slice(0, 120);
+    if (tool === "bash") push(`🛠 ${detail}`);
+    else if (/edit|write|patch|create/i.test(tool)) push(`✏️ ${tool}${detail ? " " + detail : ""}`);
+  }
+
+  /**
+   * 轮询 pi 扩展写出的进度文件。会话 id 是崩溃恢复的前提，与过程消息开关无关，始终落库；
+   * 工具调用与拦截提示只在 forward（progressOn）时节流转发。start 为已读到的位置。
+   */
+  private watchProgress(task: Task, start: number, forward: boolean): () => void {
     let size = start;
     let lastSentAt = 0;
     let lastMsg = "";
 
-    const push = (text: string) => {
-      const now = Date.now();
-      if (text === lastMsg || now - lastSentAt < 6000) return;
-      lastMsg = text;
-      lastSentAt = now;
-      void this.reply(task.chatId, text, task.id);
-    };
+    const push = forward
+      ? (text: string) => {
+          const now = Date.now();
+          if (text === lastMsg || now - lastSentAt < 6000) return;
+          lastMsg = text;
+          lastSentAt = now;
+          void this.reply(task.chatId, text, task.id);
+        }
+      : undefined;
 
     const timer = setInterval(() => {
-      let chunk = "";
-      try {
-        const buf = readFileSync(file, "utf8");
-        if (buf.length <= size) return;
-        chunk = buf.slice(size);
-        size = buf.length;
-      } catch {
-        return;
-      }
-      for (const line of chunk.split("\n")) {
-        if (!line.trim()) continue;
-        let o: Record<string, any>;
-        try {
-          o = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (o.type === "session" && o.sessionId) this.deps.store.setSessionId(task.id, String(o.sessionId));
-        if (o.type === "blocked") push(`⛔ 拦下一条命令：${String(o.detail ?? "").slice(0, 120)}`);
-        if (o.type !== "tool") continue;
-        const tool = String(o.tool ?? "");
-        const detail = String(o.detail ?? "").slice(0, 120);
-        if (tool === "bash") push(`🛠 ${detail}`);
-        else if (/edit|write|patch|create/i.test(tool)) push(`✏️ ${tool}${detail ? " " + detail : ""}`);
-      }
+      size = this.readProgress(task.id, size, (o) => this.progressLine(task, o, push));
     }, 2000);
 
     return () => clearInterval(timer);
+  }
+
+  /** 收尾补读：Worker 最后一行可能赶在最后一次轮询之后，只能补会话 id，不补转发 */
+  private captureSession(task: Task): void {
+    this.readProgress(task.id, 0, (o) => this.progressLine(task, o));
   }
 
   /** 回帖到来源 PR / Issue：入队执行，失败留在队列重试，不改任务状态 */
@@ -1432,9 +1468,8 @@ export class Router {
 
     await this.reply(task.chatId, `开始执行 · ${task.id}\n分支 ${branch}`, task.id);
 
-    const stopWatch = this.progressOn
-      ? this.watchProgress(task, resuming ? this.progressSeen(task.id) : 0)
-      : () => {};
+    // 会话 id 与过程消息开关解耦：轮询始终跑，转发由 watchProgress 内部按 progressOn 决定
+    const stopWatch = this.watchProgress(task, resuming ? this.progressSeen(task.id) : 0, this.progressOn);
     let result: WorkerResult;
     try {
       result = await worker.run(
@@ -1448,6 +1483,7 @@ export class Router {
       result = { ok: false, summary: "", error: (err as Error).message, exitCode: -1 };
     } finally {
       stopWatch();
+      this.captureSession(task);
     }
 
     // 越界调用无论成败都写进任务记录；进度文件是累计的，store 里整体替换

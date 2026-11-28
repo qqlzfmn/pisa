@@ -969,6 +969,93 @@ describe("Router", () => {
     20_000,
   );
 
+  test("过程消息默认关闭时会话 id 仍落库，中断后可恢复", async () => {
+    const calls: Array<{ resume: boolean | undefined }> = [];
+    const worker: WorkerRunner = {
+      async run(task, workdir, _onLog, _cancel, resume) {
+        calls.push({ resume });
+        mkdirSync(join(stateDir, "progress"), { recursive: true });
+        writeFileSync(join(stateDir, "progress", `${task.id}.jsonl`), '{"type":"session","sessionId":"s1"}\n');
+        writeFileSync(join(workdir, "out.txt"), "hi\n");
+        return { ok: true, summary: "改了 out.txt", exitCode: 0 };
+      },
+    };
+    const router = build(worker);
+    await router.handle(msg("/pisa 落库会话"));
+    await router.drainOnce();
+    const task = store.recentTasks()[0]!;
+    // Worker 写完后立刻返回，落库不能依赖轮询恰好跑到
+    expect(store.get(task.id)!.sessionId).toBe("s1");
+
+    // 模拟进程崩溃：留下 running 行、工作副本与会话，启动分流应判为可恢复
+    store.db.run("UPDATE tasks SET status = 'running', ended_at = NULL WHERE id = ?", [task.id]);
+    const workdir = join(stateDir, "worktrees", task.id);
+    expect(createWorktree(repo, workdir, `pisa/${task.id}`).code).toBe(0);
+    expect(router.recoverInterrupted()).toEqual({ paused: 1, failed: 0, cancelled: 0 });
+    expect(store.get(task.id)!.status).toBe("paused");
+
+    await router.handle(msg(`/pisa resume ${task.id}`));
+    await router.drainOnce();
+    expect(calls).toEqual([{ resume: false }, { resume: true }]);
+  });
+
+  test("过程消息关闭时进度行只落会话，不转发", async () => {
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const worker: WorkerRunner = {
+      async run(task, workdir) {
+        mkdirSync(join(stateDir, "progress"), { recursive: true });
+        writeFileSync(
+          join(stateDir, "progress", `${task.id}.jsonl`),
+          '{"type":"session","sessionId":"s1"}\n{"type":"tool","tool":"bash","detail":"git status"}\n',
+        );
+        started.resolve();
+        await gate.promise;
+        writeFileSync(join(workdir, "out.txt"), "hi\n");
+        return { ok: true, summary: "ok", exitCode: 0 };
+      },
+    };
+    const router = build(worker);
+    await router.handle(msg("/pisa 静默执行"));
+    const task = store.recentTasks()[0]!;
+    const drain = router.drainOnce();
+    await started.promise;
+    await Bun.sleep(2500); // 一个轮询周期
+    expect(channel.sent.some((s) => s.text.includes("🛠 git status"))).toBe(false);
+    expect(store.get(task.id)!.sessionId).toBe("s1");
+    gate.resolve();
+    await drain;
+  });
+
+  test("过程消息开启时工具进度照常转发且不重复", async () => {
+    cfg.notifications = { progress: true };
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const worker: WorkerRunner = {
+      async run(task, workdir) {
+        mkdirSync(join(stateDir, "progress"), { recursive: true });
+        writeFileSync(
+          join(stateDir, "progress", `${task.id}.jsonl`),
+          '{"type":"session","sessionId":"s1"}\n{"type":"tool","tool":"bash","detail":"git status"}\n',
+        );
+        started.resolve();
+        await gate.promise;
+        writeFileSync(join(workdir, "out.txt"), "hi\n");
+        return { ok: true, summary: "ok", exitCode: 0 };
+      },
+    };
+    const router = build(worker);
+    await router.handle(msg("/pisa 有声执行"));
+    const task = store.recentTasks()[0]!;
+    const drain = router.drainOnce();
+    await started.promise;
+    await Bun.sleep(4200); // 两个轮询周期，同一行只转发一次
+    expect(channel.sent.filter((s) => s.text.includes("🛠 git status")).length).toBe(1);
+    expect(store.get(task.id)!.sessionId).toBe("s1");
+    gate.resolve();
+    await drain;
+  });
+
   test("resume 拒绝未中断、非本人、无工作副本的请求", async () => {
     const router = build(okWorker);
     await router.handle(msg("/pisa 待办"));
