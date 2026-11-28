@@ -23,3 +23,8 @@
 - [x] T007 `docs/architecture.md` 模块表、交付与收尾步骤、落盘表更新
 - [x] T008 `CHANGELOG.md` 新增条目
 - [x] T009 `bun test` + `bunx tsc --noEmit` 全量通过
+
+## 截止时间与卡死行回收
+
+- [x] T010 `src/effects.ts`：单行执行截止时间（`EffectQueueDeps.timeoutMs`，默认 30s），超时按失败退回队列并退出 `inFlight`；`src/channels/telegram.ts` 的 fetch 带 `AbortSignal.timeout` (FR-013)
+      验证：`bun test tests/effects.test.ts tests/router.test.ts tests/telegram.test.ts`

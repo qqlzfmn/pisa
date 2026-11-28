@@ -1583,15 +1583,19 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
   const now = () => clock;
   let queue: EffectQueue;
 
-  /** 可注入失败的通道：failText 命中时抛 429，成功时返回消息 id */
+  /** 可注入失败的通道：failText 命中时抛 429，hangText 命中时永不返回（网络半开） */
   class LossyChannel implements ChannelAdapter {
     name = "lossy";
     sent: string[] = [];
     attempts = 0;
     failText: string | null = null;
+    hangText: string | null = null;
+    /** hangText 命中时 send 一直挂在这个 promise 上，模拟对端半开 */
+    private readonly hangGate = Promise.withResolvers<{ messageId: string }>();
     async start(): Promise<void> {}
     async send(_chatId: string, text: string): Promise<{ messageId: string }> {
       this.attempts += 1;
+      if (this.hangText && text.includes(this.hangText)) return this.hangGate.promise;
       if (this.failText && text.includes(this.failText)) throw new Error("Telegram sendMessage: Too Many Requests");
       this.sent.push(text);
       return { messageId: `m${this.sent.length}` };
@@ -1669,6 +1673,35 @@ describe("生命周期回执：经 outbox 送达且只送一次", () => {
     expect(await queue.flush()).toEqual({ done: 0, failed: 0 });
     expect(restarted.sent.filter((t) => t.includes(`${task.id} 完成`))).toHaveLength(1);
     expect(store.effectRow("notify", `${task.id}:done`)?.status).toBe("done");
+  });
+
+  test("完成回执永挂：任务在截止时间内收尾，槽位释放，下一条任务照常领取", async () => {
+    const channel = new LossyChannel();
+    channel.hangText = "完成";
+    queue = new EffectQueue(store, { now, onError: () => {}, timeoutMs: 100 });
+    const router = build(channel);
+
+    const started = Date.now();
+    await router.handle(msg("/pisa 新建 out.txt"));
+    await router.drainOnce();
+    const task = store.recentTasks(1)[0]!;
+
+    expect(task.status).toBe("succeeded");
+    expect(Date.now() - started).toBeLessThan(2_000);
+    // 挂住的回执按失败退回队列，不占槽位
+    expect(router.slots().used).toBe(0);
+    expect(store.effectRow("notify", `${task.id}:done`)).toMatchObject({
+      status: "pending",
+      attempts: 1,
+      nextAt: clock + 2000,
+    });
+
+    // 下一轮 fill 照常领取新任务：槽位没有被挂住的那一行占死
+    channel.hangText = null;
+    await router.handle(msg("/pisa 再改一下 out.txt"));
+    expect(await router.drainOnce()).toBe(true);
+    const next = store.recentTasks(5).find((t) => t.id !== task.id)!;
+    expect(next.status).toBe("succeeded");
   });
 
   test("过程消息不进队列：outbox 只有生命周期回执，总消息条数不变", async () => {

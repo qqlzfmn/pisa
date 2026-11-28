@@ -60,6 +60,8 @@ const BACKOFF_MAX_MS = 60_000;
 const MAX_ATTEMPTS = 10;
 /** 单轮最多执行的行数，避免一次 flush 长时间占用 */
 const FLUSH_BATCH = 20;
+/** 单个外部动作的截止时间：网络半开时不能无限等待，挂住的行按失败退回队列 */
+export const DEFAULT_EFFECT_TIMEOUT_MS = 30_000;
 
 /** 第 n 次失败后的等待时间：2s、4s、8s、16s、32s、60s、60s… */
 export function effectBackoff(attempts: number): number {
@@ -70,6 +72,8 @@ export interface EffectQueueDeps {
   now?: () => number;
   /** 后台重试失败回调；默认打一行日志 */
   onError?: (row: EffectRow, err: unknown) => void;
+  /** 单行执行的截止时间，默认 DEFAULT_EFFECT_TIMEOUT_MS */
+  timeoutMs?: number;
 }
 
 /** 行已终止（重试次数耗尽）：调用方据此把「交付未完成」落到任务记录上 */
@@ -77,6 +81,9 @@ export type TerminalHandler = (row: EffectRow, err: unknown) => void;
 
 /** 重试次数耗尽：再 exec 同一动作也不会执行 */
 export class EffectTerminalError extends Error {}
+
+/** 处理器超过截止时间未返回：动作可能还在后台跑，行按失败退回队列等重试 */
+export class EffectTimeoutError extends Error {}
 
 /**
  * 外部动作的 outbox：动作先写 effects 行再执行，同一 (kind, key) 只执行一次；
@@ -183,7 +190,17 @@ export class EffectQueue {
     const handler = this.handlers.get(kind);
     if (!handler) throw new Error(`没有注册 ${kind} 处理器`);
     try {
-      const result = await handler(JSON.parse(row.payload));
+      // 网络半开时处理器可能永不 settle：到点就放弃等待，行按失败退回队列，
+      // 后台那次调用即使后来成功也不再改写行状态（动作自身仍需幂等）
+      const timeoutMs = this.deps.timeoutMs ?? DEFAULT_EFFECT_TIMEOUT_MS;
+      const { promise: expired, reject: expire } = Promise.withResolvers<never>();
+      const timer = setTimeout(() => expire(new EffectTimeoutError(`effect ${kind}:${row.key} 超过 ${timeoutMs}ms 未返回`)), timeoutMs);
+      let result: unknown;
+      try {
+        result = await Promise.race([handler(JSON.parse(row.payload)), expired]);
+      } finally {
+        clearTimeout(timer);
+      }
       this.store.completeEffect(kind, row.key, JSON.stringify(result ?? null), this.now());
       return result;
     } catch (err) {

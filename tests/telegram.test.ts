@@ -26,6 +26,24 @@ describe("TelegramChannel.setCommands", () => {
   });
 });
 
+describe("TelegramChannel 请求超时", () => {
+  test("fetch 半开：到点中止信号触发，send 抛错交给 outbox 重试", async () => {
+    let aborted = false;
+    globalThis.fetch = ((_url: string | URL | Request, init?: RequestInit) => {
+      const d = Promise.withResolvers<Response>();
+      init?.signal?.addEventListener("abort", () => {
+        aborted = true;
+        d.reject(new Error("The operation was aborted"));
+      });
+      return d.promise;
+    }) as typeof fetch;
+
+    const channel = new TelegramChannel("tok", undefined, () => 0, 20);
+    await expect(channel.send("1", "hi")).rejects.toThrow("aborted");
+    expect(aborted).toBe(true);
+  });
+});
+
 describe("TelegramChannel.send 限流", () => {
   test("429 冷却期内抛错而不是静默丢弃，冷却结束后照常发出", async () => {
     let now = 1_000_000;

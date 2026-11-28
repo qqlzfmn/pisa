@@ -158,6 +158,38 @@ describe("EffectQueue", () => {
     store.close();
   });
 
+  test("处理器永不返回：flush 按截止时间判失败，同批其它到期行照常执行", async () => {
+    const store = new Store(":memory:");
+    let clock = 1_000;
+    const timeoutMs = 100;
+    const queue = new EffectQueue(store, { now: () => clock, onError: () => {}, timeoutMs });
+    const hang = Promise.withResolvers<{ messageId: string | null }>();
+    queue.register("notify", (p) =>
+      p.text === "挂住" ? hang.promise : Promise.resolve({ messageId: null }),
+    );
+    const payload = (text: string) => JSON.stringify({ taskId: "t1", chatId: "c1", text });
+    store.enqueueEffect({ kind: "notify", key: "a", taskId: "t1", payload: payload("挂住"), at: 0 });
+    store.enqueueEffect({ kind: "notify", key: "b", taskId: "t1", payload: payload("正常"), at: 0 });
+
+    const started = Date.now();
+    expect(await queue.flush()).toEqual({ done: 1, failed: 1 });
+    expect(Date.now() - started).toBeLessThan(timeoutMs * 2);
+
+    const stuck = store.effectRow("notify", "a")!;
+    expect(stuck.status).toBe("pending");
+    expect(stuck.attempts).toBe(1);
+    expect(stuck.nextAt).toBe(clock + 2000);
+    expect(stuck.lastError).toContain("未返回");
+    expect(store.effectRow("notify", "b")?.status).toBe("done");
+
+    // 卡死行回收：该行已退出 inFlight，退避到期后同一行可以重新执行
+    hang.resolve({ messageId: "m1" });
+    clock += 2000;
+    expect(await queue.flush()).toEqual({ done: 1, failed: 0 });
+    expect(store.effectRow("notify", "a")).toMatchObject({ status: "done", result: '{"messageId":"m1"}' });
+    store.close();
+  });
+
   test("start 立即重放未完成的行，stop 后定时器不再触发", async () => {
     vi.useFakeTimers();
     try {
@@ -174,6 +206,8 @@ describe("EffectQueue", () => {
 
       queue.start(10);
       await promise;
+      // 截止时间用 race 实现，完成写入比 handler 返回晚一步；等它落库再收尾
+      for (let i = 0; i < 10 && store.effectRow("push", "k")?.status !== "done"; i += 1) await Promise.resolve();
       queue.stop();
       expect(store.effectRow("push", "k")?.status).toBe("done");
 

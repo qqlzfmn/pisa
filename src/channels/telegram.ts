@@ -3,6 +3,10 @@ import type { ChannelAdapter, DeliveryReceipt, IncomingMessage } from "../types"
 type Handler = (m: IncomingMessage) => Promise<void> | void;
 
 const API = "https://api.telegram.org";
+/** 单次普通 API 调用的上限：网络半开时中止 fetch，别让调用永远挂着 */
+const DEFAULT_API_TIMEOUT_MS = 20_000;
+/** getUpdates 长轮询：服务端最多挂 30s，客户端要等得更久才不算误杀 */
+const POLL_TIMEOUT_MS = 45_000;
 
 interface TgMessage {
   message_id: number;
@@ -38,6 +42,7 @@ export class TelegramChannel implements ChannelAdapter {
     private token: string,
     private proxy?: string,
     private now: () => number = Date.now,
+    private apiTimeoutMs: number = DEFAULT_API_TIMEOUT_MS,
   ) {}
 
   async start(onMessage: Handler): Promise<void> {
@@ -48,11 +53,11 @@ export class TelegramChannel implements ChannelAdapter {
     let backoff = 1000;
     while (!this.stopped) {
       try {
-        const data = await this.api<TgUpdate[]>("getUpdates", {
-          offset: this.offset,
-          timeout: 30,
-          allowed_updates: ["message", "edited_message"],
-        });
+        const data = await this.api<TgUpdate[]>(
+          "getUpdates",
+          { offset: this.offset, timeout: 30, allowed_updates: ["message", "edited_message"] },
+          POLL_TIMEOUT_MS,
+        );
         backoff = 1000;
         for (const u of data.result ?? []) {
           this.offset = Math.max(this.offset, u.update_id + 1);
@@ -104,11 +109,16 @@ export class TelegramChannel implements ChannelAdapter {
     await this.api("setMyCommands", { commands });
   }
 
-  private async api<T = unknown>(method: string, body: Record<string, unknown>): Promise<{ ok: boolean; result?: T }> {
+  private async api<T = unknown>(
+    method: string,
+    body: Record<string, unknown>,
+    timeoutMs = this.apiTimeoutMs,
+  ): Promise<{ ok: boolean; result?: T }> {
     const res = await fetch(`${API}/bot${this.token}/${method}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
       ...(this.proxy ? { proxy: this.proxy } : {}),
     } as RequestInit);
     const json = (await res.json()) as { ok: boolean; result?: T; description?: string; parameters?: { retry_after?: number } };

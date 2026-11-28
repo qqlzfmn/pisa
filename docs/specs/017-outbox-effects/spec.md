@@ -20,6 +20,7 @@
 - 进程崩溃重启后，未完成的外部动作继续执行
 - 同一 `(kind, key)` 只产生一次外部动作
 - 失败按指数退避重试，2s 起、60s 封顶，超过上限后终止并留错因
+- 单个外部动作有截止时间：网络半开时挂住的处理器按失败退回队列，不拖死 `flush` 与任务槽位
 - 任务最终状态和回执行为不变：回帖失败不把成功的任务判失败
 
 ## 3. 用户故事
@@ -52,6 +53,7 @@
 | FR-010 | 任务失败或取消时丢弃它未完成的 effect，避免对已删除工作副本重试 |
 | FR-011 | 回帖失败不改变任务终态：任务按现状成功，effect 留在队列，日志注明入队重试 |
 | FR-012 | 建 PR 失败回退 `compare` 链接的既有行为不变：任务成功，effect 继续重试；成功后回填 `pr_url` |
+| FR-013 | 单行处理器有截止时间（`EffectQueueDeps.timeoutMs`，默认 `DEFAULT_EFFECT_TIMEOUT_MS` = 30s）：超时按一次失败处理（`attempts+1`、退避、`last_error` 标「超过 Nms 未返回」）并退出 `inFlight`，卡死行退避到期后可重试；`TelegramChannel` 的 fetch 带 `AbortSignal.timeout`（普通调用 20s，`getUpdates` 45s） |
 
 ## 5. 非目标
 
@@ -66,4 +68,5 @@
 3. 新建 `EffectQueue`（模拟重启）、同一数据库，`flush` 能继续执行 pending 行
 4. gh 故障时任务仍然 `succeeded`，effect 留在队列；恢复后 `flush` 补发回帖并写账本
 5. 任务失败或取消后，它的未完成 effect 不再被执行
-6. `bun test` 与 `bunx tsc --noEmit` 通过
+6. 处理器永不返回：`flush` 在 2 倍截止时间内返回，该行 `attempts+1`、`next_at` 前移，同批其它到期行照常执行；回执永挂时 `runTask` 按时收尾、槽位释放、下一条任务照常领取
+7. `bun test` 与 `bunx tsc --noEmit` 通过
