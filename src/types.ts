@@ -154,10 +154,10 @@ export const ALLOWED: Record<TaskStatus, TaskStatus[]> = {
   running: ["paused", "succeeded", "failed", "cancelled"],
   // 中断：进程重启时从 running 转入；只能由请求者恢复或放弃
   paused: ["running", "cancelled"],
-  // 终态任务可被 rewind 标记；rewound 自身不可再迁出
+  // 终态任务可被 rewind 标记，或被请求者 retry 放回队列；rewound 自身不可再迁出
   succeeded: ["rewound"],
-  failed: ["rewound"],
-  cancelled: ["rewound"],
+  failed: ["rewound", "queued"],
+  cancelled: ["rewound", "queued"],
   rewound: [],
 };
 

@@ -14,6 +14,7 @@ import { daemonState, formatDuration, formatStatusBoard, preview, statusSnapshot
 import { queueReason, slotState } from "./slots";
 import { windowMetrics } from "./metrics";
 import { stageText } from "./stage";
+import { MgmtError, mgmtRequest, resolveMgmt, MGMT_EXIT, type MgmtRequestInit } from "./api-client";
 
 /** 退出码：脚本据此分支，不要在版本间随意改语义 */
 const EXIT = {
@@ -33,6 +34,50 @@ interface Io {
   err: (text: string) => void;
 }
 
+interface MgmtState {
+  ok: boolean;
+  health: { code: number; label: string; reasons: string[] };
+  executor: { paused: boolean };
+  text: string;
+}
+
+interface MgmtTicket {
+  ticket: { id: string; status: string; repo: string };
+  message: string;
+  created?: boolean;
+}
+
+interface MgmtLogs {
+  entries: string[];
+}
+
+interface MgmtMerge {
+  ok: boolean;
+  ticket: { id: string; status: string };
+  needsRestart: boolean;
+  message: string;
+  text: string;
+}
+
+interface MgmtRewind {
+  ok: boolean;
+  text?: string;
+  message: string;
+  results?: Array<{ label: string; ok: boolean; error: string | null }>;
+}
+
+interface MgmtAction {
+  ok: boolean;
+  ticket: { id: string; status: string };
+  message: string;
+}
+
+interface MgmtExecutor {
+  ok: boolean;
+  executor: { paused: boolean };
+  message: string;
+}
+
 const defaultIo: Io = {
   out: (text) => console.log(text),
   err: (text) => console.error(text),
@@ -45,7 +90,7 @@ interface ParsedArgs {
   flags: Map<string, string | true>;
 }
 
-const BOOL_FLAGS = new Set(["json", "wait", "help"]);
+const BOOL_FLAGS = new Set(["json", "wait", "help", "yes", "force"]);
 const VALUE_FLAGS = new Set([
   "config",
   "repo",
@@ -103,6 +148,24 @@ function flagNumber(args: ParsedArgs, name: string): number | undefined {
 
 function json(io: Io, value: unknown): void {
   io.out(JSON.stringify(value, null, 2));
+}
+
+/** 管理接口调用：失败时若脚本要 JSON，也把服务端错误体按 JSON 输出，保持 stdout 可解析 */
+async function remote<T>(cfg: Config, io: Io, args: ParsedArgs, path: string, init: MgmtRequestInit = {}): Promise<T> {
+  try {
+    return await mgmtRequest<T>(cfg, path, init);
+  } catch (err) {
+    if (err instanceof MgmtError && args.flags.get("json") && err.body !== undefined) {
+      json(io, err.body);
+    }
+    throw err;
+  }
+}
+
+/** 管理接口不可用时给出可操作的提示，而不是让脚本去猜端口 */
+function requireMgmt(cfg: Config): void {
+  const resolved = resolveMgmt(cfg);
+  if (!resolved.settings) throw new MgmtError(MGMT_EXIT.setup, resolved.error);
 }
 
 function openState(configPath: string): { cfg: Config; store: Store } {
@@ -253,14 +316,25 @@ export function helpText(): string {
   pisa status [--json]
   pisa list [--repo 别名] [--status 状态] [--limit N] [--pr 编号] [--json]
   pisa show <任务号> [--json]
-  pisa logs <任务号> [--tail N]
+  pisa logs <任务号> [--tail N] [--json]
   pisa cancel <任务号>
   pisa repos [--json]
+
+管理接口（需 web.enabled=true 且 web.tokenEnv 已设置，或 PISA_MGMT_URL）：
+  pisa run <需求> [--repo 别名] [--wait] [--json]
+  pisa retry <任务号> [--json]
+  pisa stop <任务号> [--json]
+  pisa merge <任务号> [--force] [--json]
+  pisa rewind <任务号> [--yes] [--json]
+  pisa executor [status|pause|resume] [--json]
 
 全局选项：
   --config <path>   配置文件；默认 PISA_CONFIG，否则从当前目录向上找 pisa.config.json
 
-退出码：
+退出码（管理接口命令）：
+  0 正常    1 需重启    2 部件错误或参数错误    3 待配置（接口未启用/缺 token）
+
+退出码（task/continue/wait/show/logs/cancel 等旧命令）：
   0 成功    1 任务失败或命令被拒    2 用法/配置错误
   3 找不到任务    4 任务不可运行（暂停/取消/撤销）    5 等待超时
 `;
@@ -326,6 +400,12 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
       }
 
       case "status": {
+        if (resolveMgmt(cfg).settings) {
+          const state = await remote<MgmtState>(cfg, io, args, "/state");
+          if (args.flags.get("json")) json(io, state);
+          else io.out(state.text);
+          return state.health.code;
+        }
         const daemon = daemonState(store);
         const slots = slotState(Math.max(1, cfg.worker.concurrency ?? 1), store.runningTasks());
         if (args.flags.get("json")) {
@@ -385,13 +465,118 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
 
       case "logs": {
         const id = args.positional[1];
-        if (!id) throw new UsageError("用法：pisa logs <任务号> [--tail N]");
+        if (!id) throw new UsageError("用法：pisa logs <任务号> [--tail N] [--json]");
+        const count = Math.min(10_000, Math.max(1, Math.floor(flagNumber(args, "tail") ?? 80)));
+        if (resolveMgmt(cfg).settings) {
+          const payload = await remote<MgmtLogs>(cfg, io, args, `/tickets/${id}/logs?tail=${count}`);
+          if (args.flags.get("json")) json(io, { ok: true, id, entries: payload.entries });
+          else io.out(payload.entries.length > 0 ? payload.entries.join("\n") : "(日志为空)");
+          return MGMT_EXIT.ok;
+        }
         const path = join(cfg.stateDir, "logs", `${id}.log`);
         if (!existsSync(path)) throw new NotFoundError(`任务 ${id} 还没有日志：${path}`);
-        const count = Math.max(1, Math.floor(flagNumber(args, "tail") ?? 80));
-        const lines = tailLines(readTail(path), Math.max(1, count));
-        io.out(lines.length > 0 ? lines.join("\n") : "(日志为空)");
+        const lines = tailLines(readTail(path), count);
+        if (args.flags.get("json")) json(io, { ok: true, id, entries: lines });
+        else io.out(lines.length > 0 ? lines.join("\n") : "(日志为空)");
         return EXIT.ok;
+      }
+
+      case "run": {
+        const prompt = args.positional.slice(1).join(" ").trim();
+        if (!prompt) throw new UsageError("用法：pisa run <需求> [--repo 别名] [--json] [--wait]");
+        requireMgmt(cfg);
+        const payload = await remote<MgmtTicket>(cfg, io, args, "/tickets", {
+          method: "POST",
+          body: { prompt, repo: flagString(args, "repo"), eventId: flagString(args, "event-id") },
+        });
+        const quiet = args.flags.get("wait") && args.flags.get("json");
+        if (args.flags.get("json")) {
+          if (!quiet) json(io, payload);
+        } else {
+          io.out(`${payload.ticket.id} · ${payload.ticket.status} · ${payload.ticket.repo}`);
+          io.out(payload.message);
+        }
+        if (args.flags.get("wait")) return await waitTask(io, store, args, payload.ticket.id);
+        return MGMT_EXIT.ok;
+      }
+
+      case "retry": {
+        const id = args.positional[1];
+        if (!id) throw new UsageError("用法：pisa retry <任务号> [--json]");
+        requireMgmt(cfg);
+        const payload = await remote<MgmtAction>(cfg, io, args, `/tickets/${id}/retry`, { method: "POST" });
+        if (args.flags.get("json")) json(io, payload);
+        else io.out(payload.message);
+        return MGMT_EXIT.ok;
+      }
+
+      case "stop": {
+        const id = args.positional[1];
+        if (!id) throw new UsageError("用法：pisa stop <任务号> [--json]");
+        requireMgmt(cfg);
+        const payload = await remote<MgmtAction>(cfg, io, args, `/tickets/${id}/stop`, { method: "POST" });
+        if (args.flags.get("json")) json(io, payload);
+        else io.out(payload.message);
+        return MGMT_EXIT.ok;
+      }
+
+      case "merge": {
+        const id = args.positional[1];
+        if (!id) throw new UsageError("用法：pisa merge <任务号> [--force] [--json]");
+        requireMgmt(cfg);
+        const payload = await remote<MgmtMerge>(cfg, io, args, `/tickets/${id}/merge`, {
+          method: "POST",
+          body: { force: args.flags.get("force") === true },
+          timeoutMs: 15 * 60_000,
+        });
+        if (args.flags.get("json")) json(io, payload);
+        else io.out(payload.text || payload.message);
+        if (!payload.ok) return MGMT_EXIT.component;
+        return payload.needsRestart ? MGMT_EXIT.restart : MGMT_EXIT.ok;
+      }
+
+      case "rewind": {
+        const id = args.positional[1];
+        if (!id) throw new UsageError("用法：pisa rewind <任务号> [--yes] [--json]");
+        requireMgmt(cfg);
+        if (!args.flags.get("yes")) {
+          const preview = await remote<MgmtRewind>(cfg, io, args, `/tickets/${id}/rewind`);
+          if (args.flags.get("json")) json(io, preview);
+          else io.out(preview.text ?? preview.message);
+          return MGMT_EXIT.ok;
+        }
+        const payload = await remote<MgmtRewind>(cfg, io, args, `/tickets/${id}/rewind`, {
+          method: "POST",
+          body: { confirm: true },
+          timeoutMs: 15 * 60_000,
+        });
+        if (args.flags.get("json")) json(io, payload);
+        else {
+          io.out(payload.message);
+          for (const r of payload.results ?? []) io.out(`${r.ok ? "✓" : "✗"} ${r.label}${r.error ? ` · ${r.error}` : ""}`);
+        }
+        return payload.ok ? MGMT_EXIT.ok : MGMT_EXIT.component;
+      }
+
+      case "executor": {
+        const action = args.positional[1] ?? "status";
+        requireMgmt(cfg);
+        if (action === "status") {
+          const state = await remote<MgmtState>(cfg, io, args, "/state");
+          if (args.flags.get("json")) json(io, state);
+          else io.out(`执行器：${state.executor.paused ? "已暂停" : "运行中"}\n健康：${state.health.label}（${state.health.code}）`);
+          return state.health.code;
+        }
+        if (action !== "pause" && action !== "resume") {
+          throw new UsageError("用法：pisa executor [status|pause|resume] [--json]");
+        }
+        const payload = await remote<MgmtExecutor>(cfg, io, args, "/executor/pause", {
+          method: "POST",
+          body: { paused: action === "pause" },
+        });
+        if (args.flags.get("json")) json(io, payload);
+        else io.out(payload.message);
+        return MGMT_EXIT.ok;
       }
 
       case "cancel": {
@@ -444,6 +629,10 @@ export async function runCli(argv: string[], io: Partial<Io> = {}): Promise<numb
   try {
     return await dispatch(merged, argv);
   } catch (err) {
+    if (err instanceof MgmtError) {
+      merged.err(err.message);
+      return err.exit;
+    }
     if (err instanceof NotFoundError) {
       merged.err(err.message);
       return EXIT.notFound;

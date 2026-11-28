@@ -222,9 +222,23 @@ pisa cancel <任务号>
 pisa continue <任务号> "按 PR 评论再改"
 ```
 
+管理接口命令需要守护进程带 `--web`（或 `web.enabled=true`）且 `web.tokenEnv` 指向的环境变量已设置：
+
+```bash
+export PISA_WEB_TOKEN=<token>
+pisa run "修 CI：test 失败日志见 ci.log" --repo demo --json
+pisa retry <任务号> --json
+pisa stop <任务号> --json
+pisa merge <任务号> --json          # 非看护模式成功后退 1，提示重启
+pisa rewind <任务号> --json         # 预览
+pisa rewind <任务号> --yes --json   # 执行
+pisa executor status|pause|resume --json
+```
+
 - `--config` 指定配置文件；缺省读 `PISA_CONFIG`，再缺省从当前目录向上找 `pisa.config.json`
 - 相对 `stateDir` 与仓库路径以配置文件目录为基准，从子目录调用也指向同一份状态
-- 退出码：完整表见 [deployment.md](./deployment.md#5-退出码)。
+- 管理命令连 `web.port`；`PISA_MGMT_URL` 可覆盖地址。接口不可达退 `2`，缺 token 退 `3`
+- 退出码：管理命令 `0/1/2/3`（正常/需重启/部件错误/待配置），旧命令保持 `0–5`；完整表见 [deployment.md](./deployment.md#5-退出码)。
 - 提交时若 10 秒内没有守护进程心跳，stderr 会警告；任务仍入队，不会丢
 
 给 agent 的可复用说明在 [`skills/pisa/`](../skills/pisa/)：`SKILL.md` 是入口，`references/` 放命令表、brief 模板、失败模式、能力边界与 3 个可复制场景。把整个目录放进 agent 的 skills 目录即可，不依赖 pisa 专有工具。

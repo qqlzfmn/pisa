@@ -73,6 +73,14 @@ export interface RouterDeps {
   now?: () => number;
 }
 
+/** 管理动作的统一结果：HTTP 状态由调用方映射，error 为空串表示成功 */
+export interface RouterActionResult {
+  ok: boolean;
+  status: number;
+  error: string;
+  task?: Task;
+}
+
 /** 单英文词任务的待确认正文，10 分钟过期 */
 const PENDING_TTL_MS = 10 * 60 * 1000;
 
@@ -92,6 +100,8 @@ export class Router {
   private active = new Map<string, ActiveRun>();
   /** 关停中：不再调度新任务；执行中的任务完成后保持 running，交由下次启动的 recoverInterrupted 分流 */
   private stopping = false;
+  /** 执行器暂停：落 meta 跨重启保留；暂停只停认领，不打断执行中的任务 */
+  private paused: boolean;
   private timer: ReturnType<typeof setInterval> | null = null;
   /** 上次孤儿任务巡检时间 */
   private lastReconcile = 0;
@@ -109,6 +119,7 @@ export class Router {
 
   constructor(private deps: RouterDeps) {
     this.now = deps.now ?? Date.now;
+    this.paused = deps.store.getMeta("executor.paused") === "1";
     this.progressOn = deps.cfg.notifications?.progress ?? false;
     this.effects = deps.effects ?? new EffectQueue(deps.store, { now: this.now });
     this.policy = resolvePolicy(deps.cfg);
@@ -236,6 +247,65 @@ export class Router {
     return slotState(Math.max(1, this.deps.cfg.worker.concurrency ?? 1), [...this.active.values()].map((r) => r.task));
   }
 
+  /** 管理接口读取；暂停状态持久化在 meta，重启后仍生效 */
+  executorPaused(): boolean {
+    return this.paused;
+  }
+
+  setExecutorPaused(paused: boolean): void {
+    this.paused = paused;
+    this.deps.store.setMeta("executor.paused", paused ? "1" : "0");
+  }
+
+  /**
+   * 重试失败或取消的任务：同一条任务回到队列，保留任务号与分支。
+   * 不新建任务，避免同一需求出现两条审计线；幂等由状态机保证（只有终态能回到 queued）。
+   */
+  retryTask(id: string): RouterActionResult {
+    const { store } = this.deps;
+    const task = store.get(id);
+    if (!task) return { ok: false, status: 404, error: `找不到任务 ${id}` };
+    if (task.status !== "failed" && task.status !== "cancelled") {
+      return { ok: false, status: 409, error: `任务 ${id} 当前是 ${task.status}，只有 failed 或 cancelled 可以重试` };
+    }
+    if (!store.requeue(id, this.now())) {
+      return { ok: false, status: 409, error: `任务 ${id} 状态已变化，重试失败` };
+    }
+    // 上一轮的 push 已记完成，但分支可能被清理过；删掉这条账本，重试才会重新推送
+    if (task.branch) store.removeEffect(task.id, "push", task.branch);
+    return { ok: true, status: 200, error: "", task: store.get(id)! };
+  }
+
+  /** 停止任务：等价于 cancel；running 只置取消标记，等 Worker 到检查点退出 */
+  stopTask(id: string): RouterActionResult {
+    const result = this.cancelTask(id);
+    const task = this.deps.store.get(id)!;
+    return result.ok ? { ok: true, status: 200, error: "", task } : result;
+  }
+
+  /** 取消核心：IM、Web、管理接口共用同一套状态判定 */
+  private cancelTask(id: string): RouterActionResult {
+    const { store } = this.deps;
+    const task = store.get(id);
+    if (!task) return { ok: false, status: 404, error: `找不到任务 ${id}` };
+    if (task.status === "queued" || task.status === "paused") {
+      this.effects.cancelTask(id);
+      store.transition(id, "cancelled", { endedAt: this.now() });
+      return { ok: true, status: 200, error: "" };
+    }
+    if (task.status !== "running") {
+      return { ok: false, status: 409, error: `任务 ${id} 已结束（${task.status}）` };
+    }
+    if (!this.active.has(id)) {
+      // 进程重启后遗留的 running 行没有执行器，requestCancel 对它无效
+      this.effects.cancelTask(id);
+      store.transition(id, "cancelled", { endedAt: this.now() });
+      return { ok: true, status: 200, error: "" };
+    }
+    store.requestCancel(id);
+    return { ok: true, status: 200, error: "" };
+  }
+
   /** 立即执行一个已进入 running 的任务；不等待完成 */
   private launch(task: Task): void {
     const done = this.runTask(task)
@@ -257,7 +327,7 @@ export class Router {
 
   /** 按槽位补空缺；不等待任务完成 */
   private async fill(): Promise<void> {
-    if (this.stopping) return;
+    if (this.stopping || this.paused) return;
     while (true) {
       const slots = this.slots();
       if (slots.free <= 0) break;
@@ -1069,25 +1139,15 @@ export class Router {
       await this.reply(msg.chatId, "只有原请求者可以取消。");
       return;
     }
-    if (task.status === "queued" || task.status === "paused") {
-      this.effects.cancelTask(id);
-      store.transition(id, "cancelled", { endedAt: this.now() });
-      await this.reply(msg.chatId, `已取消 · ${id}`);
+    const result = this.cancelTask(id);
+    if (!result.ok) {
+      await this.reply(msg.chatId, result.error);
       return;
     }
-    if (task.status !== "running") {
-      await this.reply(msg.chatId, `任务 ${id} 已结束（${task.status}）`);
-      return;
-    }
-    if (!this.active.has(id)) {
-      // 进程重启后遗留的 running 行没有执行器，requestCancel 对它无效
-      this.effects.cancelTask(id);
-      store.transition(id, "cancelled", { endedAt: this.now() });
-      await this.reply(msg.chatId, `已取消（无活跃执行器）· ${id}`);
-      return;
-    }
-    store.requestCancel(id);
-    await this.reply(msg.chatId, `取消中 · ${id}`);
+    const after = store.get(id);
+    const verb =
+      after?.status === "cancelled" ? (task.status === "running" ? "已取消（无活跃执行器）" : "已取消") : "取消中";
+    await this.reply(msg.chatId, `${verb} · ${id}`);
   }
 
   /** 恢复被进程重启中断的任务：复用原工作副本与会话再次执行 */

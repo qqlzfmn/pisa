@@ -121,9 +121,20 @@ git pull --ff-only
 
 ## 5. 退出码
 
+### 管理接口 CLI
+
+管理接口命令（`run`、`retry`、`stop`、`merge`、`rewind`、`executor`，以及接口可用时的 `status`/`logs`）：
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 正常；`run` 只表示已入队 |
+| 1 | 配置在进程启动后改过，或非看护模式下 `merge` 成功，需要重启才能生效 |
+| 2 | 部件错误（端口不可达、仓库不是 git、Worker 命令不存在、心跳过期）或参数错误 |
+| 3 | 待配置（缺 token、没有仓库、配置文件不存在、401/403） |
+
 ### CLI
 
-`pisa` 命令的退出码供脚本分支，语义不在版本间改动：
+`pisa` 旧命令的退出码供脚本分支，语义不在版本间改动：
 
 | CLI 退出码 | 含义 |
 | --- | --- |
@@ -133,6 +144,8 @@ git pull --ff-only
 | 3 | 找不到任务 |
 | 4 | 任务不可运行（`paused`、`cancelled`、`rewound`） |
 | 5 | `pisa wait` 超时，任务仍在执行 |
+
+管理接口复用 Web 服务的端口与 token（`web.port`、`web.tokenEnv`）；CLI 可用 `PISA_MGMT_URL` 指向其他地址。
 
 ### 守护进程
 

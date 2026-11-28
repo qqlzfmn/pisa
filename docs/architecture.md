@@ -90,9 +90,11 @@ paused    ──cancel──────────────► cancelled
 succeeded ─┐
 failed    ─┼──rewind────────────► rewound
 cancelled ─┘
+failed    ──retry───────────────► queued
+cancelled ──retry───────────────► queued
 ```
 
-上图的边与 `ALLOWED` 一一对应：`queued` 两条出边、`running` 五条、`paused` 两条、三个终态各一条 `rewound`。
+上图的边与 `ALLOWED` 一一对应：`queued` 两条出边、`running` 五条、`paused` 两条、`failed` 与 `cancelled` 各两条（`rewound`、`queued`）、`succeeded` 与 `rewound` 各一条。
 
 合法跃迁表定义在 `src/types.ts` 的 `ALLOWED`，由 `canTransition` 与 `store.transition` 共同守护：
 
@@ -107,6 +109,7 @@ cancelled ─┘
 | `running` | `cancelled` | 请求者 `cancel`，Worker 退出后落地；或重启时 `cancel_requested` 已置位 | `handleCancel`、`runTask` 与 `recoverInterrupted`（`src/router.ts`） |
 | `paused` | `running` | 请求者 `resume`（人工，不自动） | `handleResume`（`src/router.ts`） |
 | `paused` | `cancelled` | 请求者 `cancel` | `handleCancel`（`src/router.ts`） |
+| `failed`/`cancelled` | `queued` | 请求者 `retry` | `retryTask`（`src/router.ts`）→ `store.requeue` |
 | `succeeded`/`failed`/`cancelled` | `rewound` | 请求者 `rewind --yes`，执行完且合并状态可确认 | `handleRewind`（`src/router.ts`） |
 
 不变量：
@@ -114,8 +117,8 @@ cancelled ─┘
 - 阶段不是状态：`src/stage.ts` 由 `status`、`branch`、`prUrl` 只读派生，不写库、不参与 `ALLOWED`，因此新增阶段不会改变状态机或恢复语义。
 - 所有跃迁都是 compare-and-set：`UPDATE … WHERE id=? AND status=<旧值>`，并发认领或重复操作只有一个成功。
 - `queued → running` 只能经 `claimQueued`（在 SQL 里写 `startedAt` 与分支名）；其余跃迁经 `transition`。
-- 终态只有 `rewound` 这一条出边，运行态无法回退；撤销完的任务不能再 resume。
-- 状态写入只有三个来源：事件驱动的 `runTask`、重启时的 `recoverInterrupted`、请求者发起的 `cancel`/`resume`/`rewind`。关停路径刻意不写状态。
+- 终态只有 `rewound` 与 `queued` 两条出边：`rewind` 之后不能再 resume/retry；`retry` 只允许 `failed`/`cancelled`，运行态无法回退。
+- 状态写入只有四个来源：事件驱动的 `runTask`、重启时的 `recoverInterrupted`、请求者发起的 `cancel`/`resume`/`rewind`，以及管理接口的 `retry`。关停路径刻意不写状态。
 - 对外的写动作（推送、建 PR、回帖）只经 `EffectQueue.exec`：先按 `(kind,key)` 写 `effects` 行再执行，同一个键至多执行一次；失败留行退避重试（2s 起翻倍、60s 封顶、最多 10 次），进程重启后继续。
 
 恢复语义（对应 005）：

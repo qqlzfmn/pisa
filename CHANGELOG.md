@@ -6,6 +6,7 @@
 
 ### 新增
 
+- 管理接口与 CLI 统一入口：Web 服务新增 `GET /state`、`GET /tickets/:id`、`POST /tickets`、`POST /tickets/:id/retry|stop|merge|rewind`、`POST /executor/pause`，只监听 `127.0.0.1` 且只认请求头 token；`pisa run|retry|stop|merge|rewind|executor` 与 `status|logs` 统一走该接口，管理命令退出码为 `0/1/2/3`（正常/需重启/部件错误/待配置），旧命令保持 `0–5`；`retry` 将 `failed`/`cancelled` 经状态机放回队列，`executor/pause` 落 `meta` 跨重启生效（`src/mgmt.ts`、`src/health.ts`、`src/api-client.ts`、`tests/mgmt.test.ts`、`docs/specs/025-management-api/`）
 - 提示词分层与版本：Worker 与评审的七段提示词可被配置文件同级的 `prompts/prompts.json` 按键覆盖，未覆盖段落回退内置正文；未知键、空正文、缺版本号、坏 JSON 在启动时报错；生效版本为「声明版本@8 位内容摘要」，`/pisa prompts` 查看版本与每段来源，`/pisa prompts diff [键]` 看行级差异；评审标准可覆盖，diff 围栏与截断仍由代码组合（`src/prompts.ts`、`src/adapters/omp.ts`、`src/pr-review.ts`、`tests/prompts.test.ts`、`docs/specs/024-prompt-layers/`）
 - Worker 槽位与人类优先通道：槽位按普通/人类两档显式计数，普通任务仍受 `worker.concurrency` 限制；人类追问（`continue`、回复任务消息、PR 评论续跑、`resume`）可额外占用 1 个保留槽位，普通槽位满时立即穿插，新派活不能占用保留槽位、也不会插队；`/pisa status` 首行显示槽位占用，排队行显示等待原因，CLI JSON 与 Web `/api/tasks` 同步给出 `slots` 与 `queueReason`（`src/slots.ts`、`src/router.ts`、`src/status.ts`、`tests/slots.test.ts`、`docs/specs/023-slot-priority/`）
 - 来源准入与策略版本：`policy.sources.<来源>` 按「名单内/外 × 是否 @」四格与 `accept`（`auto`/`observe`/`off`）决定谁能派活，名单留空沿用不限制；任务落库记下 mandate 与 8 位策略版本，`/pisa policy` 查看规则、版本与未结束任务的版本分布；飞书群消息按 `@_user_N`/`@_all` 判定是否 @（`src/policy.ts`、`tests/policy.test.ts`、`docs/specs/022-policy-admission/`）

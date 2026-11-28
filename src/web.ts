@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { Server } from "bun";
 import { DEFAULT_WEB, resolveConfigPath, type Config, type WebConfig } from "./config";
 import type { Store } from "./store";
+import type { RouterActionResult } from "./router";
 import type { ChannelAdapter, DeliveryReceipt, IncomingMessage, Task } from "./types";
 import { daemonState, taskJson, type TaskJson } from "./status";
 import { queueReason, slotState } from "./slots";
@@ -14,6 +15,7 @@ import { editableConfig, saveConfigPatch, validateConfigPatch } from "./config-e
 import { formatRewindPlan, formatRewindResult, type RewindExecution, type RewindPlan, type RewindPreviewResult } from "./rewind";
 import { WEB_UI } from "./web-ui";
 import { HttpError, readJson, safeEqual } from "./http";
+import { createMgmtApp } from "./mgmt";
 
 /** cookie 名；页面用 `?token=` 打开后由服务端下发，之后每次请求自动带上 */
 export const WEB_COOKIE = "pisa_web";
@@ -64,6 +66,8 @@ export interface WebDeps {
   bus: ReplyBus;
   /** 已解析的访问 token */
   token: string;
+  /** token 是否来自环境变量；缺省视为已配置（直接构造 createWebApp 的测试） */
+  tokenConfigured?: boolean;
   now?: () => number;
   /** 进程启动时间（毫秒）；缺省取创建 Web 应用的时刻，作为 /health 的 uptime 起点 */
   startedAt?: number;
@@ -73,11 +77,15 @@ export interface WebDeps {
   audit?: AuditLog;
 }
 
-/** Web 依赖 Router 的三个能力；Router 结构化满足它 */
+/** Web 依赖 Router 的能力；Router 结构化满足它 */
 export interface WebRouter {
   handle(msg: IncomingMessage): Promise<void>;
   rewindPreview(id: string): RewindPreviewResult;
   rewindExecute(plan: RewindPlan): RewindExecution;
+  retryTask(id: string): RouterActionResult;
+  stopTask(id: string): RouterActionResult;
+  executorPaused(): boolean;
+  setExecutorPaused(paused: boolean): void;
 }
 
 function json(value: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -211,6 +219,19 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     return { taskId: task?.id ?? "", ...result, ok: result.ok && Boolean(task) };
   }
 
+  const mgmt = createMgmtApp({
+    cfg,
+    store,
+    router,
+    token,
+    tokenConfigured: deps.tokenConfigured ?? true,
+    configPath: configFile,
+    startedAt,
+    now,
+    dispatch: (msg) => run(msg),
+    audit: (action, target, ok, detail) => record(action, target, ok, detail ?? undefined),
+  });
+
   /**
    * 健康快照：只给本机监控用，不上鉴权（不含任务正文），
    * 但要求服务只监听 127.0.0.1；ok 取守护进程心跳，心跳停了即使 HTTP 还能应答也算不健康。
@@ -251,6 +272,8 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
 
   async function route(req: Request): Promise<Response> {
     const url = new URL(req.url);
+    // 管理接口与 Web 控制台共用端口，但只认请求头 token；必须在浏览器凭证逻辑之前分流
+    if (/^(?:\/api)?\/(?:state|tickets|executor\/pause)(?:\/|$)/.test(url.pathname)) return mgmt(req);
     if (url.pathname === "/health") {
       if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
       return healthResponse();
@@ -488,7 +511,7 @@ export interface WebServer {
 /** 只监听 127.0.0.1：控制台是操作本机的工具，不暴露到网络 */
 export function startWebServer(deps: Omit<WebDeps, "token">, web: WebConfig): WebServer {
   const { token, ephemeral } = resolveToken(web);
-  const handle = createWebApp({ ...deps, token });
+  const handle = createWebApp({ ...deps, token, tokenConfigured: !ephemeral });
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: web.port,

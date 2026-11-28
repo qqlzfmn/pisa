@@ -694,16 +694,36 @@ export class Store {
       error: "error",
       startedAt: "started_at",
       endedAt: "ended_at",
+      createdAt: "created_at",
+      cancelRequested: "cancel_requested",
     };
     for (const [k, col] of Object.entries(map)) {
       if (k in patch) {
         sets.push(`${col} = ?`);
-        vals.push((patch as Record<string, string | number | null>)[k] ?? null);
+        const value = (patch as Record<string, unknown>)[k];
+        vals.push(typeof value === "boolean" ? (value ? 1 : 0) : ((value as string | number | null) ?? null));
       }
     }
     vals.push(id, cur.status);
     const res = this.db.run(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ? AND status = ?`, vals);
     return res.changes > 0;
+  }
+
+  /**
+   * 重试：把 failed / cancelled 放回队列，保留任务号、仓库、需求与分支。
+   * 清掉上一轮的会话、错误与取消标记；created_at 取当前时刻，排到队尾。
+   * 唯一写入口仍是 transition，跃迁合法性由 ALLOWED 守护。
+   */
+  requeue(id: string, at = Date.now()): boolean {
+    return this.transition(id, "queued", {
+      sessionId: null,
+      startedAt: null,
+      endedAt: null,
+      error: null,
+      summary: null,
+      cancelRequested: false,
+      createdAt: at,
+    });
   }
 
   requestCancel(id: string): boolean {
