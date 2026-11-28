@@ -379,7 +379,7 @@ cron 到点自动开单，链路与 IM 消息相同：排队、独立工作副�
 
 ```json
 {
-  "scheduler": { "chatId": "<telegram chat id>", "userId": "<telegram user id>" },
+  "scheduler": { "chatId": "<telegram chat id>", "userId": "<telegram user id>", "misfire": "latest" },
   "schedules": [
     { "id": "morning", "cron": "0 9 * * 1-5", "prompt": "检查昨天以来的 CI 失败并修复", "repo": "pisa" },
     { "id": "monthly", "cron": "0 0 1 * *", "prompt": "升级依赖并跑测试", "enabled": false }
@@ -391,6 +391,8 @@ cron 到点自动开单，链路与 IM 消息相同：排队、独立工作副�
 - `scheduler` 决定任务挂在谁的会话下，缺省时 `schedules` 不生效
 - `enabled: false` 保留配置但不触发；`repo` 省略时走默认仓库
 - 每 30 秒检查一次；同一分钟只投一次，进程重启也不会重投
+- 投递抛错时同一次 tick 内释放占位，下一轮用同一个 `eventId` 重投，最终只建一个任务
+- `scheduler.misfire`：`"skip"`（默认，停机期间不补跑）或 `"latest"`。`"latest"` 时启动后补跑最近一次错过的触发（往回最多找 366 天，只补最近一次），`eventId` 与占位用被错过那一分钟的原键，重复启动不会重复补
 - `id` 重复或 cron 非法的 job 在启动日志告警后跳过，不影响其他 job
 - `/pisa schedules`（私聊 `/schedules`）查看 id、cron、仓库与启用状态
 

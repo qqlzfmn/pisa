@@ -219,7 +219,12 @@ export interface Config {
   /** 评论 → 任务 → 回帖；repo 形如 owner/repo */
   github?: GithubConfig;
   /** 定时任务的发送方身份；缺省时 schedules 不生效 */
-  scheduler?: { chatId: string; userId: string };
+  scheduler?: {
+    chatId: string;
+    userId: string;
+    /** 跨过触发点后是否补跑：skip 不补（默认），latest 启动后补最近一次错过的触发 */
+    misfire?: "skip" | "latest";
+  };
   schedules?: ScheduleJob[];
   /** events 与 progress 的保留天数；≤ 0 关闭每日清理，默认 30 */
   retentionDays?: number;
