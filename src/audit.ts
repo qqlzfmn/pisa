@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { readTail, tailLines } from "./log";
+import { readTail, redact, tailLines } from "./log";
 
 /** Web 与 IM 的写操作都记这里，出问题能追到谁在什么时候做了什么 */
 export type AuditAction =
@@ -51,7 +51,8 @@ export class AuditLog {
       action: entry.action,
       target: entry.target,
       ok: entry.ok,
-      detail: entry.detail ?? null,
+      // 唯一的写出口：任何调用方塞进来的 detail 都在这里脱敏，别指望上游
+      detail: entry.detail == null ? null : redact(entry.detail),
     };
     this.rotate();
     appendFileSync(this.file, JSON.stringify(full) + "\n");

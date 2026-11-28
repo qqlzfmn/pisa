@@ -103,6 +103,7 @@ Worker 在独立 git worktree 里跑 agent。扩展按任务的运行能力清�
 
 - `/pisa verbose on` 打开过程消息，`/pisa verbose off` 关闭
 - 启动默认值在 `pisa.config.json` 的 `notifications.progress`（默认 `false`）
+- 过程消息出站前统一脱敏：命令里的 `Bearer`、JWT、`AKIA`、`xox*`、`github_pat_`、私钥块与 URL 查询凭据都替换成 `<redacted>`
 
 ## 任务卡住了怎么办
 
