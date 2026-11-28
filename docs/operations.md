@@ -222,9 +222,21 @@ pisa cancel <任务号>
 pisa continue <任务号> "按 PR 评论再改"
 ```
 
+管理命令通过本机管理 API 执行，需要 `web.enabled=true` 且 token 环境变量已设置：
+
+```bash
+pisa run <任务号> --json                 # 重试中断任务
+pisa stop <任务号> --json                # 停止排队/执行中的任务
+pisa merge <任务号> --json               # 合并并提示重启
+pisa rewind <任务号> --json              # 撤销预览
+pisa rewind <任务号> --yes --json        # 执行撤销
+pisa settings --json                     # 读取可编辑配置
+pisa settings --set patch.json --json    # 保存配置，退出码 1 表示需重启
+```
+
 - `--config` 指定配置文件；缺省读 `PISA_CONFIG`，再缺省从当前目录向上找 `pisa.config.json`
 - 相对 `stateDir` 与仓库路径以配置文件目录为基准，从子目录调用也指向同一份状态
-- 退出码：完整表见 [deployment.md](./deployment.md#5-退出码)。
+- 退出码：旧命令 0–5，管理命令 0 正常 / 1 需重启 / 2 部件错误 / 3 待配置，完整表见 [deployment.md](./deployment.md#5-退出码)。
 - 提交时若 10 秒内没有守护进程心跳，stderr 会警告；任务仍入队，不会丢
 
 给 agent 的可复用说明在 [`skills/pisa/`](../skills/pisa/)：`SKILL.md` 是入口，`references/` 放命令表、brief 模板、失败模式、能力边界与 3 个可复制场景。把整个目录放进 agent 的 skills 目录即可，不依赖 pisa 专有工具。
@@ -249,6 +261,26 @@ PISA_WEB_TOKEN=<自定义 token> bun run web
 - 审计：每次写操作追加一行 JSON 到 `<stateDir>/audit.log`（时间、操作者、动作、对象、结果、详情），页面可查最近记录，文件超 1 MiB 轮转为 `audit.log.1`
 - 没配 `${web.tokenEnv}` 时启动生成一次性 token，只打印到日志，不落盘
 - 写操作走同一个 `Router`：白名单、状态机、合并前的验证与快进逻辑与 IM 完全一致
+
+### 管理 API
+
+脚本与 agent 不需要直连 SQLite：同一个 `127.0.0.1` 服务上有管理路由，鉴权与 Web 控制台共用 token（`x-pisa-token` 或 `Authorization: Bearer`）：
+
+```bash
+curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/state
+curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/tickets/t_20261128_ab12cd
+curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/tickets/t_20261128_ab12cd/retry
+curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/tickets/t_20261128_ab12cd/stop
+curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/executor/pause
+curl -s -X POST -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/executor/resume
+curl -s -H "x-pisa-token: $PISA_WEB_TOKEN" http://127.0.0.1:8787/settings
+```
+
+- `ticket` 就是 pisa 的任务；`/state` 与 `pisa status --json` 同一份投影，额外给出 `executor.paused`
+- `retry` 只对 `paused` 任务生效；`stop` 对 queued/paused 直接取消、running 登记取消请求；终态返回 409
+- `executor/pause` 只停止领取新任务，执行中的任务照常收尾；状态落库，重启后仍生效
+- `/settings` 保存要求 `confirm: true`，成功返回 `restartRequired: true`
+- 所有管理路由只监听 `127.0.0.1`；缺失或错误 token 返回 401
 
 ### 健康采集
 

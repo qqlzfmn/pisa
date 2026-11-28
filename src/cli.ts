@@ -1,11 +1,12 @@
 #!/usr/bin/env bun
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { loadConfig, repoByAlias, resolveConfigPath, type Config } from "./config";
 import { Store } from "./store";
 import { isGitRepo } from "./git";
 import type { Task, TaskPriority, TaskStatus } from "./types";
+import { executorState } from "./executor";
 import { newTaskId } from "./ids";
 import { makeTrigger } from "./trigger";
 import { continuationContext } from "./task-context";
@@ -25,6 +26,14 @@ const EXIT = {
   timeout: 5,
 } as const;
 
+/**
+ * 管理命令（run/stop/merge/rewind/settings）的退出码：
+ * 只看结果类别，不把任务状态混进来，脚本与 agent 按这四档分支。
+ */
+const MGMT_EXIT = { ok: 0, restart: 1, component: 2, config: 3 } as const;
+
+const MGMT_TIMEOUT_MS = 5000;
+
 const STATUSES: readonly TaskStatus[] = ["queued", "running", "paused", "succeeded", "failed", "cancelled", "rewound"];
 const TERMINAL: readonly TaskStatus[] = ["succeeded", "failed", "cancelled", "rewound"];
 
@@ -39,13 +48,78 @@ const defaultIo: Io = {
 };
 
 class UsageError extends Error {}
+/** 待配置：管理 API 没开或缺少 token */
+class ConfigError extends Error {}
+/** 部件错误：守护进程/管理 API 不可用或拒绝执行 */
+class ComponentError extends Error {}
+
+interface MgmtTarget {
+  base: string;
+  token: string;
+}
+
+function mgmtTarget(cfg: Config): MgmtTarget {
+  const web = cfg.web;
+  if (!web?.enabled) throw new ConfigError("管理 API 未启用：在配置中设置 web.enabled=true");
+  const token = process.env[web.tokenEnv]?.trim();
+  if (!token) throw new ConfigError(`管理 API 待配置：环境变量 ${web.tokenEnv} 为空`);
+  return { base: `http://127.0.0.1:${web.port}`, token };
+}
+
+/** 管理 API 调用：token 走请求头，只连本机；失败按配置/部件两类抛出 */
+async function mgmtCall(cfg: Config, path: string, init: RequestInit = {}): Promise<Record<string, unknown>> {
+  const target = mgmtTarget(cfg);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), MGMT_TIMEOUT_MS);
+  const headers: Record<string, string> = { "x-pisa-token": target.token, "content-type": "application/json" };
+  if (init.headers) Object.assign(headers, init.headers as Record<string, string>);
+  try {
+    const res = await fetch(`${target.base}${path}`, { ...init, headers, signal: controller.signal });
+    const text = await res.text();
+    let body: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = text ? JSON.parse(text) : {};
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = parsed as Record<string, unknown>;
+    } catch {
+      body = { error: text };
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new ConfigError(`管理 API 鉴权失败：检查环境变量 ${cfg.web?.tokenEnv ?? "(未配置)"}`);
+    }
+    if (!res.ok) {
+      const error = typeof body.error === "string" ? body.error : `管理 API 返回 ${res.status}`;
+      throw new ComponentError(error);
+    }
+    return body;
+  } catch (err) {
+    if (err instanceof ConfigError || err instanceof ComponentError) throw err;
+    const reason =
+      err instanceof Error && err.name === "AbortError"
+        ? "请求超时"
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    throw new ComponentError(`连不上管理 API ${target.base}：${reason}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function textField(body: Record<string, unknown>, key: string): string | undefined {
+  const value = body[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function boolField(body: Record<string, unknown>, key: string): boolean {
+  return body[key] === true;
+}
 
 interface ParsedArgs {
   positional: string[];
   flags: Map<string, string | true>;
 }
 
-const BOOL_FLAGS = new Set(["json", "wait", "help"]);
+const BOOL_FLAGS = new Set(["json", "wait", "help", "yes"]);
 const VALUE_FLAGS = new Set([
   "config",
   "repo",
@@ -58,6 +132,7 @@ const VALUE_FLAGS = new Set([
   "pr",
   "github-repo",
   "tail",
+  "set",
 ]);
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -253,16 +328,25 @@ export function helpText(): string {
   pisa status [--json]
   pisa list [--repo 别名] [--status 状态] [--limit N] [--pr 编号] [--json]
   pisa show <任务号> [--json]
-  pisa logs <任务号> [--tail N]
+  pisa logs <任务号> [--tail N] [--json]
   pisa cancel <任务号>
+  pisa stop <任务号> [--json]
+  pisa run <任务号> [--json]
+  pisa merge <任务号> [--json]
+  pisa rewind <任务号> [--yes] [--json]
+  pisa settings [--json]
+  pisa settings --set <补丁.json> [--json]
   pisa repos [--json]
 
 全局选项：
   --config <path>   配置文件；默认 PISA_CONFIG，否则从当前目录向上找 pisa.config.json
 
-退出码：
+退出码（旧命令）：
   0 成功    1 任务失败或命令被拒    2 用法/配置错误
   3 找不到任务    4 任务不可运行（暂停/取消/撤销）    5 等待超时
+
+退出码（管理命令 run/stop/merge/rewind/settings）：
+  0 正常    1 需重启（配置已保存或合并完成）    2 部件错误（管理 API 不可用或被拒）    3 待配置（web 未启用或 token 缺失）
 `;
 }
 
@@ -332,6 +416,7 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
           const snapshot = statusSnapshot(store);
           json(io, {
             daemon,
+            executor: executorState(store),
             slots,
             counts: snapshot.counts,
             total: snapshot.total,
@@ -390,6 +475,10 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
         if (!existsSync(path)) throw new NotFoundError(`任务 ${id} 还没有日志：${path}`);
         const count = Math.max(1, Math.floor(flagNumber(args, "tail") ?? 80));
         const lines = tailLines(readTail(path), Math.max(1, count));
+        if (args.flags.get("json")) {
+          json(io, { id, path, lines });
+          return EXIT.ok;
+        }
         io.out(lines.length > 0 ? lines.join("\n") : "(日志为空)");
         return EXIT.ok;
       }
@@ -412,6 +501,79 @@ async function dispatch(io: Io, argv: string[]): Promise<number> {
         }
         io.out(`已取消：${id}`);
         return EXIT.ok;
+      }
+
+      case "run":
+      case "stop": {
+        const id = args.positional[1];
+        if (!id) throw new UsageError(`用法：pisa ${command} <任务号> [--json]`);
+        const action = command === "run" ? "retry" : "stop";
+        const body = await mgmtCall(cfg, `/tickets/${encodeURIComponent(id)}/${action}`, { method: "POST" });
+        if (args.flags.get("json")) json(io, body);
+        else io.out(textField(body, "message") ?? `${command === "run" ? "已重试" : "已停止"}：${id}`);
+        return MGMT_EXIT.ok;
+      }
+
+      case "merge": {
+        const id = args.positional[1];
+        if (!id) throw new UsageError("用法：pisa merge <任务号> [--json]");
+        const body = await mgmtCall(cfg, `/tickets/${encodeURIComponent(id)}/merge`, { method: "POST" });
+        if (args.flags.get("json")) json(io, body);
+        else io.out(textField(body, "message") ?? `已合并：${id}`);
+        return body.restartRequired === true ? MGMT_EXIT.restart : MGMT_EXIT.ok;
+      }
+
+      case "rewind": {
+        const id = args.positional[1];
+        if (!id) throw new UsageError("用法：pisa rewind <任务号> [--yes] [--json]");
+        const yes = Boolean(args.flags.get("yes"));
+        const body = await mgmtCall(
+          cfg,
+          `/tickets/${encodeURIComponent(id)}/rewind`,
+          yes ? { method: "POST" } : {},
+        );
+        if (args.flags.get("json")) json(io, body);
+        else io.out(yes ? (textField(body, "message") ?? `已撤销：${id}`) : (textField(body, "text") ?? "(没有可显示的预览)"));
+        return MGMT_EXIT.ok;
+      }
+
+      case "settings": {
+        const patchFile = flagString(args, "set");
+        if (!patchFile) {
+          const body = await mgmtCall(cfg, "/settings");
+          if (args.flags.get("json")) json(io, body);
+          else {
+            const view = body as unknown as {
+              path?: string;
+              repos?: Array<{ alias: string; path: string; baseBranch?: string }>;
+              worker?: { adapter?: string; concurrency?: number; timeoutSec?: number };
+              schedules?: unknown[];
+            };
+            io.out(`配置：${view.path ?? "(未知)"}`);
+            for (const repo of view.repos ?? []) {
+              io.out(`仓库 ${repo.alias} · ${repo.path}${repo.baseBranch ? ` · ${repo.baseBranch}` : ""}`);
+            }
+            io.out(
+              `Worker：${view.worker?.adapter ?? "-"} · 并发 ${view.worker?.concurrency ?? "-"} · 超时 ${view.worker?.timeoutSec ?? "-"}s`,
+            );
+            io.out(`定时任务：${view.schedules?.length ?? 0}`);
+          }
+          return MGMT_EXIT.ok;
+        }
+        if (!existsSync(patchFile)) throw new ConfigError(`找不到补丁文件：${patchFile}`);
+        let patch: unknown;
+        try {
+          patch = JSON.parse(readFileSync(patchFile, "utf8"));
+        } catch {
+          throw new ConfigError(`补丁文件不是合法 JSON：${patchFile}`);
+        }
+        const body = await mgmtCall(cfg, "/settings", {
+          method: "POST",
+          body: JSON.stringify({ confirm: true, patch }),
+        });
+        if (args.flags.get("json")) json(io, body);
+        else io.out(textField(body, "message") ?? "配置已保存");
+        return body.restartRequired === true ? MGMT_EXIT.restart : MGMT_EXIT.ok;
       }
 
       case "repos": {
@@ -447,6 +609,14 @@ export async function runCli(argv: string[], io: Partial<Io> = {}): Promise<numb
     if (err instanceof NotFoundError) {
       merged.err(err.message);
       return EXIT.notFound;
+    }
+    if (err instanceof ConfigError) {
+      merged.err(err.message);
+      return MGMT_EXIT.config;
+    }
+    if (err instanceof ComponentError) {
+      merged.err(err.message);
+      return MGMT_EXIT.component;
     }
     if (err instanceof NotRunnableError) {
       merged.err(err.message);

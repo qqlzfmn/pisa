@@ -11,7 +11,8 @@ import {
   splitRepoAlias,
   taskGuard,
 } from "./config";
-import type { ChannelAdapter, IncomingMessage, Task, TaskPriority, WorkerResult } from "./types";
+import type { ChannelAdapter, IncomingMessage, Task, TaskPriority, TaskStatus, WorkerResult } from "./types";
+import { executorState as readExecutorState, setExecutorPaused as writeExecutorPaused, type ExecutorState } from "./executor";
 import type { EffectRow, Store } from "./store";
 import { workerEnv, type WorkerRunner } from "./worker";
 import { resolveCapabilities } from "./capabilities";
@@ -87,6 +88,20 @@ interface PendingTask {
 interface ActiveRun {
   task: Task;
   done: Promise<void>;
+}
+
+/** 管理 API 复用恢复/取消逻辑时使用的管理员消息，不回执到真实通道 */
+function mgmtMessage(task: Task, at: number): IncomingMessage {
+  return {
+    eventId: `mgmt:${task.id}:${at}`,
+    channel: "mgmt",
+    chatId: "mgmt",
+    userId: task.requester,
+    text: `mgmt ${task.id}`,
+    admin: true,
+    isDirect: true,
+    receivedAt: at,
+  };
 }
 
 export class Router {
@@ -237,6 +252,51 @@ export class Router {
     return slotState(Math.max(1, this.deps.cfg.worker.concurrency ?? 1), [...this.active.values()].map((r) => r.task));
   }
 
+  /** 调度器是否暂停：暂停只影响领取新任务，执行中的任务照常收尾 */
+  executorState(): ExecutorState {
+    return readExecutorState(this.deps.store);
+  }
+
+  /** 管理 API 的暂停/恢复；状态落在 meta，进程重启后仍生效 */
+  setExecutorPaused(paused: boolean, actor: string): ExecutorState {
+    return writeExecutorPaused(this.deps.store, paused, actor, this.now());
+  }
+
+  /**
+   * 管理 API 的重试：只对中断任务生效，复用恢复的准入、白名单、工作副本与槽位校验。
+   * 返回结构化结果，不向通道回执。
+   */
+  async retryTask(id: string): Promise<{ ok: boolean; status: TaskStatus | null; message: string }> {
+    const { store } = this.deps;
+    const task = store.get(id);
+    if (!task) return { ok: false, status: null, message: `找不到任务 ${id}` };
+    if (task.status === "queued") return { ok: true, status: "queued", message: `任务 ${id} 已在排队` };
+    if (task.status === "running") return { ok: false, status: "running", message: `任务 ${id} 正在执行` };
+    if (task.status !== "paused") {
+      return { ok: false, status: task.status, message: `任务 ${id} 处于 ${task.status}，只有中断的任务可以重试` };
+    }
+    if (this.executorState().paused) {
+      return { ok: false, status: task.status, message: "执行器已暂停，先恢复执行器再重试" };
+    }
+    const res = await this.resumeTask(mgmtMessage(task, this.now()), id, false);
+    const after = store.get(id);
+    return { ok: after?.status === "running", status: after?.status ?? null, message: res.text };
+  }
+
+  /**
+   * 管理 API 的停止：排队/中断任务直接取消；执行中的任务登记取消请求；
+   * 已结束任务返回冲突，不重复改写状态。
+   */
+  async stopTask(id: string): Promise<{ ok: boolean; status: TaskStatus | null; message: string }> {
+    const { store } = this.deps;
+    const task = store.get(id);
+    if (!task) return { ok: false, status: null, message: `找不到任务 ${id}` };
+    const res = await this.cancelTask(mgmtMessage(task, this.now()), id);
+    const after = store.get(id) ?? null;
+    const ok = Boolean(after && (after.status === "cancelled" || store.isCancelRequested(id)));
+    return { ok, status: after?.status ?? null, message: res.text };
+  }
+
   /** 立即执行一个已进入 running 的任务；不等待完成 */
   private launch(task: Task): void {
     const done = this.runTask(task)
@@ -258,7 +318,7 @@ export class Router {
 
   /** 按槽位补空缺；不等待任务完成 */
   private async fill(): Promise<void> {
-    if (this.stopping) return;
+    if (this.stopping || this.executorState().paused) return;
     while (true) {
       const slots = this.slots();
       if (slots.free <= 0) break;
@@ -1047,8 +1107,30 @@ export class Router {
     await this.reply(msg.chatId, formatRewindResult(plan, results));
   }
 
+  /** 取消核心：IM 与管理 API 共用，返回回执文本而不直接发送 */
+  private async cancelTask(msg: IncomingMessage, id: string): Promise<{ text: string }> {
+    const { store } = this.deps;
+    const task = store.get(id);
+    if (!task) return { text: `找不到任务 ${id}` };
+    if (!msg.admin && task.requester !== msg.userId) return { text: "只有原请求者可以取消。" };
+    if (task.status === "queued" || task.status === "paused") {
+      this.effects.cancelTask(id);
+      store.transition(id, "cancelled", { endedAt: this.now() });
+      return { text: `已取消 · ${id}` };
+    }
+    if (task.status !== "running") return { text: `任务 ${id} 已结束（${task.status}）` };
+    if (!this.active.has(id)) {
+      // 进程重启后遗留的 running 行没有执行器，requestCancel 对它无效
+      this.effects.cancelTask(id);
+      store.transition(id, "cancelled", { endedAt: this.now() });
+      return { text: `已取消（无活跃执行器）· ${id}` };
+    }
+    store.requestCancel(id);
+    return { text: `取消中 · ${id}` };
+  }
+
   private async handleCancel(msg: IncomingMessage, body: string): Promise<void> {
-    const { store, channel } = this.deps;
+    const { store } = this.deps;
     let id = body.trim();
     if (!id) {
       const mine = store.recentTasks(20).find(
@@ -1061,52 +1143,26 @@ export class Router {
       }
       id = mine.id;
     }
-    const task = store.get(id);
-    if (!task) {
-      await this.reply(msg.chatId, `找不到任务 ${id}`);
-      return;
-    }
-    if (!msg.admin && task.requester !== msg.userId) {
-      await this.reply(msg.chatId, "只有原请求者可以取消。");
-      return;
-    }
-    if (task.status === "queued" || task.status === "paused") {
-      this.effects.cancelTask(id);
-      store.transition(id, "cancelled", { endedAt: this.now() });
-      await this.reply(msg.chatId, `已取消 · ${id}`);
-      return;
-    }
-    if (task.status !== "running") {
-      await this.reply(msg.chatId, `任务 ${id} 已结束（${task.status}）`);
-      return;
-    }
-    if (!this.active.has(id)) {
-      // 进程重启后遗留的 running 行没有执行器，requestCancel 对它无效
-      this.effects.cancelTask(id);
-      store.transition(id, "cancelled", { endedAt: this.now() });
-      await this.reply(msg.chatId, `已取消（无活跃执行器）· ${id}`);
-      return;
-    }
-    store.requestCancel(id);
-    await this.reply(msg.chatId, `取消中 · ${id}`);
+    const res = await this.cancelTask(msg, id);
+    await this.reply(msg.chatId, res.text);
   }
 
-  /** 恢复被进程重启中断的任务：复用原工作副本与会话再次执行 */
-  private async handleResume(msg: IncomingMessage, body: string): Promise<void> {
+  /** 恢复核心：IM 与管理 API 共用；notify=false 时不向真实通道回执 */
+  private async resumeTask(
+    msg: IncomingMessage,
+    id: string,
+    notify = true,
+  ): Promise<{ text: string; taskId?: string; replied: boolean }> {
     const { cfg, store } = this.deps;
-    const id = body.trim();
+    const fail = async (text: string) => {
+      if (notify) await this.reply(msg.chatId, text);
+      return { text, replied: notify };
+    };
     const task = id ? store.get(id) : null;
-    if (!task) {
-      await this.reply(msg.chatId, `找不到任务 ${id || ""}`);
-      return;
-    }
-    if (!msg.admin && task.requester !== msg.userId) {
-      await this.reply(msg.chatId, "只有原请求者可以恢复。");
-      return;
-    }
+    if (!task) return fail(`找不到任务 ${id || ""}`);
+    if (!msg.admin && task.requester !== msg.userId) return fail("只有原请求者可以恢复。");
     if (task.status !== "paused") {
-      await this.reply(msg.chatId, `任务 ${id} 不是中断状态（${task.status}），只有中断的任务可以恢复。`);
-      return;
+      return fail(`任务 ${id} 不是中断状态（${task.status}），只有中断的任务可以恢复。`);
     }
 
     // 策略不追溯已建任务，但恢复是一次新的放行：原发起人、原来源按当前规则重校验
@@ -1116,36 +1172,36 @@ export class Router {
       mentioned: task.mandate?.mentioned ?? true,
     });
     if (!admission.admitted) {
-      await this.reply(
-        msg.chatId,
+      return fail(
         `拒绝恢复 · ${id}\n原因：${admission.mandate.reason}\n准入策略 ${task.policyVersion ?? "未记录"} → 当前 ${admission.policyVersion}，恢复前重校验未通过。`,
       );
-      return;
     }
     const denied = this.checkAccess({ ...msg, userId: task.requester, repo: task.repo }, repoByAlias(cfg, task.repo));
-    if (denied) {
-      await this.reply(msg.chatId, `拒绝恢复 · ${id}\n原因：${denied}`);
-      return;
-    }
+    if (denied) return fail(`拒绝恢复 · ${id}\n原因：${denied}`);
     if (!existsSync(resolve(cfg.stateDir, "worktrees", id))) {
-      await this.reply(msg.chatId, `任务 ${id} 的工作副本已不存在，无法恢复。`);
-      return;
+      return fail(`任务 ${id} 的工作副本已不存在，无法恢复。`);
     }
     // 恢复是人类追问：普通槽位已满时仍可进入保留槽位
     const slots = this.slots();
     if (!canLaunch(slots, "human")) {
-      await this.reply(msg.chatId, `当前槽位已满（${slots.used}/${slots.capacity}），稍后再恢复 ${id}。`);
-      return;
+      return fail(`当前槽位已满（${slots.used}/${slots.capacity}），稍后再恢复 ${id}。`);
     }
 
     const startedAt = this.now();
     const running: Task = { ...task, status: "running", startedAt, priority: "human" };
     if (!store.transition(id, "running", { startedAt, error: null, priority: "human" })) {
-      await this.reply(msg.chatId, `恢复失败 · ${id}`);
-      return;
+      return fail(`恢复失败 · ${id}`);
     }
-    await this.reply(msg.chatId, `恢复执行 · ${id}\n分支 ${task.branch ?? `pisa/${id}`}`, id);
+    const text = `恢复执行 · ${id}\n分支 ${task.branch ?? `pisa/${id}`}`;
+    // 先回执再启动：与旧实现保持同一顺序，避免测试在 launch 后抢跑
+    if (notify) await this.reply(msg.chatId, text, id);
     this.launch(running);
+    return { text, taskId: id, replied: notify };
+  }
+
+  private async handleResume(msg: IncomingMessage, body: string): Promise<void> {
+    const res = await this.resumeTask(msg, body.trim(), true);
+    if (!res.replied) await this.reply(msg.chatId, res.text, res.taskId);
   }
 
   /** 取一个排队任务执行；返回是否真的执行了 */

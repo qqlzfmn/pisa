@@ -4,10 +4,11 @@ import { join } from "node:path";
 import type { Server } from "bun";
 import { DEFAULT_WEB, resolveConfigPath, type Config, type WebConfig } from "./config";
 import type { Store } from "./store";
-import type { ChannelAdapter, DeliveryReceipt, IncomingMessage, Task } from "./types";
-import { daemonState, taskJson, type TaskJson } from "./status";
+import type { ChannelAdapter, DeliveryReceipt, IncomingMessage, Task, TaskStatus } from "./types";
+import type { ExecutorState } from "./executor";
+import { daemonState, statusSnapshot, taskJson, type TaskJson } from "./status";
 import { queueReason, slotState } from "./slots";
-import { computeWindowMetrics, metricHistory, METRICS_WINDOW_MS } from "./metrics";
+import { computeWindowMetrics, metricHistory, windowMetrics, METRICS_WINDOW_MS } from "./metrics";
 import { readTail, redact, tailLines } from "./log";
 import { AuditLog, type AuditEntry } from "./audit";
 import { editableConfig, saveConfigPatch, validateConfigPatch } from "./config-edit";
@@ -20,6 +21,8 @@ export const WEB_COOKIE = "pisa_web";
 /** 详情面板展示的日志行数 */
 const LOG_TAIL_LINES = 200;
 const TASK_ROUTE = /^\/api\/tasks\/([\w-]+)(?:\/(cancel|merge|rewind))?$/;
+/** 管理 API 的票据路由；ticket 就是 pisa 的任务，路径按对外契约使用 tickets */
+const TICKET_ROUTE = /^\/tickets\/([\w-]+)(?:\/(retry|stop|merge|rewind))?$/;
 /** 趋势图默认看 24 小时，最多一周 */
 const METRICS_HOURS_MAX = 168;
 
@@ -78,6 +81,10 @@ export interface WebRouter {
   handle(msg: IncomingMessage): Promise<void>;
   rewindPreview(id: string): RewindPreviewResult;
   rewindExecute(plan: RewindPlan): RewindExecution;
+  executorState(): ExecutorState;
+  setExecutorPaused(paused: boolean, actor: string): ExecutorState;
+  retryTask(id: string): Promise<{ ok: boolean; status: TaskStatus | null; message: string }>;
+  stopTask(id: string): Promise<{ ok: boolean; status: TaskStatus | null; message: string }>;
 }
 
 function json(value: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -211,6 +218,177 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     return { taskId: task?.id ?? "", ...result, ok: result.ok && Boolean(task) };
   }
 
+  /** 管理 API 的状态快照：与 Web 看板同源，脚本与 agent 只依赖这一份 */
+  function stateResponse(repo: string | undefined, headers: Record<string, string>): Response {
+    const at = now();
+    const snapshot = statusSnapshot(store);
+    const slots = slotState(Math.max(1, cfg.worker.concurrency ?? 1), store.runningTasks());
+    return json(
+      {
+        ok: true,
+        daemon: daemonState(store, at),
+        executor: router.executorState(),
+        slots,
+        counts: snapshot.counts,
+        total: snapshot.total,
+        repos: cfg.repos.map((r) => r.alias),
+        repo: repo ?? null,
+        running: snapshot.running.map((t) => boardTask(t, at)),
+        queued: snapshot.queued.map((t) => ({
+          ...boardTask(t, at),
+          queueReason: queueReason(slots, t.priority ?? "normal"),
+        })),
+        finished: snapshot.finished.map((t) => boardTask(t, at)),
+        last24h: windowMetrics(store, at),
+      },
+      200,
+      headers,
+    );
+  }
+
+  /** 任务详情：`/api/tasks/:id` 用 task，管理 API 用 ticket，字段完全一致 */
+  function ticketResponse(id: string, key: "task" | "ticket", headers: Record<string, string>): Response {
+    const task = store.get(id);
+    if (!task) return json({ ok: false, error: "找不到任务" }, 404, headers);
+    const at = now();
+    return json(
+      {
+        ok: true,
+        [key]: boardTask(task, at),
+        effects: store.effectsOf(task.id).map((e) => ({
+          kind: e.kind,
+          target: e.target,
+          detail: e.detail,
+          createdAt: e.createdAt,
+        })),
+        logTail: tailLog(cfg, task.id),
+      },
+      200,
+      headers,
+    );
+  }
+
+  /** 撤销：预览只读，执行与 IM 共用同一份计划逻辑；管理 API 不要求浏览器式二次确认 */
+  async function rewindResponse(
+    id: string,
+    method: string,
+    req: Request,
+    headers: Record<string, string>,
+    requireConfirm: boolean,
+  ): Promise<Response> {
+    if (method !== "GET" && method !== "POST") {
+      return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST", ...headers });
+    }
+    if (method === "POST" && requireConfirm) {
+      const body = await readJson(req);
+      if (body.confirm !== true) throw new HttpError(400, "撤销需要二次确认（confirm: true）");
+    }
+    const preview = router.rewindPreview(id);
+    if (!preview.ok) {
+      if (method === "POST") record("rewind", id, false, preview.error);
+      return json({ ok: false, error: preview.error }, 409, headers);
+    }
+    if (method === "GET") {
+      return json(
+        {
+          ok: true,
+          merge: preview.plan.merge,
+          actions: preview.plan.actions.map((a) => ({ kind: a.kind, label: a.label })),
+          irreversible: preview.plan.irreversible,
+          notes: preview.plan.notes,
+          text: formatRewindPlan(preview.plan, cfg.trigger),
+        },
+        200,
+        headers,
+      );
+    }
+    // 撤销要删分支、推远端，和其它写操作一样独占
+    const exec = await serialize(async () => router.rewindExecute(preview.plan));
+    const failed = exec.results.filter((r) => !r.ok).length;
+    record(
+      "rewind",
+      id,
+      exec.rewound,
+      exec.results.length === 0 ? "没有需要执行的撤销动作" : `${exec.results.length - failed}/${exec.results.length} 成功`,
+    );
+    const message =
+      exec.results.length === 0
+        ? exec.rewound
+          ? "已标记撤销，没有需要执行的撤销动作。"
+          : "未完成撤销：PR 状态无法确认。"
+        : formatRewindResult(preview.plan, exec.results);
+    return json(
+      {
+        ok: exec.rewound,
+        status: store.get(id)?.status ?? null,
+        results: exec.results.map((r) => ({ label: r.label, ok: r.ok, error: r.error ?? null })),
+        message,
+      },
+      exec.rewound ? 200 : 409,
+      headers,
+    );
+  }
+
+  /** 合并：复用 IM 的验证与快进逻辑；成功后需要重启守护进程才能生效 */
+  async function mergeResponse(id: string, headers: Record<string, string>): Promise<Response> {
+    const result = await run(webMessage(cfg, web, "merge", id));
+    const task = store.get(id);
+    const done = Boolean(task && store.effectsOf(id).some((e) => e.kind === "merge"));
+    record("merge", id, result.ok && done, result.message.slice(0, 200));
+    return json(
+      {
+        ok: result.ok && done,
+        status: task?.status ?? null,
+        message: result.message,
+        restartRequired: result.ok && done,
+      },
+      result.ok && done ? 200 : 409,
+      headers,
+    );
+  }
+
+  /** 配置读写：Web 控制台与管理 API 共用，保存后需要重启 */
+  async function configResponse(
+    req: Request,
+    headers: Record<string, string>,
+    requireConfirm: boolean,
+  ): Promise<Response> {
+    if (req.method === "GET") return json({ ok: true, ...editableConfig(configFile) }, 200, headers);
+    if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET, POST", ...headers });
+    const body = await readJson(req);
+    if (requireConfirm && body.confirm !== true) throw new HttpError(400, "保存配置需要二次确认（confirm: true）");
+    const checked = validateConfigPatch(body.patch);
+    if (!checked.ok) {
+      record("config.save", configFile, false, checked.errors.join("；").slice(0, 400));
+      return json({ ok: false, error: checked.errors[0], errors: checked.errors }, 400, headers);
+    }
+    try {
+      saveConfigPatch(configFile, checked.patch);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      record("config.save", configFile, false, reason);
+      throw new HttpError(500, `写入配置失败：${reason}`);
+    }
+    const { patch } = checked;
+    record(
+      "config.save",
+      configFile,
+      true,
+      `repos=${patch.repos.length} concurrency=${patch.worker.concurrency} timeoutSec=${patch.worker.timeoutSec} schedules=${patch.schedules.length}`,
+    );
+    return json(
+      {
+        ok: true,
+        saved: true,
+        path: configFile,
+        restartRequired: true,
+        message: `已保存 ${configFile}，重启 pisa 后生效`,
+      },
+      200,
+      headers,
+    );
+  }
+
   /**
    * 健康快照：只给本机监控用，不上鉴权（不含任务正文），
    * 但要求服务只监听 127.0.0.1；ok 取守护进程心跳，心跳停了即使 HTTP 还能应答也算不健康。
@@ -262,6 +440,42 @@ export function createWebApp(deps: WebDeps): (req: Request) => Promise<Response>
     const setCookie: Record<string, string> = credential.fromQuery
       ? { "set-cookie": `${WEB_COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/` }
       : {};
+
+    // ---- 管理 API：脚本与 agent 的稳定入口，与 Web 共用同一个 127.0.0.1 服务与 token ----
+    if (url.pathname === "/state") {
+      if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
+      return stateResponse(url.searchParams.get("repo") || undefined, setCookie);
+    }
+    if (url.pathname === "/executor/pause" || url.pathname === "/executor/resume") {
+      if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
+      const paused = url.pathname.endsWith("/pause");
+      const state = router.setExecutorPaused(paused, web.userId);
+      record(paused ? "executor.pause" : "executor.resume", "executor", true, paused ? "暂停调度" : "恢复调度");
+      return json({ ok: true, executor: state }, 200, setCookie);
+    }
+    if (url.pathname === "/settings") {
+      return configResponse(req, setCookie, true);
+    }
+
+    const ticketMatch = TICKET_ROUTE.exec(url.pathname);
+    if (ticketMatch) {
+      const [, rawId, action] = ticketMatch;
+      const id = rawId as string;
+      if (!action) {
+        if (req.method !== "GET") return json({ ok: false, error: "方法不支持" }, 405, { allow: "GET" });
+        return ticketResponse(id, "ticket", setCookie);
+      }
+      if (action === "rewind") return rewindResponse(id, req.method, req, setCookie, false);
+      if (action === "merge") {
+        if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
+        return mergeResponse(id, setCookie);
+      }
+      if (req.method !== "POST") return json({ ok: false, error: "方法不支持" }, 405, { allow: "POST" });
+      const result = action === "retry" ? await router.retryTask(id) : await router.stopTask(id);
+      record(action === "retry" ? "retry" : "cancel", id, result.ok, result.message.slice(0, 200));
+      const status = result.status === null ? 404 : result.ok ? 200 : 409;
+      return json(result, status, setCookie);
+    }
 
     if (req.method === "GET" && url.pathname === "/ui") {
       return new Response(WEB_UI, {

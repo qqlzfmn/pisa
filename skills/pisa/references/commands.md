@@ -10,6 +10,14 @@
 | `pisa continue <任务号> <新要求>` | 在原分支上续跑 | 同上（`--repo` 被忽略，继承父任务仓库） |
 | `pisa wait <任务号>` | 阻塞到终态 | `--timeout <秒>`（默认 1800）、`--interval <毫秒>`（默认 1000）、`--json` |
 | `pisa cancel <任务号>` | 取消任务 | 无 |
+| `pisa run <任务号>` | 重试中断（paused）任务 | `--json` |
+| `pisa stop <任务号>` | 停止排队或执行中的任务 | `--json` |
+| `pisa merge <任务号>` | 合并已完成任务 | `--json` |
+| `pisa rewind <任务号>` | 撤销预览；加 `--yes` 才执行 | `--yes`、`--json` |
+| `pisa settings` | 读取可编辑配置 | `--json` |
+| `pisa settings --set <补丁.json>` | 保存配置，退出码 1 表示需重启 | `--json` |
+
+管理命令通过本机管理 API 执行，需要 `web.enabled=true` 且 token 环境变量已设置。
 
 `task` / `continue` 的正文是位置参数，含空格时整体加引号。`--` 之后的内容一律当正文。
 
@@ -20,7 +28,7 @@
 | `pisa status` | 看板 + 守护进程心跳 | `--json` |
 | `pisa list` | 任务列表 | `--repo`、`--status`、`--limit`（默认 20）、`--pr <编号>`、`--github-repo <owner/repo>`、`--json` |
 | `pisa show <任务号>` | 单个任务详情 | `--json` |
-| `pisa logs <任务号>` | 任务日志尾部 | `--tail <行数>`（默认 80） |
+| `pisa logs <任务号>` | 任务日志尾部 | `--tail <行数>`（默认 80）、`--json` |
 | `pisa repos` | 配置的仓库与授权状态 | `--json` |
 | `pisa help` | 用法与退出码 | 无 |
 
@@ -57,6 +65,7 @@
 ```json
 {
   "daemon": { "alive": true, "ageMs": 412, "lastBeat": 1763424000000 },
+  "executor": { "paused": false, "pausedAt": null, "pausedBy": null },
   "counts": { "queued": 1, "running": 1, "paused": 0, "succeeded": 3, "failed": 0, "cancelled": 0, "rewound": 0 },
   "total": 5,
   "running": [Task],
@@ -77,6 +86,15 @@
 | 3 | 任务号不存在 |
 | 4 | 任务不可运行（paused / cancelled / rewound） |
 | 5 | `wait` 超时 |
+
+管理命令（`run`、`stop`、`merge`、`rewind`、`settings`）使用另一套四档退出码：
+
+| 码 | 语义 |
+| --- | --- |
+| 0 | 正常完成 |
+| 1 | 已完成但需要重启 pisa（保存配置、合并完成） |
+| 2 | 部件错误：管理 API 不可用、超时或请求被拒 |
+| 3 | 待配置：`web.enabled` 未开启、token 缺失或鉴权失败 |
 
 ## 配置要点
 
