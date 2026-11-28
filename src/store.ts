@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   started_at       INTEGER,
   ended_at         INTEGER,
   cancel_requested INTEGER NOT NULL DEFAULT 0,
+  requeue_requested INTEGER NOT NULL DEFAULT 0,
   generation       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
@@ -199,6 +200,7 @@ interface Row {
   started_at: number | null;
   ended_at: number | null;
   cancel_requested: number;
+  requeue_requested: number;
   generation: number;
 }
 
@@ -296,6 +298,7 @@ function toTask(r: Row): Task {
     startedAt: r.started_at,
     endedAt: r.ended_at,
     cancelRequested: r.cancel_requested === 1,
+    requeueRequested: r.requeue_requested === 1,
     generation: r.generation ?? 0,
   };
 }
@@ -359,6 +362,9 @@ export class Store {
     }
     if (!cols.some((c) => c.name === "generation")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN generation INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!cols.some((c) => c.name === "requeue_requested")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN requeue_requested INTEGER NOT NULL DEFAULT 0");
     }
     this.backfillTriggers();
   }
@@ -849,11 +855,12 @@ export class Store {
    * 回到队列：保留分支、工作副本、会话与上下文，只把状态改回 queued，代次加一。
    * 只接受 paused / cancelled（以及没有活跃执行器的 running，由 Router 判定）；
    * 不经过 transition()，因为终态默认不可重开，这是显式的「放回队列」动作。
+   * 取消与回队两个意图一起清掉：本行已经把意图兑现成 queued。
    */
   requeue(id: string): boolean {
     const res = this.db.run(
-      `UPDATE tasks SET status = 'queued', cancel_requested = 0, started_at = NULL, ended_at = NULL,
-         error = NULL, summary = NULL, generation = generation + 1
+      `UPDATE tasks SET status = 'queued', cancel_requested = 0, requeue_requested = 0,
+         started_at = NULL, ended_at = NULL, error = NULL, summary = NULL, generation = generation + 1
        WHERE id = ? AND status IN ('paused','cancelled','running')`,
       [id],
     );
@@ -936,14 +943,34 @@ export class Store {
     return { tasks: rows.map(toTask), total: totalRow.n, counts, summary };
   }
 
+  /** 取消意图：显式取消同时作废「放回队列」意图，避免停下后又被自动回队 */
   requestCancel(id: string): boolean {
-    const res = this.db.run("UPDATE tasks SET cancel_requested = 1 WHERE id = ? AND status IN ('queued','running')", [id]);
+    const res = this.db.run(
+      "UPDATE tasks SET cancel_requested = 1, requeue_requested = 0 WHERE id = ? AND status IN ('queued','running')",
+      [id],
+    );
+    return res.changes > 0;
+  }
+
+  /** 回队列意图：先让 Worker 停下，同时记下停下后要回队列；两个标记一起落库，重启后据此分流 */
+  requestRequeue(id: string): boolean {
+    const res = this.db.run(
+      "UPDATE tasks SET cancel_requested = 1, requeue_requested = 1 WHERE id = ? AND status IN ('queued','running')",
+      [id],
+    );
     return res.changes > 0;
   }
 
   isCancelRequested(id: string): boolean {
     const row = this.db.query("SELECT cancel_requested FROM tasks WHERE id = ?").get(id) as { cancel_requested: number } | null;
     return row?.cancel_requested === 1;
+  }
+
+  isRequeueRequested(id: string): boolean {
+    const row = this.db.query("SELECT requeue_requested FROM tasks WHERE id = ?").get(id) as {
+      requeue_requested: number;
+    } | null;
+    return row?.requeue_requested === 1;
   }
 
   /** 执行中任务；启动恢复（分流为 paused / failed）与看板共用 */
