@@ -111,7 +111,10 @@ export function blockToolCall(name: string, input: Record<string, unknown>, ctx:
   for (const key of PATH_KEYS) {
     const value = input[key];
     if (typeof value !== "string" || value === "") continue;
-    const reason = outsideAllowed(value, ctx.workdir, dirs);
+    const abs = expandPath(value, ctx.workdir);
+    const credential = credentialPathReason(value, ctx.workdir, ctx.policy);
+    if (credential) return credential;
+    const reason = outsideAllowed(abs, ctx.workdir, dirs);
     if (reason) return reason;
   }
   return null;
@@ -435,11 +438,61 @@ function redirectTargets(tokens: readonly string[]): string[] {
   return out;
 }
 
+/** 凭据文件与目录（相对 home）：命中即拒绝，例外只有 policy 的额外目录与工作副本 */
+const HOME_CREDENTIAL_PATHS = [
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".netrc",
+  ".npmrc",
+  ".git-credentials",
+  ".docker/config.json",
+  ".config/gh",
+];
+const SYSTEM_CREDENTIAL_PATHS = ["/etc/shadow"];
+
+/** `~`、`$HOME`、`${HOME}` 展开；其余相对路径以 workdir 为基准 */
+function expandPath(raw: string, workdir: string): string {
+  const home = homedir();
+  let p = raw;
+  for (const prefix of ["~", "$HOME", "${HOME}"]) {
+    if (p === prefix) {
+      p = home;
+      break;
+    }
+    if (p.startsWith(`${prefix}/`)) {
+      p = resolve(home, p.slice(prefix.length + 1));
+      break;
+    }
+  }
+  return isAbsolute(p) ? resolve(p) : resolve(workdir, p);
+}
+
+/**
+ * 凭据路径判定：bash 的参数与文件工具路径都过这里。
+ * 读能力默认不含 home 下的密钥；确实要读时把目录写进 readDirs，逃生门只有配置。
+ */
+function credentialPathReason(token: string, workdir: string, policy: GuardPolicy): string | null {
+  let raw = token.replace(/^['"]|['"]$/g, "");
+  if (raw.startsWith("-") && raw.includes("=")) raw = raw.slice(raw.indexOf("=") + 1);
+  if (!raw || raw.startsWith("-") || raw.startsWith("&")) return null;
+  const abs = expandPath(raw, workdir);
+  const home = resolve(homedir());
+  const hit =
+    HOME_CREDENTIAL_PATHS.some((entry) => outsideAllowed(abs, resolve(home, entry), []) === null) ||
+    SYSTEM_CREDENTIAL_PATHS.includes(abs);
+  if (!hit) return null;
+  const dirs = [...policy.readDirs, ...policy.writeDirs].map((dir) => expandPath(dir, workdir));
+  if (outsideAllowed(abs, workdir, dirs) === null) return null;
+  return `凭据路径不在能力清单内：${raw}`;
+}
+
 /** 绝对路径与 `~` 路径才校验；相对路径仍视为工作副本内的写入 */
 function writeTargetReason(token: string, workdir: string, policy: GuardPolicy): string | null {
   const raw = token.replace(/^['"]|['"]$/g, "");
   if (!raw || raw.startsWith("&") || raw.startsWith("/dev/")) return null;
-  const path = raw === "~" || raw.startsWith("~/") ? resolve(homedir(), raw.slice(2)) : raw;
+  const path = /^(?:~|\$HOME|\$\{HOME\})(?:\/|$)/.test(raw) ? expandPath(raw, workdir) : raw;
   if (!isAbsolute(path)) return null;
   const reason = outsideAllowed(path, workdir, policy.writeDirs);
   return reason ? `写入目录不在能力清单内：${raw}` : null;
@@ -480,6 +533,8 @@ function checkSegment(tokens: string[], workdir: string, depth: number, policy?:
     for (const token of tokens) {
       const reason = domainReason(token, policy.domains);
       if (reason) return reason;
+      const credential = credentialPathReason(token, workdir, policy);
+      if (credential) return credential;
     }
     for (const target of redirectTargets(tokens)) {
       const reason = writeTargetReason(target, workdir, policy);

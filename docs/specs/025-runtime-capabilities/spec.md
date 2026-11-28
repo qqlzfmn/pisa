@@ -58,7 +58,7 @@ DEFAULT_CONFIG.worker 没有 capabilities 字段
 
 | 字段 | 含义 | 缺省 |
 | --- | --- | --- |
-| `readDirs` | 工作副本之外额外可读的目录；相对路径以任务工作副本为基准 | `[]`（只有工作副本与临时目录） |
+| `readDirs` | 工作副本之外额外可读的目录；相对路径以任务工作副本为基准，`~` / `$HOME` / `${HOME}` 展开为 home | `[]`（只有工作副本与临时目录） |
 | `writeDirs` | 工作副本之外额外可写的目录；同上 | `[]`（只有工作副本与临时目录） |
 | `envAllow` | 在 `worker.envAllow` 基础上额外放行的环境变量名（密钥就在环境变量里） | `[]` |
 | `domains` | 命令里允许出现的域名；`github.com` 同时匹配子域，`*.x` 等价，`["*"]` 关闭域名校验 | `[]`（全部拒绝） |
@@ -79,6 +79,7 @@ DEFAULT_CONFIG.worker 没有 capabilities 字段
 | FR-006 | 每次拒绝 emit `type=blocked`（含 tool、detail、reason）；`Worker.run` 结束时从进度文件提取越界记录放进 `WorkerResult.violations`，Router 写入 `task_violations` |
 | FR-007 | 未配置 `capabilities` 时行为是「只有工作副本、只有基础环境变量、只有基础 denylist、无域名、无 GUI」，即新的默认就是最紧的清单 |
 | FR-008 | 域名只对命令文本里出现的 URL / `git@host:` 生效；`gh`、`git` 的远端别名不在检查范围（无沙箱，见非目标） |
+| FR-009 | 凭据路径默认拒绝：bash 参数与文件工具路径解析后命中 `~/.ssh/**`、`~/.aws/**`、`~/.gnupg/**`、`~/.kube/**`、`~/.docker/config.json`、`~/.config/gh/**`、`~/.netrc`、`~/.npmrc`、`~/.git-credentials`、`/etc/shadow` 即拒绝；只有 `readDirs`/`writeDirs` 能放行，用来挡住「先把密钥写进工作副本再随分支交付」 |
 
 ## 5. 验收
 
@@ -86,14 +87,15 @@ DEFAULT_CONFIG.worker 没有 capabilities 字段
 2. 仓库覆盖：`repos.pisa.domains` 与 `default.domains` 并集；`repos.pisa.gui=true` 覆盖默认
 3. `blockBash` 带清单时：`echo x > /etc/passwd`、`curl https://evil.example`、`ssh host`（配置禁止）拒绝；`curl https://api.github.com` 在域名清单内放行；不带清单时保持旧行为
 4. `blockToolCall`：默认拒绝 GUI 工具与工作副本外的路径；`gui=true` 放行 GUI；`writeDirs` 内的写放行
-5. 真实 `Worker.run`：声明的密钥进子进程，未声明的不进；进度文件里的 blocked 变成 `WorkerResult.violations`
-6. 任务记录：`tasks.capabilities` 有快照，`task_violations` 有每条越界（任务 id、工具、原因）
-7. 启动日志列出每个仓库的能力清单
-8. `bun test` 与 `bunx tsc --noEmit` 通过
+5. 凭据路径：`cat ~/.ssh/id_rsa`、`cp ~/.netrc .`、`read` 工具带 `~/.ssh/id_rsa` 均拒绝；`readDirs` 写 `~/.ssh` 或 `$HOME/.ssh` 后同一路径放行；`cat /etc/hosts` 不受影响
+6. 真实 `Worker.run`：声明的密钥进子进程，未声明的不进；进度文件里的 blocked 变成 `WorkerResult.violations`
+7. 任务记录：`tasks.capabilities` 有快照，`task_violations` 有每条越界（任务 id、工具、原因）
+8. 启动日志列出每个仓库的能力清单
+9. `bun test` 与 `bunx tsc --noEmit` 通过
 
 ## 6. 非目标
 
-- 文件系统沙箱：bash 的读越界（`cat /etc/passwd`）、解释器内写文件、网络连接本身都无法可靠拦截；`domains` 只检查命令文本，不是防火墙
+- 文件系统沙箱：bash 的读越界无法完整拦截（只按路径黑名单挡凭据目录，`cat /etc/passwd` 这类普通文件仍放行）、解释器内写文件、网络连接本身都无法可靠拦截；`domains` 只检查命令文本，不是防火墙
 - 任务级自定义能力（只有配置文件的 `default` 与 `repos` 两层）
 - 对能力清单做签名或远程下发
 - 把 GUI 工具按具体应用再细分

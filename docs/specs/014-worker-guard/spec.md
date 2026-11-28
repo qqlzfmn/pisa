@@ -53,6 +53,7 @@ Worker 的边界有两套说法：提示词（`src/adapters/omp.ts`）写「不�
 | FR-007 | workdir 为空时无法判定边界，路径与 `-C` 类判定一律拒绝并说明原因 |
 | FR-008 | 提示词改为陈述「这些约束由 guard 强制」，删除与实现不一致的句子 |
 | FR-009 | `tests/guard.test.ts` 直接 import `guard.ts`，覆盖全部已知绕过与放行样本 |
+| FR-010 | bash 参数与文件工具路径先解析（`~`、`$HOME`、`${HOME}`、相对 workdir）再比对凭据黑名单：`~/.ssh/**`、`~/.aws/**`、`~/.gnupg/**`、`~/.kube/**`、`~/.docker/config.json`、`~/.config/gh/**`、`~/.netrc`、`~/.npmrc`、`~/.git-credentials`、`/etc/shadow`；命中即拒绝，`-f v` / `--file=v` 的取值同样检查。逃生门只有 `readDirs`/`writeDirs`，写进配置即明示；不新增通知与配置项 |
 
 ## 5. 验收
 
@@ -61,6 +62,7 @@ Worker 的边界有两套说法：提示词（`src/adapters/omp.ts`）写「不�
 3. `git status`、`git diff`、`git log`、`git commit -m x`、`git checkout -- src/a.ts`、`git worktree list` 放行
 4. `outsideWorkdir("/w/a.ts", "/w")` 为 `null`；`outsideWorkdir("/w/../x", "/w")`、`outsideWorkdir("/etc/passwd", "/w")` 返回原因
 5. `tests/guard.test.ts` 至少 12 条样本，`bun test` 与 `bunx tsc --noEmit` 通过
+6. `cat ~/.ssh/id_rsa`、`grep -r key ~/.aws`、`cp ~/.netrc .`、`tar czf x.tgz ~/.ssh` 均拒绝；`readDirs` 含 `~/.ssh` 时 `cat ~/.ssh/id_rsa` 放行，`~/.aws` 仍拒绝；`cat /etc/hosts`、`cat README.md` 放行
 
 ## 6. 非目标
 

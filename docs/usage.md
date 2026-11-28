@@ -43,7 +43,7 @@ pisa 是常驻的编码任务执行者：你在 IM、PR 评论、webhook 或定�
 
 ### 无沙箱
 
-Worker 在独立 git worktree 里跑 agent。扩展按任务的运行能力清单（见下节）拦截越界调用：工作副本与临时目录之外的写、清单外的域名、额外禁止的命令、未开启的 GUI 工具。其余命令仍以当前用户权限直接执行，没有容器或虚拟机隔离；bash 读越界与解释器内写文件拦不住。只在受信仓库和自己有权限的机器上运行。
+Worker 在独立 git worktree 里跑 agent。扩展按任务的运行能力清单（见下节）拦截越界调用：工作副本与临时目录之外的写、清单外的域名、额外禁止的命令、未开启的 GUI 工具，以及凭据路径（`~/.ssh`、`~/.aws`、`~/.netrc` 等）。其余命令仍以当前用户权限直接执行，没有容器或虚拟机隔离；凭据目录以外的读越界与解释器内写文件拦不住。只在受信仓库和自己有权限的机器上运行。
 
 ### 运行能力清单
 
@@ -68,7 +68,8 @@ Worker 在独立 git worktree 里跑 agent。扩展按任务的运行能力清�
 ```
 
 - 未写的项默认拒绝：目录只有工作副本与临时目录，环境变量只有 `worker.envAllow`（默认 PATH、HOME、LANG、LC_ALL、TERM、TMPDIR、SHELL、USER），域名全部拒绝，GUI 关闭
-- `readDirs` / `writeDirs` 相对路径按任务工作副本解析；`domains` 写 `github.com` 同时匹配子域，`["*"]` 关闭域名校验
+- `readDirs` / `writeDirs` 相对路径按任务工作副本解析，`~` / `$HOME` 展开为 home；`domains` 写 `github.com` 同时匹配子域，`["*"]` 关闭域名校验
+- 凭据路径默认拒绝：`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.docker/config.json`、`~/.config/gh`、`~/.netrc`、`~/.npmrc`、`~/.git-credentials`、`/etc/shadow`；确实要读就把目录写进 `readDirs`
 - 域名只检查命令文本里的 URL 与 `git@host:`；`gh`、`git` 的远端别名不在检查范围，不是防火墙
 - 被拒绝的调用写进 `task_violations`，最终回执提示「能力越界 N 次」
 - 启动日志逐个仓库打印生效清单；任务不能自己声明能力，改配置后重启生效

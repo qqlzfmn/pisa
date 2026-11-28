@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   capabilityEnv,
@@ -61,6 +61,17 @@ describe("resolveCapabilities", () => {
     expect(caps.blockedCommands).toEqual([]);
     expect(caps.writeDirs).toEqual([TEMP]);
     expect(caps.readDirs).toEqual([TEMP]);
+  });
+
+  test("readDirs 支持 ~ 与 $HOME：凭据目录的逃生门写得出来", () => {
+    const caps = resolveCapabilities(
+      worker({ capabilities: { default: { readDirs: ["~/.ssh", "$HOME/.aws"] } } }),
+      WORKDIR,
+      "pisa",
+    );
+    expect(caps.readDirs).toContain(resolve(homedir(), ".ssh"));
+    expect(caps.readDirs).toContain(resolve(homedir(), ".aws"));
+    expect(caps.readDirs).not.toContain(resolve(WORKDIR, "~/.ssh"));
   });
 
   test("default 与仓库配置取并集，相对目录按工作副本解析，gui 仓库优先", () => {

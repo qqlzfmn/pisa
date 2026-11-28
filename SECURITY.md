@@ -16,7 +16,7 @@ pisa 是单机自托管工具。Worker 以运行 pisa 的那个用户身份执�
 | webhook（`POST /event`） | 只监听 `127.0.0.1`；请求头 `x-pisa-token` 必须等于环境变量里的 token | 不匹配返回 403 |
 | GitHub 评论 | 只处理正文以 `/pisa ` 开头的评论；**评论作者不参与鉴权** | 不符合前缀一律忽略 |
 | 定时任务 / 探针 / 关键词 | 配置里的 `chatId` / `userId`，同样走白名单 | 身份或配置缺失则不触发 |
-| Worker 执行 | 运行用户权限；guard 拦截少数破坏性命令与 workdir 外路径 | 见 [014 规格](./docs/specs/014-worker-guard/spec.md) |
+| Worker 执行 | 运行用户权限；guard 拦截少数破坏性命令、workdir 外路径与凭据路径 | 见 [014 规格](./docs/specs/014-worker-guard/spec.md) |
 | 交付 | 开启 `delivery.push` / `delivery.pr` 才有远程副作用 | 关闭时改动只留在本地分支 |
 
 ## 已知不防护

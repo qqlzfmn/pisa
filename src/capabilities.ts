@@ -1,4 +1,4 @@
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 import { DEFAULT_ENV_ALLOW, type CapabilityProfile, type Config } from "./config";
 
@@ -45,10 +45,25 @@ function union(...lists: ReadonlyArray<readonly string[] | undefined>): string[]
   return out;
 }
 
+/** `~`、`$HOME`、`${HOME}` 写成绝对路径：readDirs 里的凭据目录逃生门才写得出来 */
+function expandHome(dir: string): string {
+  const home = homedir();
+  for (const prefix of ["~", "$HOME", "${HOME}"]) {
+    if (dir === prefix) return home;
+    if (dir.startsWith(`${prefix}/`)) return resolve(home, dir.slice(prefix.length + 1));
+  }
+  return dir;
+}
+
 /** 相对目录以任务工作副本为基准；绝对目录原样使用 */
 function resolveDirs(dirs: readonly string[] | undefined, workdir: string): string[] {
   const root = resolve(workdir);
-  return union((dirs ?? []).map((dir) => (isAbsolute(dir) ? resolve(dir) : resolve(root, dir))));
+  return union(
+    (dirs ?? []).map((dir) => {
+      const expanded = expandHome(dir.trim());
+      return isAbsolute(expanded) ? resolve(expanded) : resolve(root, expanded);
+    }),
+  );
 }
 
 function profileOf(worker: WorkerCapabilityConfig, repo?: string): Required<CapabilityProfile> {
